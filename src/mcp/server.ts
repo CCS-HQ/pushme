@@ -1,0 +1,801 @@
+import fs from 'node:fs/promises';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import { exploreTauriApp } from '../ai/explorer.js';
+import { analyzeTauriProject } from '../analyzer/tauri-analyzer.js';
+import { exportFlowToFile, parseFlowYaml, replayFlow } from '../flow/flow-engine.js';
+import { actOsControl, inspectOsWindow, listOsWindows } from '../os/windows-uia.js';
+import { renderFlowSuiteHtml, writeHtmlReport } from '../report/html-report.js';
+import { SessionManager } from '../session/session-manager.js';
+
+const locatorSchema = z
+  .object({
+    role: z.string().optional().describe('ARIA or implicit role, e.g. button, textbox, link, switch, tab'),
+    name: z.string().optional().describe('Accessible name / visible label text'),
+    testId: z.string().optional().describe('data-testid / data-test-id attribute value'),
+    css: z.string().optional().describe('Fallback CSS selector'),
+    index: z.number().int().min(0).optional().describe('0-based index when multiple elements match'),
+  })
+  .describe('Semantic element locator (alternative to short @eN ref)');
+
+function okText(text: string) {
+  return {
+    content: [{ type: 'text' as const, text }],
+  };
+}
+
+function errText(err: unknown) {
+  const msg = err instanceof Error ? err.message : String(err);
+  return {
+    isError: true,
+    content: [{ type: 'text' as const, text: `Error: ${msg}` }],
+  };
+}
+
+export function createPushmeMcpServer(session = new SessionManager()): {
+  server: McpServer;
+  session: SessionManager;
+} {
+  const server = new McpServer({
+    name: 'pushme-tauri-mcp',
+    version: '0.3.0',
+  });
+
+  // 1. app_launch
+  server.registerTool(
+    'app_launch',
+    {
+      description:
+        'Launch a Windows Tauri desktop app (.exe or dev command like "pnpm tauri dev") with WebView2 CDP debugging and optional isolated test data sandbox (isolated HOME/APPDATA or host path backup/restore).',
+      inputSchema: {
+        exePath: z.string().optional().describe('Absolute path to the Tauri .exe binary'),
+        command: z
+          .string()
+          .optional()
+          .describe('Shell command to start the app, e.g. "pnpm tauri dev" (alternative to exePath)'),
+        args: z.array(z.string()).optional().describe('CLI arguments when using exePath'),
+        cwd: z.string().optional().describe('Working directory for the process'),
+        env: z.record(z.string(), z.string()).optional().describe('Additional environment variables'),
+        sandbox: z
+          .object({
+            isolateUserDirs: z
+              .boolean()
+              .optional()
+              .describe('Isolate HOME/USERPROFILE/APPDATA/LOCALAPPDATA into a clean temp sandbox'),
+            sandboxEnvDirs: z
+              .record(z.string(), z.string())
+              .optional()
+              .describe('Map env var names to sandbox subdirectories'),
+            seedPaths: z
+              .record(z.string(), z.string())
+              .optional()
+              .describe('Copy fixture files/dirs into sandbox before launch'),
+            backupPaths: z
+              .array(z.string())
+              .optional()
+              .describe('Existing host paths to backup before test and restore automatically on app_close'),
+          })
+          .optional()
+          .describe('Test data sandbox & backup/restore configuration for destructive tests'),
+        cdpPort: z
+          .number()
+          .int()
+          .min(1024)
+          .max(65535)
+          .optional()
+          .describe('Explicit CDP port (defaults to an auto-selected free localhost port)'),
+        isolateProfile: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe('Use an isolated temporary WEBVIEW2_USER_DATA_FOLDER'),
+        userDataDir: z.string().optional().describe('Custom WEBVIEW2_USER_DATA_FOLDER path'),
+        urlIncludes: z.string().optional().describe('Only attach to a window whose URL includes this substring'),
+        startupTimeoutMs: z.number().int().min(1000).max(600000).optional().default(60000),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await session.launch(args);
+        const winList = res.windows.map((w) => `  - ${w.id} | "${w.title}" | ${w.url}`).join('\n');
+        return okText(
+          [
+            `Launched Tauri app (pid=${res.pid}, cdp=http://127.0.0.1:${res.cdpPort}${
+              res.sandboxRoot ? `, sandbox=${res.sandboxRoot}` : ''
+            })`,
+            `Attached window: "${res.window.title}" (${res.window.id})`,
+            `All windows (${res.windows.length}):\n${winList}`,
+            '',
+            res.initialSnapshotText,
+          ].join('\n')
+        );
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 2. app_connect
+  server.registerTool(
+    'app_connect',
+    {
+      description:
+        'Attach to an already-running Windows Tauri app whose WebView2 has --remote-debugging-port enabled.',
+      inputSchema: {
+        port: z.number().int().min(1).max(65535).optional().default(9222).describe('WebView2 CDP port (default 9222)'),
+        host: z.string().optional().default('127.0.0.1'),
+        targetId: z.string().optional().describe('Specific CDP window target id to attach to'),
+        urlIncludes: z.string().optional().describe('Match window URL substring'),
+        timeoutMs: z.number().int().min(500).max(60000).optional().default(10000),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await session.connect(args);
+        const winList = res.windows.map((w) => `  - ${w.id} | "${w.title}" | ${w.url}`).join('\n');
+        return okText(
+          [
+            `Connected to WebView2 CDP at http://${args.host}:${res.cdpPort}`,
+            `Attached window: "${res.window.title}" (${res.window.id})`,
+            `All windows (${res.windows.length}):\n${winList}`,
+            '',
+            res.initialSnapshotText,
+          ].join('\n')
+        );
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 3. app_connect_bridge (cross-platform tauri-plugin-pushme)
+  server.registerTool(
+    'app_connect_bridge',
+    {
+      description:
+        'Connect to a cross-platform Tauri app running the tauri-plugin-pushme WebSocket bridge (works on macOS WKWebView, Linux WebKitGTK, and Windows without CDP).',
+      inputSchema: {
+        url: z.string().optional().default('ws://127.0.0.1:19876').describe('Bridge WebSocket URL'),
+        windowLabel: z.string().optional().default('main').describe('Tauri WebviewWindow label'),
+        timeoutMs: z.number().int().min(500).max(60000).optional().default(10000),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await session.connectBridge(args);
+        const winList = res.windows.map((w) => `  - ${w.id} | "${w.title}" | ${w.url}`).join('\n');
+        return okText(
+          [
+            `Connected to tauri-plugin-pushme bridge at ${res.bridgeUrl} (platform=${res.platform})`,
+            `Attached window: "${res.window.title}" (${res.window.id})`,
+            `All windows (${res.windows.length}):\n${winList}`,
+            '',
+            res.initialSnapshotText,
+          ].join('\n')
+        );
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 4. app_close
+  server.registerTool(
+    'app_close',
+    {
+      description: 'Disconnect transport, terminate launched Tauri app, and restore sandbox/backup paths.',
+      inputSchema: {
+        terminateApp: z.boolean().optional().default(true).describe('Kill launched app process and restore sandbox'),
+      },
+    },
+    async (args) => {
+      try {
+        await session.close(args.terminateApp);
+        return okText(`Session closed (terminateApp=${args.terminateApp}).`);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 5. app_status
+  server.registerTool(
+    'app_status',
+    {
+      description: 'Return connection status, transport kind, active mocks, AppMap status, and recorded step count.',
+      inputSchema: {},
+    },
+    async () => {
+      return okText(JSON.stringify(session.status, null, 2));
+    }
+  );
+
+  // 6. window_list
+  server.registerTool(
+    'window_list',
+    {
+      description: 'List all open Tauri WebView windows.',
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const windows = await session.listWindows();
+        if (windows.length === 0) return okText('No WebView windows found.');
+        const activeId = session.status.activeWindow?.id;
+        const lines = windows.map(
+          (w) => `${w.id === activeId ? '* ' : '  '}${w.id} | "${w.title}" | ${w.url}`
+        );
+        return okText(`Windows (${windows.length}):\n${lines.join('\n')}`);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 7. window_switch
+  server.registerTool(
+    'window_switch',
+    {
+      description: 'Switch active automation focus to another Tauri WebView window and return its semantic UI tree.',
+      inputSchema: {
+        targetId: z.string().optional().describe('Exact window id/label from window_list'),
+        titleIncludes: z.string().optional().describe('Case-insensitive substring of window title'),
+        urlIncludes: z.string().optional().describe('Case-insensitive substring of window URL'),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await session.switchWindow(args);
+        return okText(
+          `Switched to window "${res.window.title}" (${res.window.id})\n\n${res.snapshotText}`
+        );
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 8. ui_snapshot
+  server.registerTool(
+    'ui_snapshot',
+    {
+      description:
+        'Capture zero-screenshot semantic UI tree (roles, labels, values, @e1..@eN refs, activeTopLayer, scrollbars, and geometric layout issues). Supports preferTopLayer=true or scope="top-layer" to focus on open dialogs/menus.',
+      inputSchema: {
+        scope: z.string().optional().describe('CSS selector or "top-layer" to scope snapshot'),
+        preferTopLayer: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe('When an active modal dialog or menu is open, automatically scope to that top-layer element'),
+        maxElements: z.number().int().min(10).max(600).optional().default(250),
+        includeLayoutAudit: z.boolean().optional().default(true),
+        diffOnly: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const snap = await session.captureSnapshot(args);
+        if (args.diffOnly) {
+          return okText(
+            `route: ${snap.raw.route} | interactive: ${snap.raw.stats.totalInteractive}\n${snap.diffText}`
+          );
+        }
+        return okText(snap.formatted);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 9. ui_query
+  server.registerTool(
+    'ui_query',
+    {
+      description:
+        'Search interactive elements in the active window by text, role, data-testid, or CSS selector.',
+      inputSchema: {
+        text: z.string().optional(),
+        role: z.string().optional(),
+        testId: z.string().optional(),
+        css: z.string().optional(),
+        limit: z.number().int().min(1).max(100).optional().default(20),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await session.queryElements(args);
+        if (res.error) return errText(res.error);
+        if (res.matches.length === 0) return okText('No matching interactive elements found.');
+        const lines = res.matches.map((el) => {
+          const flags = Object.entries(el.states)
+            .filter(([k, v]) => k !== 'inViewport' && v !== undefined && v !== false)
+            .map(([k, v]) => (v === true ? k : `${k}=${v}`));
+          if (!el.states.inViewport) flags.push('offscreen');
+          return `- ${el.ref} ${el.role} "${el.name}"${el.value !== undefined ? ` value=${JSON.stringify(el.value)}` : ''}${
+            el.testId ? ` testid=${el.testId}` : ''
+          }${flags.length ? ` [${flags.join(', ')}]` : ''}`;
+        });
+        return okText(`Matched ${res.total} element(s) (showing ${res.matches.length}):\n${lines.join('\n')}`);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 10. ui_act
+  server.registerTool(
+    'ui_act',
+    {
+      description:
+        'Perform a real trusted user action (including drag_and_drop for @dnd-kit, scroll_until_visible for virtualized lists, and editor_set for CodeMirror/Monaco). Automatically returns incremental UI Diff + Tauri IPC traces + errors.',
+      inputSchema: {
+        action: z.enum([
+          'click',
+          'dblclick',
+          'right_click',
+          'hover',
+          'fill',
+          'type',
+          'clear',
+          'press_key',
+          'select_option',
+          'check',
+          'uncheck',
+          'scroll',
+          'focus',
+          'drag_and_drop',
+          'scroll_until_visible',
+          'editor_set',
+        ]),
+        ref: z.string().optional().describe('Short element ref from ui_snapshot, e.g. "@e5"'),
+        locator: locatorSchema.optional(),
+        targetRef: z.string().optional().describe('Destination element ref for drag_and_drop'),
+        targetLocator: locatorSchema.optional().describe('Destination locator for drag_and_drop or scroll_until_visible'),
+        offsetX: z.number().optional().describe('Horizontal drag offset in px when targetRef is omitted'),
+        offsetY: z.number().optional().describe('Vertical drag offset in px when targetRef is omitted'),
+        value: z.string().optional().describe('Text for fill/type/editor_set, or option for select_option'),
+        text: z.string().optional().describe('Visible text target for scroll_until_visible'),
+        key: z.string().optional().describe('Key name for press_key, e.g. "Enter", "Escape", "Tab"'),
+        modifiers: z.array(z.enum(['Alt', 'Control', 'Meta', 'Shift'])).optional(),
+        direction: z.enum(['up', 'down', 'left', 'right']).optional(),
+        amount: z.number().int().min(10).max(5000).optional(),
+        maxScrolls: z.number().int().min(1).max(60).optional(),
+        settleMs: z.number().int().min(0).max(5000).optional().default(150),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await session.act(args);
+        if (!res.ok) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text' as const,
+                text: `Action "${args.action}" failed: ${res.error}\n\nLatest diff:\n${res.diffText}`,
+              },
+            ],
+          };
+        }
+        const header = `OK: ${res.action}${res.target ? ` -> ${res.target}` : ''}${
+          args.value !== undefined ? ` (${JSON.stringify(args.value)})` : ''
+        }${args.key ? ` [${args.modifiers?.length ? `${args.modifiers.join('+')}+` : ''}${args.key}]` : ''}`;
+        const warnLine = res.warning ? `\nWarning: ${res.warning}` : '';
+        return okText(`${header}${warnLine}\n\n${res.diffText}`);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 11. ui_editor_get
+  server.registerTool(
+    'ui_editor_get',
+    {
+      description: 'Read full text content from a CodeMirror 6, Monaco, textarea, or contenteditable editor.',
+      inputSchema: {
+        ref: z.string().optional(),
+        locator: locatorSchema.optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await session.getEditorContent(args);
+        if (!res.ok) return errText(res.error ?? 'Failed to read editor');
+        return okText(`Editor (${res.kind}):\n${res.content ?? ''}`);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 12. ui_wait
+  server.registerTool(
+    'ui_wait',
+    {
+      description:
+        'Wait for a semantic UI or Tauri IPC condition (text_appear, text_disappear, element_visible, element_hidden, route_change, ipc_call).',
+      inputSchema: {
+        type: z.enum([
+          'text_appear',
+          'text_disappear',
+          'element_visible',
+          'element_hidden',
+          'route_change',
+          'ipc_call',
+        ]),
+        text: z.string().optional(),
+        ref: z.string().optional(),
+        locator: locatorSchema.optional(),
+        expected: z.string().optional(),
+        command: z.string().optional(),
+        timeoutMs: z.number().int().min(200).max(60000).optional().default(8000),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await session.waitFor(args);
+        const status = res.satisfied
+          ? `Satisfied (${args.type}) in ${res.elapsedMs}ms.`
+          : `Timed out waiting for ${args.type} after ${res.elapsedMs}ms.`;
+        return {
+          isError: !res.satisfied,
+          content: [{ type: 'text' as const, text: `${status}\n\n${res.snapshotText}` }],
+        };
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 13. ui_diagnostics
+  server.registerTool(
+    'ui_diagnostics',
+    {
+      description:
+        'Inspect Tauri invoke() IPC call traces (command, mocked flag, latency, errors), WebView console errors/logs, layout issues, and process logs.',
+      inputSchema: {
+        includeAllConsoleLogs: z.boolean().optional().default(false),
+        limit: z.number().int().min(5).max(150).optional().default(40),
+      },
+    },
+    async (args) => {
+      try {
+        const diag = await session.getDiagnostics({
+          includeLogs: args.includeAllConsoleLogs,
+          limit: args.limit,
+        });
+        const sections: string[] = [];
+
+        sections.push(`## Tauri IPC Traces (${diag.ipcTraces.length})`);
+        if (diag.ipcTraces.length === 0) {
+          sections.push('(none captured)');
+        } else {
+          for (const t of diag.ipcTraces) {
+            sections.push(
+              `- #${t.id} ${t.cmd} [${t.status}${t.mocked ? ' mocked' : ''}${
+                t.durationMs !== undefined ? ` ${t.durationMs}ms` : ''
+              }]${t.argsPreview ? ` args=${t.argsPreview}` : ''}${t.error ? ` ERROR=${t.error}` : ''}`
+            );
+          }
+        }
+
+        sections.push(`\n## Console (${diag.consoleLogs.length})`);
+        if (diag.consoleLogs.length === 0) {
+          sections.push('(no warnings or errors)');
+        } else {
+          for (const l of diag.consoleLogs) {
+            sections.push(`- [${l.level}] ${l.text}`);
+          }
+        }
+
+        sections.push(`\n## Layout Issues (${diag.layoutIssues.length})`);
+        if (diag.layoutIssues.length === 0) {
+          sections.push('(none)');
+        } else {
+          for (const i of diag.layoutIssues) {
+            sections.push(`- [${i.type}] ${i.ref ? `${i.ref} ` : ''}${i.target}: ${i.detail}`);
+          }
+        }
+
+        if (diag.processLogs && (diag.processLogs.stderr.length > 0 || diag.processLogs.stdout.length > 0)) {
+          sections.push(`\n## App Process Output (tail)`);
+          if (diag.processLogs.stderr.length > 0) {
+            sections.push('stderr:\n' + diag.processLogs.stderr.slice(-12).join('\n'));
+          }
+          if (diag.processLogs.stdout.length > 0) {
+            sections.push('stdout:\n' + diag.processLogs.stdout.slice(-12).join('\n'));
+          }
+        }
+
+        return okText(sections.join('\n'));
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 14. ipc_mock (Zero-intrusive Tauri IPC Mock)
+  server.registerTool(
+    'ipc_mock',
+    {
+      description:
+        'Zero-intrusively mock any Tauri invoke() command (via CDP Fetch interception on http://ipc.localhost/* and in-page hook) without editing Rust source. Useful for mocking plugin:dialog|open, simulating Rust backend errors, or testing boundary payloads.',
+      inputSchema: {
+        command: z.string().describe('Tauri command name, e.g. "get_providers" or "plugin:dialog|open"'),
+        response: z.unknown().optional().describe('JSON value returned on success'),
+        error: z.string().optional().describe('Simulate a Rust command error string'),
+        delayMs: z.number().int().min(0).max(30000).optional().describe('Artificial latency in ms'),
+        once: z.boolean().optional().default(false).describe('Remove mock rule after one invocation'),
+        matchArgs: z.record(z.string(), z.unknown()).optional().describe('Optional subset of invoke args to match'),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await session.mockIpc(args);
+        return okText(
+          `Mocked Tauri IPC "${args.command}" (${args.error ? `error=${JSON.stringify(args.error)}` : 'ok'}, once=${args.once}). Active mocks: ${res.activeCount}`
+        );
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 15. ipc_mock_clear
+  server.registerTool(
+    'ipc_mock_clear',
+    {
+      description: 'Clear active Tauri IPC mock rules (either for one command or all).',
+      inputSchema: {
+        command: z.string().optional().describe('If omitted, clears all active IPC mocks'),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await session.clearIpcMocks(args.command);
+        return okText(`Cleared IPC mocks${args.command ? ` for "${args.command}"` : ''}. Remaining: ${res.activeCount}`);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 16. app_analyze
+  server.registerTool(
+    'app_analyze',
+    {
+      description:
+        'Statically scan a Tauri repository (tauri.conf.json, Rust #[tauri::command]s, frontend routes, UI navigation/modal graph, bidirectional i18n locale aliases, data-testid anchors, and invoke() edges) and load the App Map into session context for i18n-aware localization & proactive healing.',
+      inputSchema: {
+        projectRoot: z.string().describe('Absolute path to the target Tauri repository root'),
+        saveToFile: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await analyzeTauriProject(args.projectRoot, { saveToFile: args.saveToFile });
+        session.loadAppMap(res.appMap);
+        const footer = res.savedPath ? `\n\nSaved full JSON App Map to: ${res.savedPath}` : '';
+        return okText(res.markdownSummary + footer);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 17. app_explore (Autonomous Project Explorer)
+  server.registerTool(
+    'app_explore',
+    {
+      description:
+        'Autonomously analyze and safely explore the connected Tauri app without manual view lists: discovers navigable views, records triggered IPCs, checks layout/errors, and synthesizes a ready-to-run YAML smoke test.',
+      inputSchema: {
+        projectRoot: z.string().optional().describe('Optional Tauri source root for i18n + command context'),
+        maxViews: z.number().int().min(1).max(30).optional().default(12),
+        settleMs: z.number().int().min(100).max(5000).optional().default(700),
+        allowDestructive: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const rep = await exploreTauriApp(session, args);
+        const lines = [
+          `Explored ${rep.discoveredViews.length} view(s) in ${rep.durationMs}ms:`,
+          ...rep.discoveredViews.map(
+            (v) =>
+              `- **${v.name}** (${v.interactiveCount} interactive, layoutIssues=${v.layoutIssueCount}, ipcs=${v.ipcCommands.length})`
+          ),
+          '',
+          '### Generated Smoke Workflow (YAML)',
+          '```yaml',
+          rep.generatedSmokeYaml.trimEnd(),
+          '```',
+        ];
+        return okText(lines.join('\n'));
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 18. flow_export
+  server.registerTool(
+    'flow_export',
+    {
+      description:
+        'Export the semantic user actions performed in the current session into a reusable YAML test workflow.',
+      inputSchema: {
+        name: z.string(),
+        description: z.string().optional(),
+        outputPath: z.string().optional(),
+        clearAfterExport: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const steps = session.getRecordedSteps();
+        if (steps.length === 0) {
+          return errText('No recorded steps yet. Perform actions with ui_act first.');
+        }
+        const res = await exportFlowToFile(steps, {
+          name: args.name,
+          description: args.description,
+          outputPath: args.outputPath,
+        });
+        if (args.clearAfterExport) {
+          session.clearRecordedSteps();
+        }
+        const header = res.savedPath
+          ? `Exported ${steps.length} step(s) to ${res.savedPath}:\n\n`
+          : `Exported ${steps.length} step(s):\n\n`;
+        return okText(header + '```yaml\n' + res.yaml + '```');
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 19. flow_replay (Proactive Auto-Healing enabled by default)
+  server.registerTool(
+    'flow_replay',
+    {
+      description:
+        'Replay a YAML workflow (supports deterministic locators, natural-language goal steps, mock_ipc steps, and ${VAR} interpolation). Proactively auto-heals broken locators using i18n/semantic matching and optional LLM without requiring any extra flag.',
+      inputSchema: {
+        filePath: z.string().optional().describe('Path to a YAML workflow file'),
+        yaml: z.string().optional().describe('Inline YAML workflow content (alternative to filePath)'),
+        variables: z.record(z.string(), z.string()).optional(),
+        reportHtmlPath: z.string().optional(),
+        stopOnFailure: z.boolean().optional().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        if (!args.filePath && !args.yaml) {
+          return errText('Provide either "filePath" or "yaml".');
+        }
+        const rawYaml = args.yaml ?? (await fs.readFile(args.filePath!, 'utf8'));
+        const flow = parseFlowYaml(rawYaml);
+        const report = await replayFlow(session, flow, {
+          stopOnFailure: args.stopOnFailure,
+          variables: args.variables,
+          captureStepSnapshots: Boolean(args.reportHtmlPath),
+          sourceFilePath: args.filePath,
+        });
+
+        let savedHtml: string | undefined;
+        if (args.reportHtmlPath) {
+          savedHtml = await writeHtmlReport(args.reportHtmlPath, renderFlowSuiteHtml([report]));
+        }
+
+        const lines: string[] = [
+          `Flow "${report.flowName}": ${report.passed ? 'PASSED' : 'FAILED'} (${report.completedSteps}/${report.totalSteps} steps, healed=${report.healedStepsCount}, ${report.durationMs}ms)`,
+          ...(report.healedYamlPath ? [`Auto-healed YAML saved: ${report.healedYamlPath}`] : []),
+          ...(report.lockedYamlPath ? [`Goal-locked YAML saved: ${report.lockedYamlPath}`] : []),
+          ...(savedHtml ? [`HTML Trace Report: ${savedHtml}`] : []),
+          '',
+        ];
+        for (const o of report.outcomes) {
+          lines.push(
+            `${o.ok ? 'PASS' : 'FAIL'} #${o.stepIndex} [${o.action}] ${o.name} (${o.durationMs}ms)${
+              o.ok && o.detail ? ` — ${o.detail}` : ''
+            }${o.error ? ` — ERROR: ${o.error}` : ''}`
+          );
+        }
+        if (report.failureSnapshotText) {
+          lines.push('\n## Failure UI Snapshot');
+          lines.push(report.failureSnapshotText);
+        }
+
+        return {
+          isError: !report.passed,
+          content: [{ type: 'text' as const, text: lines.join('\n') }],
+        };
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 20. os_window_list (Windows UIA)
+  server.registerTool(
+    'os_window_list',
+    {
+      description:
+        'List visible Windows desktop windows and native OS dialogs (#32770 file dialogs, message boxes, tray popups) via Windows UI Automation.',
+      inputSchema: {
+        pid: z.number().int().optional(),
+        titleIncludes: z.string().optional(),
+        className: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const wins = await listOsWindows(args);
+        if (wins.length === 0) return okText('No matching visible Windows UIA windows found.');
+        const lines = wins.map(
+          (w) =>
+            `- ${w.handle} | pid=${w.pid} | "${w.title}" | class=${w.className} | ${w.bbox.width}x${w.bbox.height}`
+        );
+        return okText(`OS Windows (${wins.length}):\n${lines.join('\n')}`);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 21. os_ui_snapshot (Windows UIA)
+  server.registerTool(
+    'os_ui_snapshot',
+    {
+      description:
+        'Capture a zero-screenshot Windows UI Automation control tree (@os1..@osN) for native OS dialogs or window chrome.',
+      inputSchema: {
+        handle: z.string().optional(),
+        pid: z.number().int().optional(),
+        titleIncludes: z.string().optional(),
+        maxElements: z.number().int().min(10).max(400).optional().default(120),
+        maxDepth: z.number().int().min(1).max(16).optional().default(8),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await inspectOsWindow(args);
+        return okText(res.formatted);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 22. os_ui_act (Windows UIA)
+  server.registerTool(
+    'os_ui_act',
+    {
+      description:
+        'Interact with a native Windows OS dialog/tray control via UI Automation patterns (invoke, set_value, toggle, select, focus, send_keys).',
+      inputSchema: {
+        handle: z.string().optional(),
+        pid: z.number().int().optional(),
+        titleIncludes: z.string().optional(),
+        name: z.string().optional(),
+        automationId: z.string().optional(),
+        controlType: z.string().optional(),
+        action: z.enum(['invoke', 'set_value', 'toggle', 'select', 'focus', 'send_keys']),
+        value: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await actOsControl(args);
+        return okText(`OK (${args.action}): ${res.matched ?? 'window'} — ${res.detail}`);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  return { server, session };
+}

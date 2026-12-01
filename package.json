@@ -1,0 +1,42 @@
+{
+  "name": "pushme-tauri-mcp",
+  "version": "0.1.0",
+  "description": "Zero-screenshot, semantic AI-driven automation testing MCP server for Tauri desktop apps (Windows WebView2 CDP)",
+  "type": "module",
+  "bin": {
+    "pushme": "./dist/cli.js",
+    "pushme-mcp": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/cli.ts",
+    "start": "node dist/cli.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "tauri",
+    "mcp",
+    "webview2",
+    "cdp",
+    "computer-use",
+    "ai-testing",
+    "e2e"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "ws": "^8.18.1",
+    "yaml": "^2.7.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  }
+}

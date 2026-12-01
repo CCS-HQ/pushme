@@ -1,0 +1,508 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { WebSocketServer } from 'ws';
+import { findLocalSemanticCandidate } from '../src/ai/auto-healer.js';
+import { analyzeTauriProject } from '../src/analyzer/tauri-analyzer.js';
+import { compareAuditReports, formatBaselineDiffMarkdown } from '../src/audit/baseline-diff.js';
+import { BridgeClient } from '../src/bridge/bridge-client.js';
+import { findFreePort } from '../src/cdp/launcher.js';
+import { parseFlowYaml, recordedStepsToFlow, serializeFlowYaml } from '../src/flow/flow-engine.js';
+import {
+  computeSnapshotDiff,
+  formatSemanticSnapshot,
+  formatSnapshotDiff,
+} from '../src/probe/snapshot-formatter.js';
+import { renderAuditHtml, renderFlowSuiteHtml } from '../src/report/html-report.js';
+import { createSandbox } from '../src/sandbox/sandbox-manager.js';
+import type { AppAuditReport, RawUiSnapshot, RecordedStep } from '../src/types.js';
+
+describe('snapshot-formatter', () => {
+  const baseSnap: RawUiSnapshot = {
+    capturedAt: 1000,
+    title: 'Demo Tauri App',
+    url: 'http://localhost:1420/settings',
+    route: '/settings',
+    viewport: { width: 1280, height: 800 },
+    activeElementRef: '@e2',
+    tree: [
+      {
+        kind: 'landmark',
+        role: 'navigation',
+        name: '侧边栏',
+        children: [
+          { kind: 'interactive', role: 'link', ref: '@e1', name: '首页' },
+          { kind: 'interactive', role: 'link', ref: '@e2', name: '设置', flags: ['current=page', 'focused'] },
+        ],
+      },
+      {
+        kind: 'landmark',
+        role: 'main',
+        children: [
+          { kind: 'heading', role: 'heading', level: 1, text: '代理设置' },
+          { kind: 'interactive', role: 'switch', ref: '@e3', name: '启用代理', flags: ['unchecked'] },
+        ],
+      },
+    ],
+    elements: [
+      {
+        ref: '@e1',
+        role: 'link',
+        tag: 'a',
+        name: '首页',
+        states: { inViewport: true },
+        bbox: { x: 10, y: 10, width: 80, height: 32 },
+        locator: { role: 'link', name: '首页', tag: 'a' },
+      },
+      {
+        ref: '@e2',
+        role: 'link',
+        tag: 'a',
+        name: '设置',
+        states: { inViewport: true, current: 'page', focused: true },
+        bbox: { x: 10, y: 50, width: 80, height: 32 },
+        locator: { role: 'link', name: '设置', tag: 'a' },
+      },
+      {
+        ref: '@e3',
+        role: 'switch',
+        tag: 'button',
+        name: '启用代理',
+        states: { inViewport: true, checked: false },
+        bbox: { x: 200, y: 100, width: 44, height: 24 },
+        locator: { role: 'switch', name: '启用代理', tag: 'button' },
+      },
+    ],
+    scrollables: [],
+    layoutIssues: [
+      { type: 'truncated', ref: '@e1', target: 'link "首页"', detail: 'Text overflows width' },
+    ],
+    stats: { totalInteractive: 3, visibleInteractive: 3, totalNodes: 10 },
+  };
+
+  it('formats a compact semantic snapshot with layout audit', () => {
+    const text = formatSemanticSnapshot(baseSnap);
+    expect(text).toContain('window: "Demo Tauri App" (1280x800) | route: /settings');
+    expect(text).toContain('switch "启用代理" [@e3, unchecked]');
+    expect(text).toContain('layout_issues (1):');
+    expect(text).toContain('[truncated] @e1');
+  });
+
+  it('computes accurate incremental diff between snapshots', () => {
+    const nextSnap: RawUiSnapshot = {
+      ...baseSnap,
+      capturedAt: 2000,
+      tree: [
+        ...baseSnap.tree,
+        { kind: 'alert', role: 'alert', text: '代理已开启' },
+      ],
+      elements: [
+        baseSnap.elements[0],
+        baseSnap.elements[1],
+        {
+          ...baseSnap.elements[2],
+          states: { inViewport: true, checked: true },
+        },
+      ],
+    };
+
+    const diff = computeSnapshotDiff(baseSnap, nextSnap);
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.changedElements.length).toBe(1);
+    expect(diff.changedElements[0]).toContain('checked=true');
+    expect(diff.newAlerts).toEqual(['代理已开启']);
+
+    const diffText = formatSnapshotDiff(diff, [
+      { id: 1, cmd: 'set_proxy_enabled', status: 'ok', mocked: true, durationMs: 8, timestamp: 1500 },
+    ]);
+    expect(diffText).toContain('! alerts: "代理已开启"');
+    expect(diffText).toContain('ipc (1): set_proxy_enabled [ok mocked 8ms]');
+  });
+});
+
+describe('tauri-analyzer (with i18n and navigation graph)', () => {
+  it('scans a Tauri v2 project and extracts commands, routes, i18n bidirectional aliases, and navigation graph', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pushme-analyzer-'));
+    try {
+      await fs.mkdir(path.join(tmpDir, 'src-tauri', 'src'), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, 'src', 'pages'), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, 'src', 'i18n', 'locales'), { recursive: true });
+
+      await fs.writeFile(
+        path.join(tmpDir, 'src-tauri', 'tauri.conf.json'),
+        JSON.stringify({
+          productName: 'SampleTauriApp',
+          app: {
+            windows: [{ label: 'main', title: 'Sample Main', width: 1200, height: 800 }],
+          },
+        }),
+        'utf8'
+      );
+
+      await fs.writeFile(
+        path.join(tmpDir, 'src-tauri', 'src', 'commands.rs'),
+        `
+#[tauri::command]
+pub async fn list_providers(state: tauri::State<'_, AppState>) -> Result<Vec<Provider>, String> {
+    Ok(vec![])
+}
+
+#[tauri::command]
+fn save_settings(enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+`,
+        'utf8'
+      );
+
+      await fs.writeFile(
+        path.join(tmpDir, 'src', 'i18n', 'locales', 'zh.json'),
+        JSON.stringify({ nav: { settings: '设置', providers: '供应商' } }),
+        'utf8'
+      );
+      await fs.writeFile(
+        path.join(tmpDir, 'src', 'i18n', 'locales', 'en.json'),
+        JSON.stringify({ nav: { settings: 'Settings', providers: 'Providers' } }),
+        'utf8'
+      );
+
+      await fs.writeFile(
+        path.join(tmpDir, 'src', 'App.tsx'),
+        `
+export function App() {
+  const go = () => setActiveView("mcp");
+  return (
+    <Routes>
+      <Route path="/" element={<HomePage />} />
+      <Route path="/settings" element={<SettingsPage />} />
+    </Routes>
+  );
+}
+`,
+        'utf8'
+      );
+
+      await fs.writeFile(
+        path.join(tmpDir, 'src', 'pages', 'SettingsDialog.tsx'),
+        `
+import { invoke } from '@tauri-apps/api/core';
+export function SettingsDialog() {
+  const onSave = () => invoke('save_settings', { enabled: true });
+  return <div role="dialog"><button data-testid="save-settings-btn" onClick={onSave}>Save</button></div>;
+}
+`,
+        'utf8'
+      );
+
+      const { appMap, markdownSummary, savedPath } = await analyzeTauriProject(tmpDir, {
+        saveToFile: true,
+      });
+
+      expect(appMap.appName).toBe('SampleTauriApp');
+      expect(appMap.tauriVersion).toBe('v2');
+      expect(appMap.windows).toHaveLength(1);
+      expect(appMap.rustCommands.map((c) => c.name)).toEqual(['list_providers', 'save_settings']);
+      expect(appMap.routes.map((r) => r.path)).toEqual(['/', '/settings']);
+      expect(appMap.testIds.map((t) => t.id)).toEqual(['save-settings-btn']);
+      expect(appMap.invokeEdges.map((e) => e.command)).toEqual(['save_settings']);
+      expect(appMap.i18nLocales).toEqual(['en', 'zh']);
+      expect(appMap.i18nAliases['设置']).toContain('Settings');
+      expect(appMap.i18nAliases['settings']).toContain('设置');
+      expect(appMap.navigationGraph.some((n) => n.kind === 'modal' && n.label === 'SettingsDialog')).toBe(true);
+      expect(appMap.navigationGraph.some((n) => n.kind === 'view' && n.label === 'mcp')).toBe(true);
+      expect(savedPath).toBeTruthy();
+      expect(markdownSummary).toContain('i18n Locales & Bidirectional Aliases');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('sandbox-manager', () => {
+  it('isolates env directories, seeds fixtures, and restores mutated host paths cleanly', async () => {
+    const hostDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pushme-host-cfg-'));
+    const seedFile = path.join(hostDir, 'seed-src.json');
+    const hostConfig = path.join(hostDir, 'config.json');
+    await fs.writeFile(seedFile, '{"seeded":true}', 'utf8');
+    await fs.writeFile(hostConfig, '{"original":true}', 'utf8');
+
+    const sandbox = await createSandbox({
+      isolateUserDirs: true,
+      sandboxEnvDirs: { CUSTOM_CFG: 'custom' },
+      seedPaths: { [seedFile]: 'custom/imported.json' },
+      backupPaths: [hostConfig],
+    });
+
+    try {
+      expect(sandbox.rootDir).toBeTruthy();
+      expect(sandbox.envOverrides.HOME).toContain('home');
+      expect(sandbox.envOverrides.CUSTOM_CFG).toContain('custom');
+
+      const seededContent = await fs.readFile(path.join(sandbox.rootDir!, 'custom', 'imported.json'), 'utf8');
+      expect(seededContent).toBe('{"seeded":true}');
+
+      // Mutate hostConfig during test
+      await fs.writeFile(hostConfig, '{"corrupted_by_test":true}', 'utf8');
+    } finally {
+      await sandbox.restore();
+    }
+
+    // Verify original hostConfig was restored and sandbox dir removed
+    const restored = await fs.readFile(hostConfig, 'utf8');
+    expect(restored).toBe('{"original":true}');
+    await expect(fs.access(sandbox.rootDir!)).rejects.toThrow();
+    await fs.rm(hostDir, { recursive: true, force: true });
+  });
+});
+
+describe('audit baseline-diff and CI gates', () => {
+  const makeAudit = (overrides: Partial<AppAuditReport> = {}): AppAuditReport => ({
+    target: 'CC Switch',
+    auditedAt: '2026-12-01T00:00:00Z',
+    durationMs: 1000,
+    startupIpcCalls: Array.from({ length: 10 }, (_, i) => ({
+      id: i + 1,
+      cmd: 'get_providers',
+      status: 'ok' as const,
+      timestamp: 1000,
+    })),
+    startupDuplicateIpcBursts: [{ cmd: 'get_providers', count: 10 }],
+    processStderr: [],
+    processStdoutWarnings: [],
+    views: [
+      {
+        viewName: 'MCP',
+        clicked: true,
+        durationMs: 200,
+        route: '/',
+        interactiveCount: 20,
+        unlabeledInteractive: [],
+        layoutIssues: [],
+        ipcCalls: [{ id: 20, cmd: 'get_mcp', status: 'ok', timestamp: 2000 }],
+        ipcErrors: [],
+        slowIpcCalls: [],
+        duplicateIpcBursts: [],
+        consoleErrors: [],
+        consoleWarnings: [],
+        snapshotText: '',
+      },
+    ],
+    ...overrides,
+  });
+
+  it('passes CI gate when IPC bursts are resolved and counts decrease', () => {
+    const base = makeAudit();
+    const improved = makeAudit({
+      auditedAt: '2026-12-01T01:00:00Z',
+      startupIpcCalls: [{ id: 1, cmd: 'get_providers', status: 'ok', timestamp: 1000 }],
+      startupDuplicateIpcBursts: [],
+    });
+
+    const diff = compareAuditReports(base, improved);
+    expect(diff.gatePassed).toBe(true);
+    expect(diff.startupIpcDeltaPct).toBe(-90);
+    expect(diff.startupResolvedBursts).toEqual([{ cmd: 'get_providers', count: 10 }]);
+    expect(formatBaselineDiffMarkdown(diff)).toContain('CI 门禁结论: **PASS**');
+  });
+
+  it('fails CI gate when regression introduces new IPC errors or duplicate bursts', () => {
+    const base = makeAudit();
+    const regressed = makeAudit({
+      startupIpcCalls: Array.from({ length: 20 }, (_, i) => ({
+        id: i + 1,
+        cmd: 'get_providers',
+        status: 'ok' as const,
+        timestamp: 1000,
+      })),
+      views: [
+        {
+          ...base.views[0],
+          ipcErrors: [{ id: 21, cmd: 'list_plugins', status: 'error', error: 'boom', timestamp: 2000 }],
+          duplicateIpcBursts: [{ cmd: 'get_config_dir', count: 22 }],
+        },
+      ],
+    });
+
+    const diff = compareAuditReports(base, regressed);
+    expect(diff.gatePassed).toBe(false);
+    expect(diff.violations.length).toBeGreaterThanOrEqual(2);
+    expect(formatBaselineDiffMarkdown(diff)).toContain('CI 门禁结论: **FAIL**');
+  });
+});
+
+describe('proactive local auto-healer', () => {
+  const snap: RawUiSnapshot = {
+    capturedAt: 1,
+    title: 'App',
+    url: 'http://localhost/',
+    route: '/',
+    viewport: { width: 1000, height: 600 },
+    tree: [],
+    elements: [
+      {
+        ref: '@e1',
+        role: 'button',
+        tag: 'button',
+        name: 'Settings',
+        states: { inViewport: true },
+        bbox: { x: 0, y: 0, width: 80, height: 30 },
+        locator: { role: 'button', name: 'Settings', tag: 'button' },
+      },
+      {
+        ref: '@e2',
+        role: 'button',
+        tag: 'button',
+        name: 'Save Configuration',
+        testId: 'save-config-btn',
+        states: { inViewport: true },
+        bbox: { x: 0, y: 40, width: 120, height: 30 },
+        locator: { role: 'button', name: 'Save Configuration', testId: 'save-config-btn', tag: 'button' },
+      },
+    ],
+    scrollables: [],
+    layoutIssues: [],
+    stats: { totalInteractive: 2, visibleInteractive: 2, totalNodes: 5 },
+  };
+
+  it('heals cross-locale labels via i18nAliases and fuzzy similarity without an LLM key', () => {
+    const i18nHit = findLocalSemanticCandidate(
+      { role: 'button', name: '设置' },
+      undefined,
+      snap,
+      {
+        projectRoot: '.',
+        scannedAt: '',
+        tauriVersion: 'v2',
+        windows: [],
+        rustCommands: [],
+        routes: [],
+        pagesAndComponents: [],
+        invokeEdges: [],
+        testIds: [],
+        i18nLocales: ['en', 'zh'],
+        i18nEntries: [],
+        i18nAliases: { 设置: ['Settings'] },
+        navigationGraph: [],
+      }
+    );
+    expect(i18nHit?.element.ref).toBe('@e1');
+    expect(i18nHit?.layer).toBe('local-i18n');
+
+    const fuzzyHit = findLocalSemanticCandidate(
+      { role: 'button', name: 'Save Config' },
+      undefined,
+      snap
+    );
+    expect(fuzzyHit?.element.ref).toBe('@e2');
+    expect(fuzzyHit?.layer).toBe('local-fuzzy');
+  });
+});
+
+describe('bridge-client (cross-platform tauri-plugin-pushme protocol)', () => {
+  it('connects over WebSocket, lists windows, and evaluates JS via JSON-RPC', async () => {
+    const port = await findFreePort('127.0.0.1');
+    const wss = new WebSocketServer({ host: '127.0.0.1', port });
+    wss.on('connection', (ws) => {
+      ws.on('message', (data) => {
+        const req = JSON.parse(data.toString('utf8')) as { id: number; method: string; params: Record<string, unknown> };
+        if (req.method === 'ping') {
+          ws.send(JSON.stringify({ id: req.id, ok: true, result: { version: '0.1.0', platform: 'macos' } }));
+        } else if (req.method === 'window_list') {
+          ws.send(
+            JSON.stringify({
+              id: req.id,
+              ok: true,
+              result: [{ label: 'main', title: 'CC Switch', url: 'tauri://localhost', visible: true, focused: true }],
+            })
+          );
+        } else if (req.method === 'eval') {
+          ws.send(JSON.stringify({ id: req.id, ok: true, result: { evaluated: req.params.expression } }));
+        }
+      });
+    });
+
+    const client = new BridgeClient(`ws://127.0.0.1:${port}`);
+    try {
+      await client.connect(5000);
+      const pong = await client.ping();
+      expect(pong.platform).toBe('macos');
+      const wins = await client.listWindows();
+      expect(wins[0].label).toBe('main');
+      const res = await client.evaluate<{ evaluated: string }>('document.title');
+      expect(res.evaluated).toBe('document.title');
+    } finally {
+      await client.close();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  });
+});
+
+describe('flow-engine serialization and html-report', () => {
+  it('converts recorded steps to YAML and renders HTML reports safely', () => {
+    const recorded: RecordedStep[] = [
+      {
+        index: 1,
+        timestamp: 1000,
+        routeBefore: '/',
+        routeAfter: '/settings',
+        action: 'click',
+        targetDescription: 'link "设置"',
+        locator: { role: 'link', name: '设置', testId: 'nav-settings' },
+      },
+      {
+        index: 2,
+        timestamp: 2000,
+        routeBefore: '/settings',
+        routeAfter: '/settings',
+        action: 'fill',
+        targetDescription: 'textbox "名称"',
+        locator: { role: 'textbox', name: '名称' },
+        value: 'MyProxy',
+      },
+    ];
+
+    const flow = recordedStepsToFlow(recorded, { name: 'settings-test' });
+    const yaml = serializeFlowYaml(flow);
+    const parsed = parseFlowYaml(yaml);
+    expect(parsed.name).toBe('settings-test');
+    expect(parsed.steps).toHaveLength(2);
+
+    const html = renderFlowSuiteHtml([
+      {
+        flowName: 'demo-flow',
+        startedAt: '2026-12-01T00:00:00Z',
+        passed: true,
+        completedSteps: 1,
+        totalSteps: 1,
+        healedStepsCount: 0,
+        durationMs: 42,
+        outcomes: [
+          {
+            stepIndex: 1,
+            name: 'click <Save>',
+            action: 'click',
+            ok: true,
+            durationMs: 42,
+            diffText: '! alerts: "Saved"',
+            ipcTraces: [{ id: 1, cmd: 'save_item', status: 'ok', durationMs: 5, timestamp: 1 }],
+          },
+        ],
+      },
+    ]);
+    expect(html).toContain('ALL PASSED');
+    expect(html).toContain('click &lt;Save&gt;');
+
+    const auditHtml = renderAuditHtml({
+      target: 'CC Switch',
+      auditedAt: '2026-12-01T00:00:00Z',
+      durationMs: 500,
+      views: [],
+      startupIpcCalls: [],
+      startupDuplicateIpcBursts: [{ cmd: 'get_providers', count: 7 }],
+      processStderr: [],
+      processStdoutWarnings: ['[WARN] tray icon failed'],
+    });
+    expect(auditHtml).toContain('get_providers: 7x');
+  });
+});

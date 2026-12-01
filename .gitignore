@@ -1,0 +1,50 @@
+# Dependencies & Build Outputs (Node / TypeScript)
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+coverage/
+.vitest/
+*.tgz
+
+# Rust / Cargo (crates/tauri-plugin-pushme library crate)
+target/
+**/target/
+crates/**/Cargo.lock
+**/*.rs.bk
+
+# PushMe Runtime, Local Reports & Auto-Generated Artifacts
+.pushme/
+reports/
+*.healed.yaml
+*.healed.yml
+*.lock.yaml
+*.lock.yml
+pushme-sandbox-*/
+pushme-wv2-*/
+pushme-backup-*/
+
+# Secrets & Local Environment
+.env
+.env.*
+!.env.example
+*.local
+
+# Logs & Temp Files
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+tmp/
+temp/
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

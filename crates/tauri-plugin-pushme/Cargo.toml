@@ -1,0 +1,15 @@
+[package]
+name = "tauri-plugin-pushme"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform WebSocket test bridge plugin for PushMe zero-screenshot Tauri automation (macOS / Linux / Windows)"
+license = "MIT"
+
+[dependencies]
+tauri = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "sync", "time", "rt", "macros"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+log = "0.4"

@@ -1,0 +1,927 @@
+import { analyzeTauriProject } from '../analyzer/tauri-analyzer.js';
+import { BridgeClient } from '../bridge/bridge-client.js';
+import { CdpClient } from '../cdp/cdp-client.js';
+import {
+  launchTauriApp,
+  listCdpTargets,
+  waitForCdpTargets,
+  type LaunchedAppHandle,
+  type LaunchOptions,
+} from '../cdp/launcher.js';
+import type { PageTransport } from '../cdp/transport.js';
+import { PROBE_SCRIPT } from '../probe/probe-script.js';
+import {
+  computeSnapshotDiff,
+  formatSemanticSnapshot,
+  formatSnapshotDiff,
+} from '../probe/snapshot-formatter.js';
+import type {
+  ActionRequest,
+  AppMap,
+  CdpTarget,
+  ConsoleLogEntry,
+  IpcMockRule,
+  IpcTraceEntry,
+  RawUiSnapshot,
+  RecordedStep,
+  SemanticElement,
+  SemanticLocator,
+  SnapshotDiff,
+} from '../types.js';
+
+interface PreparedTargetInfo {
+  found: boolean;
+  ref?: string;
+  tag?: string;
+  role?: string;
+  name?: string;
+  disabled?: boolean;
+  checked?: boolean;
+  inViewport?: boolean;
+  occludedBy?: string;
+  center?: { x: number; y: number };
+  locator?: SemanticLocator;
+}
+
+export interface ActionExecutionResult {
+  ok: boolean;
+  action: ActionRequest['action'];
+  target?: string;
+  warning?: string;
+  error?: string;
+  diff: SnapshotDiff;
+  diffText: string;
+  newIpc: IpcTraceEntry[];
+  newErrors: ConsoleLogEntry[];
+  snapshot: RawUiSnapshot;
+}
+
+export interface WaitConditionInput {
+  type: 'text_appear' | 'text_disappear' | 'element_visible' | 'element_hidden' | 'route_change' | 'ipc_call';
+  text?: string;
+  ref?: string;
+  locator?: SemanticLocator;
+  expected?: string;
+  command?: string;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+}
+
+const MAX_CONSOLE_LOGS = 200;
+
+export class SessionManager {
+  private launchedApp: LaunchedAppHandle | null = null;
+  private cdpHost = '127.0.0.1';
+  private cdpPort: number | null = null;
+  private activeTarget: CdpTarget | null = null;
+  private transport: PageTransport | null = null;
+  private consoleLogs: ConsoleLogEntry[] = [];
+  private lastSnapshot: RawUiSnapshot | null = null;
+  private recordedSteps: RecordedStep[] = [];
+  private recordingEnabled = true;
+  private activeMocks: IpcMockRule[] = [];
+  private appMap: AppMap | null = null;
+
+  get isConnected(): boolean {
+    return Boolean(this.transport?.connected);
+  }
+
+  get loadedAppMap(): AppMap | null {
+    return this.appMap;
+  }
+
+  loadAppMap(map: AppMap): void {
+    this.appMap = map;
+  }
+
+  async analyzeAndLoadContext(projectRoot: string): Promise<AppMap> {
+    const { appMap } = await analyzeTauriProject(projectRoot, { saveToFile: false });
+    this.appMap = appMap;
+    return appMap;
+  }
+
+  get status(): {
+    connected: boolean;
+    transportKind?: 'cdp' | 'bridge';
+    cdpEndpoint?: string;
+    bridgeEndpoint?: string;
+    activeWindow?: { id: string; title: string; url: string };
+    launchedPid?: number;
+    recordedStepCount: number;
+    activeMockCount: number;
+    loadedAppMap: boolean;
+  } {
+    return {
+      connected: this.isConnected,
+      transportKind: this.transport?.kind,
+      cdpEndpoint:
+        this.transport?.kind === 'cdp' && this.cdpPort
+          ? `http://${this.cdpHost}:${this.cdpPort}`
+          : undefined,
+      bridgeEndpoint:
+        this.transport?.kind === 'bridge' ? (this.transport as BridgeClient).wsUrl : undefined,
+      activeWindow: this.activeTarget
+        ? { id: this.activeTarget.id, title: this.activeTarget.title, url: this.activeTarget.url }
+        : undefined,
+      launchedPid: this.launchedApp?.pid,
+      recordedStepCount: this.recordedSteps.length,
+      activeMockCount: this.activeMocks.length,
+      loadedAppMap: Boolean(this.appMap),
+    };
+  }
+
+  async launch(options: LaunchOptions & { urlIncludes?: string }): Promise<{
+    pid: number;
+    cdpPort: number;
+    sandboxRoot?: string;
+    window: CdpTarget;
+    windows: CdpTarget[];
+    initialSnapshotText: string;
+  }> {
+    await this.close(true);
+
+    const handle = await launchTauriApp(options);
+    this.launchedApp = handle;
+    this.cdpHost = handle.host;
+    this.cdpPort = handle.cdpPort;
+
+    const targets = await waitForCdpTargets(handle.cdpPort, {
+      host: handle.host,
+      timeoutMs: options.startupTimeoutMs ?? 20_000,
+      urlIncludes: options.urlIncludes,
+    });
+
+    await this.attachToTarget(targets[0]);
+    const snap = await this.captureSnapshot({ includeLayoutAudit: true });
+
+    return {
+      pid: handle.pid,
+      cdpPort: handle.cdpPort,
+      sandboxRoot: handle.sandboxRoot,
+      window: targets[0],
+      windows: targets,
+      initialSnapshotText: snap.formatted,
+    };
+  }
+
+  async connect(options: {
+    port?: number;
+    host?: string;
+    targetId?: string;
+    urlIncludes?: string;
+    timeoutMs?: number;
+  }): Promise<{
+    cdpPort: number;
+    window: CdpTarget;
+    windows: CdpTarget[];
+    initialSnapshotText: string;
+  }> {
+    await this.disconnectTransportOnly();
+
+    const host = options.host ?? '127.0.0.1';
+    const port = options.port ?? 9222;
+    this.cdpHost = host;
+    this.cdpPort = port;
+
+    const targets = await waitForCdpTargets(port, {
+      host,
+      timeoutMs: options.timeoutMs ?? 10_000,
+      urlIncludes: options.urlIncludes,
+    });
+
+    const chosen = options.targetId
+      ? targets.find((t) => t.id === options.targetId)
+      : targets[0];
+
+    if (!chosen) {
+      throw new Error(
+        `Window target "${options.targetId}" not found. Available: ${targets
+          .map((t) => `${t.id} (${t.title})`)
+          .join(', ')}`
+      );
+    }
+
+    await this.attachToTarget(chosen);
+    const snap = await this.captureSnapshot({ includeLayoutAudit: true });
+
+    return {
+      cdpPort: port,
+      window: chosen,
+      windows: targets,
+      initialSnapshotText: snap.formatted,
+    };
+  }
+
+  async connectBridge(options: {
+    url?: string;
+    windowLabel?: string;
+    timeoutMs?: number;
+  } = {}): Promise<{
+    bridgeUrl: string;
+    platform: string;
+    window: CdpTarget;
+    windows: CdpTarget[];
+    initialSnapshotText: string;
+  }> {
+    await this.disconnectTransportOnly();
+
+    const wsUrl = options.url ?? 'ws://127.0.0.1:19876';
+    const bridge = new BridgeClient(wsUrl, options.windowLabel ?? 'main');
+    await bridge.connect(options.timeoutMs ?? 10_000);
+    const pong = await bridge.ping();
+    const bridgeWins = await bridge.listWindows();
+
+    const chosen =
+      (options.windowLabel ? bridgeWins.find((w) => w.label === options.windowLabel) : undefined) ??
+      bridgeWins[0];
+
+    if (!chosen) {
+      await bridge.close();
+      throw new Error('No Tauri WebviewWindow exposed by tauri-plugin-pushme bridge.');
+    }
+
+    bridge.setWindowLabel(chosen.label);
+    await bridge.addInitScript(PROBE_SCRIPT);
+    await bridge.evaluate(PROBE_SCRIPT, false);
+
+    this.transport = bridge;
+    this.cdpPort = null;
+    this.activeTarget = {
+      id: chosen.label,
+      type: 'page',
+      title: chosen.title,
+      url: chosen.url,
+    };
+
+    if (this.activeMocks.length > 0) {
+      await this.syncMocksToTransport();
+    }
+
+    const snap = await this.captureSnapshot({ includeLayoutAudit: true });
+    return {
+      bridgeUrl: wsUrl,
+      platform: pong.platform,
+      window: this.activeTarget,
+      windows: bridgeWins.map((w) => ({ id: w.label, type: 'page', title: w.title, url: w.url })),
+      initialSnapshotText: snap.formatted,
+    };
+  }
+
+  async listWindows(): Promise<CdpTarget[]> {
+    if (this.transport?.kind === 'bridge') {
+      const wins = await (this.transport as BridgeClient).listWindows();
+      return wins.map((w) => ({ id: w.label, type: 'page', title: w.title, url: w.url }));
+    }
+    if (!this.cdpPort) {
+      throw new Error('No active session. Call app_launch, app_connect, or app_connect_bridge first.');
+    }
+    return await listCdpTargets(this.cdpPort, this.cdpHost);
+  }
+
+  async switchWindow(selector: { targetId?: string; titleIncludes?: string; urlIncludes?: string }): Promise<{
+    window: CdpTarget;
+    snapshotText: string;
+  }> {
+    const targets = await this.listWindows();
+    const chosen = targets.find((t) => {
+      if (selector.targetId && t.id === selector.targetId) return true;
+      if (selector.titleIncludes && t.title.toLowerCase().includes(selector.titleIncludes.toLowerCase())) {
+        return true;
+      }
+      if (selector.urlIncludes && t.url.toLowerCase().includes(selector.urlIncludes.toLowerCase())) {
+        return true;
+      }
+      return false;
+    });
+
+    if (!chosen) {
+      throw new Error(
+        `No matching window found. Available windows:\n${targets
+          .map((t) => `- ${t.id} | "${t.title}" | ${t.url}`)
+          .join('\n')}`
+      );
+    }
+
+    if (this.transport?.kind === 'bridge') {
+      const bridge = this.transport as BridgeClient;
+      await bridge.focusWindow(chosen.id);
+      await bridge.evaluate(PROBE_SCRIPT, false);
+      this.activeTarget = chosen;
+    } else {
+      await this.attachToTarget(chosen);
+    }
+
+    this.lastSnapshot = null;
+    const snap = await this.captureSnapshot({ includeLayoutAudit: true });
+    return { window: chosen, snapshotText: snap.formatted };
+  }
+
+  private async attachToTarget(target: CdpTarget): Promise<void> {
+    await this.disconnectTransportOnly();
+
+    if (!target.webSocketDebuggerUrl) {
+      throw new Error(`Target "${target.id}" does not expose a webSocketDebuggerUrl.`);
+    }
+
+    const client = new CdpClient(target.webSocketDebuggerUrl);
+    await client.connect(10_000);
+    await client.enableDomains();
+
+    client.onConsole((entry) => {
+      this.pushConsole(entry);
+    });
+
+    await client.addInitScript(PROBE_SCRIPT);
+    await client.evaluate(PROBE_SCRIPT, false);
+
+    this.transport = client;
+    this.activeTarget = target;
+
+    if (this.activeMocks.length > 0) {
+      await this.syncMocksToTransport();
+    }
+  }
+
+  private pushConsole(entry: ConsoleLogEntry): void {
+    this.consoleLogs.push(entry);
+    if (this.consoleLogs.length > MAX_CONSOLE_LOGS) {
+      this.consoleLogs.shift();
+    }
+  }
+
+  private requireTransport(): PageTransport {
+    if (!this.transport || !this.transport.connected) {
+      throw new Error(
+        'Not connected to any Tauri window. Call app_launch, app_connect, or app_connect_bridge first.'
+      );
+    }
+    return this.transport;
+  }
+
+  private async ensureProbe(): Promise<PageTransport> {
+    const t = this.requireTransport();
+    const ready = await t.evaluate<boolean>('Boolean(window.__PUSHME__)', false);
+    if (!ready) {
+      await t.evaluate(PROBE_SCRIPT, false);
+      if (this.activeMocks.length > 0) {
+        await t.evaluate(`window.__PUSHME__.setIpcMocks(${JSON.stringify(this.activeMocks)})`, false);
+      }
+    }
+    return t;
+  }
+
+  private enrichLocatorWithI18n(locator?: SemanticLocator): SemanticLocator | undefined {
+    if (!locator) return undefined;
+    if (!locator.name || !this.appMap?.i18nAliases) return locator;
+    const aliases = this.appMap.i18nAliases[locator.name.trim().toLowerCase()];
+    if (!aliases || aliases.length === 0) return locator;
+    return {
+      ...locator,
+      nameAliases: [...new Set([...(locator.nameAliases ?? []), ...aliases])],
+    };
+  }
+
+  private async syncMocksToTransport(): Promise<void> {
+    const t = await this.ensureProbe();
+    await t.evaluate(`window.__PUSHME__.setIpcMocks(${JSON.stringify(this.activeMocks)})`, false);
+    if (t.setIpcMocks) {
+      await t.setIpcMocks(this.activeMocks);
+    }
+  }
+
+  async mockIpc(rule: IpcMockRule): Promise<{ activeCount: number }> {
+    // Replace existing non-once mock for same command + matchArgs, or prepend
+    this.activeMocks.unshift({ ...rule });
+    if (this.isConnected) {
+      await this.syncMocksToTransport();
+    }
+    return { activeCount: this.activeMocks.length };
+  }
+
+  async clearIpcMocks(command?: string): Promise<{ activeCount: number }> {
+    if (!command) {
+      this.activeMocks = [];
+    } else {
+      this.activeMocks = this.activeMocks.filter((m) => m.command !== command);
+    }
+    if (this.isConnected) {
+      await this.syncMocksToTransport();
+    }
+    return { activeCount: this.activeMocks.length };
+  }
+
+  listIpcMocks(): IpcMockRule[] {
+    return [...this.activeMocks];
+  }
+
+  async captureSnapshot(
+    options: {
+      scope?: string;
+      preferTopLayer?: boolean;
+      maxElements?: number;
+      includeLayoutAudit?: boolean;
+      diffOnly?: boolean;
+    } = {}
+  ): Promise<{
+    raw: RawUiSnapshot;
+    diff: SnapshotDiff;
+    formatted: string;
+    diffText: string;
+  }> {
+    const t = await this.ensureProbe();
+    const raw = await t.evaluate<RawUiSnapshot>(
+      `window.__PUSHME__.snapshot(${JSON.stringify({
+        scope: options.scope,
+        preferTopLayer: options.preferTopLayer,
+        maxElements: options.maxElements,
+        includeLayoutAudit: options.includeLayoutAudit ?? true,
+      })})`,
+      false
+    );
+
+    const diff = computeSnapshotDiff(this.lastSnapshot, raw);
+    const diffText = formatSnapshotDiff(diff);
+    const formatted = formatSemanticSnapshot(raw, {
+      windowTitle: raw.title || this.activeTarget?.title,
+      includeLayoutAudit: options.includeLayoutAudit ?? true,
+    });
+
+    this.lastSnapshot = raw;
+    return { raw, diff, formatted, diffText };
+  }
+
+  async queryElements(query: {
+    text?: string;
+    role?: string;
+    testId?: string;
+    css?: string;
+    limit?: number;
+  }): Promise<{ total: number; matches: SemanticElement[]; error?: string }> {
+    const t = await this.ensureProbe();
+    return await t.evaluate(
+      `window.__PUSHME__.queryElements(${JSON.stringify(query)})`,
+      false
+    );
+  }
+
+  async getEditorContent(target?: { ref?: string; locator?: SemanticLocator }): Promise<{
+    ok: boolean;
+    kind?: string;
+    content?: string;
+    error?: string;
+  }> {
+    const t = await this.ensureProbe();
+    return await t.evaluate(
+      `window.__PUSHME__.getEditorContent(${JSON.stringify({
+        ref: target?.ref,
+        locator: this.enrichLocatorWithI18n(target?.locator),
+      })})`,
+      false
+    );
+  }
+
+  async getDiagnostics(options: { includeLogs?: boolean; limit?: number } = {}): Promise<{
+    ipcTraces: IpcTraceEntry[];
+    consoleLogs: ConsoleLogEntry[];
+    layoutIssues: RawUiSnapshot['layoutIssues'];
+    processLogs?: { stdout: string[]; stderr: string[] };
+  }> {
+    const t = await this.ensureProbe();
+    const limit = options.limit ?? 40;
+    const ipcTraces = await t.evaluate<IpcTraceEntry[]>(
+      `window.__PUSHME__.getIpcTraces(0, ${limit})`,
+      false
+    );
+    const logs = options.includeLogs
+      ? this.consoleLogs.slice(-limit)
+      : this.consoleLogs
+          .filter((l) => l.level === 'error' || l.level === 'warn' || l.level === 'exception')
+          .slice(-limit);
+
+    const layoutIssues = this.lastSnapshot?.layoutIssues ?? [];
+    const processLogs = this.launchedApp?.getLogs();
+
+    return {
+      ipcTraces,
+      consoleLogs: logs,
+      layoutIssues,
+      processLogs,
+    };
+  }
+
+  async act(req: ActionRequest): Promise<ActionExecutionResult> {
+    const t = await this.ensureProbe();
+    const prevSnapshot =
+      this.lastSnapshot ?? (await this.captureSnapshot({ includeLayoutAudit: false })).raw;
+    const beforeIpcId = await t.evaluate<number>('window.__PUSHME__.getLastIpcId()', false);
+    const beforeConsoleLen = this.consoleLogs.length;
+
+    const enrichedLocator = this.enrichLocatorWithI18n(req.locator);
+    const enrichedTargetLocator = this.enrichLocatorWithI18n(req.targetLocator);
+
+    let warning: string | undefined;
+    let resolvedInfo: PreparedTargetInfo | null = null;
+
+    const needsTarget =
+      req.action !== 'press_key' &&
+      req.action !== 'scroll_until_visible' &&
+      req.action !== 'editor_set' &&
+      !(req.action === 'scroll' && !req.ref && !enrichedLocator);
+
+    if (needsTarget) {
+      if (!req.ref && !enrichedLocator) {
+        throw new Error(`Action "${req.action}" requires either "ref" (e.g. "@e3") or "locator".`);
+      }
+      resolvedInfo = await t.evaluate<PreparedTargetInfo>(
+        `window.__PUSHME__.prepareForInteraction(${JSON.stringify({
+          ref: req.ref,
+          locator: enrichedLocator,
+        })})`,
+        false
+      );
+
+      if (!resolvedInfo.found || !resolvedInfo.center) {
+        const fresh = await this.captureSnapshot({ includeLayoutAudit: true });
+        return {
+          ok: false,
+          action: req.action,
+          error: `Target element not found (${req.ref ?? JSON.stringify(req.locator)}).`,
+          diff: fresh.diff,
+          diffText: fresh.diffText,
+          newIpc: [],
+          newErrors: [],
+          snapshot: fresh.raw,
+        };
+      }
+
+      if (resolvedInfo.disabled && req.action !== 'hover' && req.action !== 'scroll') {
+        const fresh = await this.captureSnapshot({ includeLayoutAudit: true });
+        return {
+          ok: false,
+          action: req.action,
+          target: `${resolvedInfo.role} "${resolvedInfo.name ?? ''}"`,
+          error: `Target element is disabled (${resolvedInfo.ref ?? resolvedInfo.name}).`,
+          diff: fresh.diff,
+          diffText: fresh.diffText,
+          newIpc: [],
+          newErrors: [],
+          snapshot: fresh.raw,
+        };
+      }
+
+      if (
+        resolvedInfo.occludedBy &&
+        (req.action === 'click' || req.action === 'dblclick' || req.action === 'right_click')
+      ) {
+        warning = `Element appeared occluded by "${resolvedInfo.occludedBy}" at center (${resolvedInfo.center.x}, ${resolvedInfo.center.y}).`;
+      }
+    }
+
+    const cx = resolvedInfo?.center?.x ?? 0;
+    const cy = resolvedInfo?.center?.y ?? 0;
+
+    switch (req.action) {
+      case 'click':
+        await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 1 });
+        break;
+      case 'dblclick':
+        await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 2 });
+        break;
+      case 'right_click':
+        await t.dispatchMouseClick(cx, cy, { button: 'right', clickCount: 1 });
+        break;
+      case 'hover':
+        await t.dispatchMouseMove(cx, cy);
+        break;
+      case 'focus':
+        await t.evaluate(
+          `window.__PUSHME__.focusElement(${JSON.stringify({ ref: req.ref, locator: enrichedLocator })})`,
+          false
+        );
+        break;
+      case 'clear': {
+        const res = await t.evaluate<{ ok: boolean; error?: string }>(
+          `window.__PUSHME__.clearInput(${JSON.stringify({ ref: req.ref, locator: enrichedLocator })})`,
+          false
+        );
+        if (!res.ok) throw new Error(res.error || 'Failed to clear input');
+        break;
+      }
+      case 'fill': {
+        await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 1 });
+        const clearRes = await t.evaluate<{ ok: boolean; error?: string }>(
+          `window.__PUSHME__.clearInput(${JSON.stringify({ ref: req.ref, locator: enrichedLocator })})`,
+          false
+        );
+        if (!clearRes.ok) {
+          await t.dispatchKey('a', ['Control']);
+          await t.dispatchKey('Backspace');
+        }
+        if (req.value) {
+          await t.dispatchInsertText(req.value);
+        }
+        break;
+      }
+      case 'type': {
+        await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 1 });
+        if (req.value) {
+          await t.dispatchInsertText(req.value);
+        }
+        break;
+      }
+      case 'press_key': {
+        if (!req.key) throw new Error('Action "press_key" requires "key" (e.g. "Enter", "Escape", "Tab").');
+        if (resolvedInfo?.center) {
+          await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 1 });
+        }
+        await t.dispatchKey(req.key, req.modifiers);
+        break;
+      }
+      case 'select_option': {
+        if (req.value === undefined) throw new Error('Action "select_option" requires "value".');
+        const res = await t.evaluate<{ ok: boolean; error?: string }>(
+          `window.__PUSHME__.setSelectOption(${JSON.stringify({
+            ref: req.ref,
+            locator: enrichedLocator,
+          })}, ${JSON.stringify(req.value)})`,
+          false
+        );
+        if (!res.ok) throw new Error(res.error || 'Failed to select option');
+        break;
+      }
+      case 'check': {
+        if (!resolvedInfo?.checked) {
+          await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 1 });
+        }
+        break;
+      }
+      case 'uncheck': {
+        if (resolvedInfo?.checked) {
+          await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 1 });
+        }
+        break;
+      }
+      case 'scroll': {
+        const dir = req.direction ?? 'down';
+        const amt = req.amount ?? 400;
+        await t.evaluate(
+          `window.__PUSHME__.scrollTarget(${JSON.stringify(
+            req.ref || enrichedLocator ? { ref: req.ref, locator: enrichedLocator } : null
+          )}, ${JSON.stringify(dir)}, ${amt})`,
+          false
+        );
+        break;
+      }
+      case 'drag_and_drop': {
+        let toX = cx + (req.offsetX ?? 0);
+        let toY = cy + (req.offsetY ?? 0);
+        if (req.targetRef || enrichedTargetLocator) {
+          const destInfo = await t.evaluate<PreparedTargetInfo>(
+            `window.__PUSHME__.prepareForInteraction(${JSON.stringify({
+              ref: req.targetRef,
+              locator: enrichedTargetLocator,
+            })})`,
+            false
+          );
+          if (!destInfo.found || !destInfo.center) {
+            const fresh = await this.captureSnapshot({ includeLayoutAudit: true });
+            return {
+              ok: false,
+              action: req.action,
+              error: `Drag target not found (${req.targetRef ?? JSON.stringify(req.targetLocator)}).`,
+              diff: fresh.diff,
+              diffText: fresh.diffText,
+              newIpc: [],
+              newErrors: [],
+              snapshot: fresh.raw,
+            };
+          }
+          toX = destInfo.center.x;
+          toY = destInfo.center.y;
+        } else if (req.offsetX === undefined && req.offsetY === undefined) {
+          throw new Error('drag_and_drop requires targetRef/targetLocator or offsetX/offsetY.');
+        }
+        await t.dispatchDragAndDrop(cx, cy, toX, toY, 12);
+        break;
+      }
+      case 'scroll_until_visible': {
+        const maxScrolls = req.maxScrolls ?? 15;
+        const dir = req.direction ?? 'down';
+        const amt = req.amount ?? 360;
+        const searchLocator = enrichedTargetLocator ?? enrichedLocator;
+        const searchText = req.text ?? req.value;
+        if (!searchLocator && !searchText) {
+          throw new Error('scroll_until_visible requires targetLocator/locator or text.');
+        }
+
+        let found = false;
+        for (let step = 0; step <= maxScrolls; step++) {
+          const matched = await t.evaluate<boolean>(
+            `window.__PUSHME__.checkCondition(${JSON.stringify(
+              searchLocator
+                ? { type: 'element_visible', locator: searchLocator }
+                : { type: 'text_appear', text: searchText }
+            )})`,
+            false
+          );
+          if (matched) {
+            found = true;
+            break;
+          }
+          if (step === maxScrolls) break;
+          const scrollRes = await t.evaluate<{ scrolled: boolean; atEnd: boolean }>(
+            `window.__PUSHME__.scrollTarget(${JSON.stringify(
+              req.ref || enrichedLocator ? { ref: req.ref, locator: enrichedLocator } : null
+            )}, ${JSON.stringify(dir)}, ${amt})`,
+            false
+          );
+          await new Promise((r) => setTimeout(r, 120));
+          if (scrollRes.atEnd && !scrollRes.scrolled) break;
+        }
+
+        if (!found) {
+          const fresh = await this.captureSnapshot({ includeLayoutAudit: true });
+          return {
+            ok: false,
+            action: req.action,
+            error: `Target did not become visible after scrolling (${searchText ?? JSON.stringify(searchLocator)}).`,
+            diff: fresh.diff,
+            diffText: fresh.diffText,
+            newIpc: [],
+            newErrors: [],
+            snapshot: fresh.raw,
+          };
+        }
+        break;
+      }
+      case 'editor_set': {
+        const res = await t.evaluate<{
+          ok: boolean;
+          error?: string;
+          needsCdpReplace?: boolean;
+          center?: { x: number; y: number };
+        }>(
+          `window.__PUSHME__.setEditorContent(${JSON.stringify({
+            ref: req.ref,
+            locator: enrichedLocator,
+          })}, ${JSON.stringify(req.value ?? '')})`,
+          false
+        );
+        if (!res.ok) {
+          throw new Error(res.error || 'Editor element not found');
+        }
+        if (res.needsCdpReplace && res.center) {
+          await t.dispatchMouseClick(res.center.x, res.center.y, { button: 'left', clickCount: 1 });
+          await t.dispatchKey('a', ['Control']);
+          await t.dispatchKey('Backspace');
+          if (req.value) {
+            await t.dispatchInsertText(req.value);
+          }
+        }
+        break;
+      }
+    }
+
+    const settleMs = req.settleMs ?? 150;
+    if (settleMs > 0) {
+      await new Promise((r) => setTimeout(r, settleMs));
+    }
+
+    await this.ensureProbe();
+
+    const nextSnapshot = await t.evaluate<RawUiSnapshot>(
+      `window.__PUSHME__.snapshot(${JSON.stringify({ includeLayoutAudit: true })})`,
+      false
+    );
+    const newIpc = await t.evaluate<IpcTraceEntry[]>(
+      `window.__PUSHME__.getIpcTraces(${beforeIpcId}, 30)`,
+      false
+    );
+    const newErrors = this.consoleLogs
+      .slice(beforeConsoleLen)
+      .filter((l) => l.level === 'error' || l.level === 'exception');
+
+    const diff = computeSnapshotDiff(prevSnapshot, nextSnapshot);
+    const diffText = formatSnapshotDiff(diff, newIpc, newErrors);
+    this.lastSnapshot = nextSnapshot;
+
+    const targetDesc = resolvedInfo
+      ? `${resolvedInfo.role ?? resolvedInfo.tag ?? 'element'}${resolvedInfo.name ? ` "${resolvedInfo.name}"` : ''}`
+      : undefined;
+
+    if (this.recordingEnabled) {
+      this.recordedSteps.push({
+        index: this.recordedSteps.length + 1,
+        timestamp: Date.now(),
+        routeBefore: prevSnapshot.route,
+        routeAfter: nextSnapshot.route,
+        action: req.action,
+        targetDescription: targetDesc,
+        locator: resolvedInfo?.locator ?? req.locator,
+        targetLocator: req.targetLocator,
+        offsetX: req.offsetX,
+        offsetY: req.offsetY,
+        value: req.value,
+        text: req.text,
+        key: req.key,
+        modifiers: req.modifiers,
+        direction: req.direction,
+        amount: req.amount,
+        maxScrolls: req.maxScrolls,
+      });
+    }
+
+    return {
+      ok: true,
+      action: req.action,
+      target: targetDesc,
+      warning,
+      diff,
+      diffText,
+      newIpc,
+      newErrors,
+      snapshot: nextSnapshot,
+    };
+  }
+
+  async waitFor(cond: WaitConditionInput): Promise<{
+    satisfied: boolean;
+    elapsedMs: number;
+    snapshotText: string;
+  }> {
+    const t = await this.ensureProbe();
+    const timeoutMs = cond.timeoutMs ?? 8000;
+    const pollMs = cond.pollIntervalMs ?? 200;
+    const start = Date.now();
+
+    const initialRoute = this.lastSnapshot?.route ?? '';
+    const sinceIpcId = await t.evaluate<number>('window.__PUSHME__.getLastIpcId()', false);
+    const enrichedLoc = this.enrichLocatorWithI18n(cond.locator);
+
+    while (Date.now() - start <= timeoutMs) {
+      await this.ensureProbe();
+      const matched = await t.evaluate<boolean>(
+        `window.__PUSHME__.checkCondition(${JSON.stringify({
+          type: cond.type,
+          text: cond.text,
+          ref: cond.ref,
+          locator: enrichedLoc,
+          expected: cond.expected,
+          command: cond.command,
+          initialRoute,
+          sinceIpcId,
+        })})`,
+        false
+      );
+      if (matched) {
+        const snap = await this.captureSnapshot({ includeLayoutAudit: true });
+        return {
+          satisfied: true,
+          elapsedMs: Date.now() - start,
+          snapshotText: snap.formatted,
+        };
+      }
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+
+    const snap = await this.captureSnapshot({ includeLayoutAudit: true });
+    return {
+      satisfied: false,
+      elapsedMs: Date.now() - start,
+      snapshotText: snap.formatted,
+    };
+  }
+
+  getRecordedSteps(): RecordedStep[] {
+    return [...this.recordedSteps];
+  }
+
+  clearRecordedSteps(): void {
+    this.recordedSteps = [];
+  }
+
+  setRecording(enabled: boolean): void {
+    this.recordingEnabled = enabled;
+  }
+
+  private async disconnectTransportOnly(): Promise<void> {
+    if (this.transport) {
+      await this.transport.close().catch(() => {});
+      this.transport = null;
+    }
+    this.activeTarget = null;
+  }
+
+  async close(terminateApp = true): Promise<void> {
+    await this.disconnectTransportOnly();
+    this.consoleLogs = [];
+    this.lastSnapshot = null;
+    this.cdpPort = null;
+
+    if (terminateApp && this.launchedApp) {
+      const app = this.launchedApp;
+      this.launchedApp = null;
+      await app.terminate();
+    }
+  }
+}

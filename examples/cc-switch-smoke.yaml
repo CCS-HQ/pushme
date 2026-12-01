@@ -1,0 +1,47 @@
+name: cc-switch-readonly-smoke
+description: Read-only smoke test verifying sidebar navigation, Tauri IPC health, and semantic UI state transitions on CC Switch
+steps:
+  - name: Verify Claude Code landing view is active
+    action: assert_element
+    locator:
+      role: button
+      name: Claude Code
+    expectedState:
+      current: page
+  - name: Switch to MCP view
+    action: click
+    locator:
+      role: button
+      name: MCP
+    settleMs: 600
+  - name: Confirm MCP view becomes active
+    action: assert_element
+    locator:
+      role: button
+      name: MCP
+    expectedState:
+      current: page
+  - name: Switch to Skills view
+    action: click
+    locator:
+      role: button
+      name: Skills
+    settleMs: 600
+  - name: Confirm Skills view becomes active
+    action: assert_element
+    locator:
+      role: button
+      name: Skills
+    expectedState:
+      current: page
+  - name: Switch to Settings view
+    action: click
+    locator:
+      role: button
+      name: 设置
+    settleMs: 600
+  - name: Confirm Settings view loaded
+    action: assert_text
+    expected: 设置
+  - name: Verify zero console and IPC errors across smoke flow
+    action: assert_no_errors
