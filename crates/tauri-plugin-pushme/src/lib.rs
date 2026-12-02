@@ -1,7 +1,7 @@
 pub mod protocol;
 
 use futures_util::{SinkExt, StreamExt};
-use protocol::{wrap_eval_script, BridgeRequest, BridgeResponse, EvalResultPayload, PendingEvalRegistry, WindowDescriptor};
+use protocol::{wrap_eval_script_with_port, BridgeRequest, BridgeResponse, EvalResultPayload, PendingEvalRegistry, WindowDescriptor};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,7 +10,8 @@ use tauri::{
     plugin::{Builder as PluginBuilder, TauriPlugin},
     AppHandle, Manager, Runtime, WebviewWindow,
 };
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 pub struct PushmeState {
@@ -128,6 +129,15 @@ async fn run_ws_server<R: Runtime>(
         let app_clone = app.clone();
         let state_clone = state.clone();
         tauri::async_runtime::spawn(async move {
+            let mut peek_buf = [0u8; 8];
+            let n = match stream.peek(&mut peek_buf).await {
+                Ok(n) if n > 0 => n,
+                _ => return,
+            };
+            if peek_buf[..n].starts_with(b"POST ") || peek_buf[..n].starts_with(b"OPTIONS ") {
+                handle_http_eval_result(stream, &state_clone).await;
+                return;
+            }
             let Ok(ws) = accept_async(stream).await else {
                 return;
             };
@@ -147,7 +157,7 @@ async fn run_ws_server<R: Runtime>(
                         continue;
                     }
                 };
-                let resp = handle_request(&app_clone, &state_clone, req).await;
+                let resp = handle_request(&app_clone, &state_clone, port, req).await;
                 let _ = write
                     .send(Message::Text(serde_json::to_string(&resp).unwrap_or_default()))
                     .await;
@@ -157,9 +167,64 @@ async fn run_ws_server<R: Runtime>(
     Ok(())
 }
 
+async fn handle_http_eval_result(mut stream: TcpStream, state: &Arc<PushmeState>) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+
+    while buf.len() < 4 * 1024 * 1024 {
+        let n = match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => n,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+                if buf.starts_with(b"OPTIONS ") {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+            }
+        }
+        if let Some(end) = header_end {
+            if buf.len() >= end + content_len {
+                break;
+            }
+        }
+    }
+
+    if let Some(end) = header_end {
+        let body_end = (end + content_len).min(buf.len());
+        if let Ok(payload) = serde_json::from_slice::<EvalResultPayload>(&buf[end..body_end]) {
+            state.registry.resolve(payload);
+        }
+    }
+
+    let _ = stream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        )
+        .await;
+}
+
 async fn handle_request<R: Runtime>(
     app: &AppHandle<R>,
     state: &Arc<PushmeState>,
+    port: u16,
     req: BridgeRequest,
 ) -> BridgeResponse {
     let id = req.id;
@@ -217,7 +282,7 @@ async fn handle_request<R: Runtime>(
             let seq = state.eval_seq.fetch_add(1, Ordering::Relaxed);
             let req_id = format!("eval-{seq}");
             let rx = state.registry.register(req_id.clone());
-            let wrapped = wrap_eval_script(&req_id, expr);
+            let wrapped = wrap_eval_script_with_port(&req_id, expr, Some(port));
 
             if let Err(e) = win.eval(&wrapped) {
                 state.registry.cancel(&req_id);
@@ -240,5 +305,44 @@ async fn handle_request<R: Runtime>(
             }
         }
         other => BridgeResponse::failure(id, format!("Unknown bridge method: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolves_eval_result_over_http_post_callback() {
+        let state = Arc::new(PushmeState::default());
+        let rx = state.registry.register("eval-http-1".to_string());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let state_clone = state.clone();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_http_eval_result(stream, &state_clone).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let body = r#"{"request_id":"eval-http-1","ok":true,"value":{"hello":"macos"},"error":null}"#;
+        let req = format!(
+            "POST /__pushme_eval_result HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.expect("write");
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.expect("read");
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp_str.contains("Access-Control-Allow-Origin: *"));
+
+        server.await.expect("server join");
+        let payload = rx.await.expect("resolved payload");
+        assert!(payload.ok);
+        assert_eq!(payload.value.unwrap()["hello"], "macos");
     }
 }
