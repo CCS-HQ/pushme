@@ -53,6 +53,7 @@ pub struct WindowDescriptor {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EvalResultPayload {
+    #[serde(alias = "requestId")]
     pub request_id: String,
     pub ok: bool,
     pub value: Option<Value>,
@@ -90,11 +91,19 @@ impl PendingEvalRegistry {
 }
 
 pub fn wrap_eval_script(request_id: &str, expression: &str) -> String {
+    wrap_eval_script_with_port(request_id, expression, None)
+}
+
+pub fn wrap_eval_script_with_port(request_id: &str, expression: &str, port: Option<u16>) -> String {
     let req_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".to_string());
+    let http_url = port
+        .map(|p| format!("\"http://127.0.0.1:{p}/__pushme_eval_result\""))
+        .unwrap_or_else(|| "null".to_string());
     format!(
         r#"(async () => {{
   const __pushmeReqId = {req_json};
-  const __sendResult = (ok, value, error) => {{
+  const __pushmeHttpUrl = {http_url};
+  const __sendViaIpc = (ok, value, error) => {{
     try {{
       const inv = (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) || (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
       if (typeof inv === 'function') {{
@@ -107,6 +116,26 @@ pub fn wrap_eval_script(request_id: &str, expression: &str) -> String {
       }}
     }} catch (_) {{}}
   }};
+  const __sendResult = (ok, value, error) => {{
+    const payload = {{
+      request_id: __pushmeReqId,
+      ok,
+      value: value === undefined ? null : value,
+      error: error == null ? null : String(error)
+    }};
+    if (__pushmeHttpUrl && typeof fetch === 'function') {{
+      fetch(__pushmeHttpUrl, {{
+        method: 'POST',
+        body: JSON.stringify(payload)
+      }}).then((r) => {{
+        if (!r.ok) __sendViaIpc(ok, value, error);
+      }}).catch(() => {{
+        __sendViaIpc(ok, value, error);
+      }});
+      return;
+    }}
+    __sendViaIpc(ok, value, error);
+  }};
   try {{
     const __res = await (0, eval)({expr_json});
     __sendResult(true, __res, null);
@@ -115,6 +144,7 @@ pub fn wrap_eval_script(request_id: &str, expression: &str) -> String {
   }}
 }})();"#,
         req_json = req_json,
+        http_url = http_url,
         expr_json = serde_json::to_string(expression).unwrap_or_else(|_| "\"null\"".to_string()),
     )
 }
@@ -167,5 +197,28 @@ mod tests {
         assert!(script.contains("plugin:pushme|__pushme_eval_result"));
         assert!(script.contains("\"req-1\""));
         assert!(script.contains("\"document.title\""));
+    }
+
+    #[test]
+    fn wraps_eval_expression_with_http_callback_and_ipc_fallback() {
+        let script = wrap_eval_script_with_port("req-2", "1 + 1", Some(19876));
+        assert!(script.contains("http://127.0.0.1:19876/__pushme_eval_result"));
+        assert!(script.contains("plugin:pushme|__pushme_eval_result"));
+        assert!(script.contains("\"req-2\""));
+    }
+
+    #[test]
+    fn deserializes_eval_result_payload_snake_and_camel_case() {
+        let snake: EvalResultPayload =
+            serde_json::from_str(r#"{"request_id":"eval-1","ok":true,"value":42,"error":null}"#)
+                .expect("snake_case");
+        assert_eq!(snake.request_id, "eval-1");
+        assert_eq!(snake.value, Some(json!(42)));
+
+        let camel: EvalResultPayload =
+            serde_json::from_str(r#"{"requestId":"eval-2","ok":false,"value":null,"error":"boom"}"#)
+                .expect("camelCase");
+        assert_eq!(camel.request_id, "eval-2");
+        assert_eq!(camel.error.as_deref(), Some("boom"));
     }
 }
