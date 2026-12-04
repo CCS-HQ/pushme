@@ -5,6 +5,7 @@ import { exploreTauriApp } from '../ai/explorer.js';
 import { analyzeTauriProject } from '../analyzer/tauri-analyzer.js';
 import { exportFlowToFile, parseFlowYaml, replayFlow } from '../flow/flow-engine.js';
 import { actOsControl, inspectOsWindow, listOsWindows } from '../os/windows-uia.js';
+import { formatStyleInspection, formatUxAuditReport } from '../probe/snapshot-formatter.js';
 import { renderFlowSuiteHtml, writeHtmlReport } from '../report/html-report.js';
 import { SessionManager } from '../session/session-manager.js';
 
@@ -271,6 +272,11 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         maxElements: z.number().int().min(10).max(600).optional().default(250),
         includeLayoutAudit: z.boolean().optional().default(true),
         diffOnly: z.boolean().optional().default(false),
+        mode: z
+          .enum(['compact', 'ux'])
+          .optional()
+          .default('compact')
+          .describe('Output detail: "compact" (default, minimal tokens) or "ux" (includes @(x,y wxh) geometry and severity/fix hints)'),
       },
     },
     async (args) => {
@@ -791,6 +797,131 @@ export function createPushmeMcpServer(session = new SessionManager()): {
       try {
         const res = await actOsControl(args);
         return okText(`OK (${args.action}): ${res.matched ?? 'window'} — ${res.detail}`);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 23. ui_inspect (Deep CSS, Box Model, WCAG Contrast, Alignment & State Diff)
+  server.registerTool(
+    'ui_inspect',
+    {
+      description:
+        'Inspect computed CSS, box model, flex/grid layout, typography, colors, WCAG 2.1 contrast ratio, hit-target size, relative alignment/overlap vs another element, and real hover/focus state style diffs.',
+      inputSchema: {
+        ref: z.string().optional().describe('Element ref from ui_snapshot, e.g. "@e3"'),
+        locator: locatorSchema.optional(),
+        compareWithRef: z.string().optional().describe('Second element ref to compute relative dx/dy/gap/alignment/overlap'),
+        compareWithLocator: locatorSchema.optional().describe('Second element locator for relative geometry comparison'),
+        checkHover: z.boolean().optional().default(false).describe('Move pointer over element to measure real :hover style changes'),
+        checkFocus: z.boolean().optional().default(false).describe('Focus element to measure real :focus/:focus-visible style changes'),
+      },
+    },
+    async (args) => {
+      try {
+        const compareWith =
+          args.compareWithRef || args.compareWithLocator
+            ? { ref: args.compareWithRef, locator: args.compareWithLocator }
+            : undefined;
+        const info = await session.inspectElement({
+          ref: args.ref,
+          locator: args.locator,
+          compareWith,
+          checkHover: args.checkHover,
+          checkFocus: args.checkFocus,
+        });
+        if (!info.found) {
+          return errText(info.error ?? 'Target element not found');
+        }
+        return okText(formatStyleInspection(info));
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 24. ui_ux_audit (10-Dimension Automated UI/UX Audit)
+  server.registerTool(
+    'ui_ux_audit',
+    {
+      description:
+        'Run a 10-dimension automated UI/UX audit: WCAG 2.1 contrast, element overlap, sibling misalignment, text truncation, horizontal overflow, clipped overlays, hit-target sizing (<24px), broken/empty media, theme & heading hierarchy, and UX score (0-100).',
+      inputSchema: {
+        scope: z.string().optional().describe('CSS selector or "top-layer" to scope audit'),
+        preferTopLayer: z.boolean().optional().default(false).describe('Automatically scope to active modal/menu if open'),
+      },
+    },
+    async (args) => {
+      try {
+        const report = await session.auditUx(args);
+        return okText(formatUxAuditReport(report));
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 25. ui_viewport (Responsive Viewport & Theme/Motion Emulation)
+  server.registerTool(
+    'ui_viewport',
+    {
+      description:
+        'Resize/emulate responsive viewport dimensions, deviceScaleFactor, prefers-color-scheme (light/dark), and prefers-reduced-motion, with optional immediate UX audit.',
+      inputSchema: {
+        width: z.number().int().min(200).max(4096).optional().describe('Viewport width in px'),
+        height: z.number().int().min(200).max(4096).optional().describe('Viewport height in px'),
+        deviceScaleFactor: z.number().min(0.5).max(4).optional().describe('Device pixel ratio (e.g. 1, 2)'),
+        colorScheme: z.enum(['light', 'dark', 'no-preference']).optional().describe('Emulate prefers-color-scheme'),
+        reducedMotion: z.enum(['reduce', 'no-preference']).optional().describe('Emulate prefers-reduced-motion'),
+        reset: z.boolean().optional().default(false).describe('Clear viewport and media emulation overrides'),
+        auditAfter: z.boolean().optional().default(false).describe('Immediately run ui_ux_audit after applying viewport/theme changes'),
+      },
+    },
+    async (args) => {
+      try {
+        const vp = await session.setViewport(args);
+        const header = `Viewport updated: ${vp.width}x${vp.height} @${vp.deviceScaleFactor}x${
+          vp.colorScheme ? ` | colorScheme=${vp.colorScheme}` : ''
+        }${vp.reducedMotion ? ` | reducedMotion=${vp.reducedMotion}` : ''}`;
+        if (args.auditAfter) {
+          const audit = await session.auditUx();
+          return okText(`${header}\n\n${formatUxAuditReport(audit)}`);
+        }
+        return okText(header);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 26. ui_screenshot (On-Demand Visual Verification for Viewport or Element)
+  server.registerTool(
+    'ui_screenshot',
+    {
+      description:
+        'Capture an on-demand screenshot (full viewport or cropped around a specific element with padding) via CDP for visual UX verification when semantic trees are not enough.',
+      inputSchema: {
+        ref: z.string().optional().describe('Element ref from ui_snapshot to crop around'),
+        locator: locatorSchema.optional().describe('Semantic locator to crop around'),
+        padding: z.number().int().min(0).max(200).optional().default(8).describe('Padding in px around target element'),
+        format: z.enum(['jpeg', 'png', 'webp']).optional().default('jpeg'),
+        quality: z.number().int().min(10).max(100).optional().default(80),
+        savePath: z.string().optional().describe('Optional file path to save the screenshot image'),
+      },
+    },
+    async (args) => {
+      try {
+        const shot = await session.captureScreenshot(args);
+        const meta = `Captured ${shot.mimeType} screenshot${
+          shot.width && shot.height ? ` (${shot.width}x${shot.height})` : ''
+        }${shot.savedPath ? ` -> ${shot.savedPath}` : ''}`;
+        return {
+          content: [
+            { type: 'image' as const, data: shot.base64, mimeType: shot.mimeType },
+            { type: 'text' as const, text: meta },
+          ],
+        };
       } catch (err) {
         return errText(err);
       }

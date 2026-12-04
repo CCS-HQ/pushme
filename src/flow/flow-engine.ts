@@ -3,9 +3,11 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { AutoHealer } from '../ai/auto-healer.js';
 import { executeGoalStep } from '../ai/explorer.js';
+import { formatSemanticSnapshot } from '../probe/snapshot-formatter.js';
 import type { SessionManager } from '../session/session-manager.js';
 import type {
   ConsoleLogEntry,
+  ElementStyleInspection,
   FlowDefinition,
   FlowStep,
   IpcTraceEntry,
@@ -95,6 +97,40 @@ function interpolateLocator(
     testId: interpolateString(loc.testId, vars),
     css: interpolateString(loc.css, vars),
   };
+}
+
+function resolveInspectionStyleField(info: ElementStyleInspection, key: string): string | undefined {
+  const sections: Record<string, unknown> = {
+    boxModel: info.boxModel,
+    layout: info.layout,
+    typography: info.typography,
+    visual: info.visual,
+    contrast: info.contrast,
+    hitTarget: info.hitTarget,
+    bbox: info.bbox,
+  };
+  if (key.includes('.')) {
+    const [sec, prop] = key.split('.', 2);
+    const obj = sections[sec] as Record<string, unknown> | undefined;
+    if (obj && obj[prop] !== undefined) return String(obj[prop]);
+  }
+  for (const obj of Object.values(sections)) {
+    if (obj && typeof obj === 'object' && key in (obj as Record<string, unknown>)) {
+      const v = (obj as Record<string, unknown>)[key];
+      if (v !== undefined) return String(v);
+    }
+  }
+  return undefined;
+}
+
+function matchesStyleExpectation(actual: string, expected: string): boolean {
+  if (expected.startsWith('/') && expected.lastIndexOf('/') > 0) {
+    const last = expected.lastIndexOf('/');
+    const pattern = expected.slice(1, last);
+    const flags = expected.slice(last + 1);
+    return new RegExp(pattern, flags).test(actual);
+  }
+  return actual.trim().toLowerCase() === expected.trim().toLowerCase();
 }
 
 export interface ReplayStepOutcome {
@@ -266,14 +302,21 @@ export async function replayFlow(
             snapshotText: captureStepSnapshots ? waitRes.snapshotText : undefined,
           });
         } else if (step.action === 'assert_text' || step.action === 'assert_no_text') {
-          const snap = await session.captureSnapshot({ includeLayoutAudit: false });
           const expected = step.expected ?? step.value ?? '';
-          const matched = snap.formatted.toLowerCase().includes(expected.toLowerCase());
+          let matched: boolean;
+          let snapText: string | undefined;
+          if (captureStepSnapshots) {
+            const snap = await session.captureSnapshot({ includeLayoutAudit: false });
+            matched = snap.formatted.toLowerCase().includes(expected.toLowerCase());
+            snapText = snap.formatted;
+          } else {
+            matched = await session.fastCheckText(expected);
+          }
           if (step.action === 'assert_text' && !matched) {
-            throw new Error(`Expected text "${expected}" was not found in semantic UI snapshot.`);
+            throw new Error(`Expected text "${expected}" was not found in UI.`);
           }
           if (step.action === 'assert_no_text' && matched) {
-            throw new Error(`Forbidden text "${expected}" was still present in semantic UI snapshot.`);
+            throw new Error(`Forbidden text "${expected}" was still present in UI.`);
           }
           outcomes.push({
             stepIndex: i + 1,
@@ -285,13 +328,21 @@ export async function replayFlow(
               step.action === 'assert_text'
                 ? `found "${expected}"`
                 : `confirmed absent "${expected}"`,
-            snapshotText: captureStepSnapshots ? snap.formatted : undefined,
+            snapshotText: snapText,
           });
         } else if (step.action === 'assert_route') {
-          const snap = await session.captureSnapshot({ includeLayoutAudit: false });
           const expected = step.expected ?? step.value ?? '';
-          if (!snap.raw.route.includes(expected)) {
-            throw new Error(`Expected route to include "${expected}", got "${snap.raw.route}".`);
+          let route: string;
+          let snapText: string | undefined;
+          if (captureStepSnapshots) {
+            const snap = await session.captureSnapshot({ includeLayoutAudit: false });
+            route = snap.raw.route;
+            snapText = snap.formatted;
+          } else {
+            route = await session.getRoute();
+          }
+          if (!route.includes(expected)) {
+            throw new Error(`Expected route to include "${expected}", got "${route}".`);
           }
           outcomes.push({
             stepIndex: i + 1,
@@ -299,8 +350,8 @@ export async function replayFlow(
             action: step.action,
             ok: true,
             durationMs: Date.now() - stepStart,
-            detail: `route=${snap.raw.route}`,
-            snapshotText: captureStepSnapshots ? snap.formatted : undefined,
+            detail: `route=${route}`,
+            snapshotText: snapText,
           });
         } else if (step.action === 'assert_element') {
           let res = await session.queryElements({
@@ -444,6 +495,118 @@ export async function replayFlow(
             detail: '0 geometric layout issues',
             snapshotText: captureStepSnapshots ? snap.formatted : undefined,
           });
+        } else if (step.action === 'set_viewport') {
+          const vp = await session.setViewport(step.viewport ?? {});
+          outcomes.push({
+            stepIndex: i + 1,
+            name: label,
+            action: step.action,
+            ok: true,
+            durationMs: Date.now() - stepStart,
+            detail: `viewport=${vp.width}x${vp.height} @${vp.deviceScaleFactor}x${
+              vp.colorScheme ? ` scheme=${vp.colorScheme}` : ''
+            }`,
+          });
+        } else if (step.action === 'assert_style') {
+          if (!step.locator) throw new Error('assert_style requires "locator".');
+          if (!step.expectedStyle || Object.keys(step.expectedStyle).length === 0) {
+            throw new Error('assert_style requires "expectedStyle" map.');
+          }
+          const info = await session.inspectElement({ locator: step.locator });
+          if (!info.found) {
+            throw new Error(`Element not found for assert_style: ${JSON.stringify(step.locator)}`);
+          }
+          const mismatches: string[] = [];
+          for (const [k, exp] of Object.entries(step.expectedStyle)) {
+            const actual = resolveInspectionStyleField(info, k);
+            if (actual === undefined || !matchesStyleExpectation(actual, String(exp))) {
+              mismatches.push(`${k}: expected "${exp}", got "${actual ?? 'undefined'}"`);
+            }
+          }
+          if (mismatches.length > 0) {
+            throw new Error(`Style assertion failed: ${mismatches.join('; ')}`);
+          }
+          outcomes.push({
+            stepIndex: i + 1,
+            name: label,
+            action: step.action,
+            ok: true,
+            durationMs: Date.now() - stepStart,
+            detail: `verified ${Object.keys(step.expectedStyle).length} style property(s)`,
+          });
+        } else if (step.action === 'assert_contrast') {
+          if (step.locator) {
+            const info = await session.inspectElement({ locator: step.locator });
+            if (!info.found) {
+              throw new Error(`Element not found for assert_contrast: ${JSON.stringify(step.locator)}`);
+            }
+            if (!info.contrast) {
+              throw new Error('Contrast could not be computed (e.g. background image present).');
+            }
+            const level = step.contrastLevel ?? 'AA';
+            const passed =
+              step.minContrast !== undefined
+                ? info.contrast.ratio >= step.minContrast
+                : level === 'AAA'
+                ? info.contrast.aaa
+                : info.contrast.aa;
+            if (!passed) {
+              throw new Error(
+                `Contrast ${info.contrast.ratio}:1 failed requirement (${
+                  step.minContrast !== undefined ? `>=${step.minContrast}:1` : `WCAG ${level}`
+                }) [fg=${info.contrast.foreground}, bg=${info.contrast.background}]`
+              );
+            }
+            outcomes.push({
+              stepIndex: i + 1,
+              name: label,
+              action: step.action,
+              ok: true,
+              durationMs: Date.now() - stepStart,
+              detail: `contrast=${info.contrast.ratio}:1 (PASS)`,
+            });
+          } else {
+            const ux = await session.auditUx();
+            if (ux.summary.lowContrastCount > 0) {
+              const first = ux.issues.find((iss) => iss.type === 'low_contrast');
+              throw new Error(
+                `Found ${ux.summary.lowContrastCount} low-contrast element(s): ${
+                  first ? `${first.target} (${first.detail})` : ''
+                }`
+              );
+            }
+            outcomes.push({
+              stepIndex: i + 1,
+              name: label,
+              action: step.action,
+              ok: true,
+              durationMs: Date.now() - stepStart,
+              detail: '0 WCAG contrast failures',
+            });
+          }
+        } else if (step.action === 'assert_ux') {
+          const ux = await session.auditUx();
+          const relevant = step.failOnTypes?.length
+            ? ux.issues.filter((iss) => step.failOnTypes!.includes(iss.type))
+            : ux.issues;
+          const maxIssues = step.maxUxIssues ?? 0;
+          if (relevant.length > maxIssues) {
+            const sample = relevant
+              .slice(0, 4)
+              .map((iss) => `[${iss.type}] ${iss.target}: ${iss.detail}`)
+              .join('; ');
+            throw new Error(
+              `UX audit found ${relevant.length} issue(s) (budget <= ${maxIssues}, score=${ux.score}): ${sample}`
+            );
+          }
+          outcomes.push({
+            stepIndex: i + 1,
+            name: label,
+            action: step.action,
+            ok: true,
+            durationMs: Date.now() - stepStart,
+            detail: `score=${ux.score}/100, issues=${relevant.length}`,
+          });
         } else {
           // Standard UI action with proactive auto-healing on target lookup failure
           let actRes = await session.act({
@@ -509,11 +672,9 @@ export async function replayFlow(
             throw new Error(actRes.error || 'Action failed');
           }
 
-          let stepSnapText: string | undefined;
-          if (captureStepSnapshots) {
-            const snap = await session.captureSnapshot({ includeLayoutAudit: true });
-            stepSnapText = snap.formatted;
-          }
+          const stepSnapText = captureStepSnapshots
+            ? formatSemanticSnapshot(actRes.snapshot, { includeLayoutAudit: false })
+            : undefined;
           outcomes.push({
             stepIndex: i + 1,
             name: label,

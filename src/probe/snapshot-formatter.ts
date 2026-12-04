@@ -1,17 +1,24 @@
 import type {
   ConsoleLogEntry,
+  ElementStyleInspection,
   IpcTraceEntry,
   RawUiSnapshot,
   SemanticElement,
   SemanticTreeNode,
   SnapshotDiff,
+  UxAuditReport,
 } from '../types.js';
 
 function quote(s: string): string {
   return JSON.stringify(s);
 }
 
-function renderNode(node: SemanticTreeNode, indent: number, lines: string[]): void {
+function renderNode(
+  node: SemanticTreeNode,
+  indent: number,
+  lines: string[],
+  elementMap?: Map<string, SemanticElement>
+): void {
   const pad = '  '.repeat(indent);
 
   if (node.kind === 'interactive') {
@@ -24,9 +31,11 @@ function renderNode(node: SemanticTreeNode, indent: number, lines: string[]): vo
     if (node.placeholder) meta.push(`placeholder=${quote(node.placeholder)}`);
     if (node.testId) meta.push(`testid=${node.testId}`);
     if (node.flags && node.flags.length > 0) meta.push(...node.flags);
+    const geom = node.ref && elementMap?.get(node.ref)?.bbox;
+    const geomSuffix = geom ? ` @(${geom.x},${geom.y} ${geom.width}x${geom.height})` : '';
     const hasChildren = Boolean(node.children && node.children.length > 0);
-    lines.push(`${pad}${parts.join(' ')} [${meta.join(', ')}]${hasChildren ? ':' : ''}`);
-    node.children?.forEach((c) => renderNode(c, indent + 1, lines));
+    lines.push(`${pad}${parts.join(' ')} [${meta.join(', ')}]${geomSuffix}${hasChildren ? ':' : ''}`);
+    node.children?.forEach((c) => renderNode(c, indent + 1, lines, elementMap));
     return;
   }
 
@@ -34,7 +43,7 @@ function renderNode(node: SemanticTreeNode, indent: number, lines: string[]): vo
     const lvl = node.level ?? 2;
     const text = node.text ? ` ${quote(node.text)}` : '';
     lines.push(`${pad}h${lvl}${text}${node.children?.length ? ':' : ''}`);
-    node.children?.forEach((c) => renderNode(c, indent + 1, lines));
+    node.children?.forEach((c) => renderNode(c, indent + 1, lines, elementMap));
     return;
   }
 
@@ -42,21 +51,21 @@ function renderNode(node: SemanticTreeNode, indent: number, lines: string[]): vo
     const label = node.name ? ` ${quote(node.name)}` : '';
     const suffix = node.children?.length ? ':' : node.text ? `: ${quote(node.text)}` : '';
     lines.push(`${pad}${node.role}${label} [modal]${suffix}`);
-    node.children?.forEach((c) => renderNode(c, indent + 1, lines));
+    node.children?.forEach((c) => renderNode(c, indent + 1, lines, elementMap));
     return;
   }
 
   if (node.kind === 'alert') {
     const suffix = node.children?.length ? ':' : node.text ? `: ${quote(node.text)}` : '';
     lines.push(`${pad}${node.role}${suffix}`);
-    node.children?.forEach((c) => renderNode(c, indent + 1, lines));
+    node.children?.forEach((c) => renderNode(c, indent + 1, lines, elementMap));
     return;
   }
 
   if (node.kind === 'table') {
     const label = node.name ? ` ${quote(node.name)}` : '';
     lines.push(`${pad}table${label} (${node.children?.length ?? 0} rows):`);
-    node.children?.forEach((c) => renderNode(c, indent + 1, lines));
+    node.children?.forEach((c) => renderNode(c, indent + 1, lines, elementMap));
     return;
   }
 
@@ -66,7 +75,7 @@ function renderNode(node: SemanticTreeNode, indent: number, lines: string[]): vo
       lines.push(`${pad}row:${textPart}`);
     } else {
       lines.push(`${pad}row${textPart}:`);
-      node.children.forEach((c) => renderNode(c, indent + 1, lines));
+      node.children.forEach((c) => renderNode(c, indent + 1, lines, elementMap));
     }
     return;
   }
@@ -75,7 +84,7 @@ function renderNode(node: SemanticTreeNode, indent: number, lines: string[]): vo
     const label = node.name ? ` ${quote(node.name)}` : '';
     if (node.children && node.children.length > 0) {
       lines.push(`${pad}${node.role}${label}:`);
-      node.children.forEach((c) => renderNode(c, indent + 1, lines));
+      node.children.forEach((c) => renderNode(c, indent + 1, lines, elementMap));
     } else if (node.text) {
       lines.push(`${pad}${node.role}${label}: ${quote(node.text)}`);
     }
@@ -89,10 +98,13 @@ function renderNode(node: SemanticTreeNode, indent: number, lines: string[]): vo
 
 export function formatSemanticSnapshot(
   snap: RawUiSnapshot,
-  options: { windowTitle?: string; includeLayoutAudit?: boolean } = {}
+  options: { windowTitle?: string; includeLayoutAudit?: boolean; mode?: 'compact' | 'ux' } = {}
 ): string {
   const lines: string[] = [];
   const winTitle = options.windowTitle || snap.title || '(untitled)';
+  const isUx = options.mode === 'ux';
+  const elementMap = isUx ? new Map(snap.elements.map((e) => [e.ref, e])) : undefined;
+
   lines.push(
     `window: ${quote(winTitle)} (${snap.viewport.width}x${snap.viewport.height}) | route: ${snap.route}`
   );
@@ -107,7 +119,7 @@ export function formatSemanticSnapshot(
     lines.push('  (empty document)');
   } else {
     for (const node of snap.tree) {
-      renderNode(node, 1, lines);
+      renderNode(node, 1, lines, elementMap);
     }
   }
 
@@ -122,8 +134,10 @@ export function formatSemanticSnapshot(
   if (options.includeLayoutAudit !== false && snap.layoutIssues.length > 0) {
     lines.push(`layout_issues (${snap.layoutIssues.length}):`);
     for (const issue of snap.layoutIssues.slice(0, 10)) {
+      const sev = isUx && issue.severity ? `[${issue.severity}] ` : '';
+      const sug = isUx && issue.suggestion ? ` | fix: ${issue.suggestion}` : '';
       lines.push(
-        `  - [${issue.type}] ${issue.ref ? `${issue.ref} ` : ''}${issue.target}: ${issue.detail}`
+        `  - ${sev}[${issue.type}] ${issue.ref ? `${issue.ref} ` : ''}${issue.target}: ${issue.detail}${sug}`
       );
     }
   }
@@ -132,22 +146,23 @@ export function formatSemanticSnapshot(
 }
 
 function elementSignature(el: SemanticElement): string {
-  const parts = [el.role, el.name || el.testId || el.tag];
-  return parts.join('::');
+  const nameOrTag = el.name || el.testId || el.tag;
+  return `${el.role}::${nameOrTag}`;
 }
 
-function elementStateSummary(el: SemanticElement): string {
-  const s = el.states;
-  return JSON.stringify({
-    v: el.value ?? '',
-    d: Boolean(s.disabled),
-    c: s.checked,
-    sel: s.selected,
-    exp: s.expanded,
-    cur: s.current,
-    inv: Boolean(s.invalid),
-    occ: s.occludedBy ?? '',
-  });
+function elementStatesEqual(a: SemanticElement, b: SemanticElement): boolean {
+  const sa = a.states;
+  const sb = b.states;
+  return (
+    (a.value ?? '') === (b.value ?? '') &&
+    Boolean(sa.disabled) === Boolean(sb.disabled) &&
+    sa.checked === sb.checked &&
+    sa.selected === sb.selected &&
+    sa.expanded === sb.expanded &&
+    sa.current === sb.current &&
+    Boolean(sa.invalid) === Boolean(sb.invalid) &&
+    (sa.occludedBy ?? '') === (sb.occludedBy ?? '')
+  );
 }
 
 function collectNodesByKind(nodes: SemanticTreeNode[], kind: 'dialog' | 'alert'): string[] {
@@ -216,7 +231,7 @@ export function computeSnapshotDiff(prev: RawUiSnapshot | null, next: RawUiSnaps
     }
     const common = Math.min(prevList.length, nextList.length);
     for (let i = 0; i < common; i++) {
-      if (elementStateSummary(prevList[i]) !== elementStateSummary(nextList[i])) {
+      if (!elementStatesEqual(prevList[i], nextList[i])) {
         const el = nextList[i];
         const details: string[] = [];
         if (el.value !== prevList[i].value) details.push(`value=${quote(el.value ?? '')}`);
@@ -345,6 +360,161 @@ export function formatSnapshotDiff(
     lines.push(`errors (${newErrors.length}):`);
     for (const e of newErrors.slice(-5)) {
       lines.push(`  - [${e.level}] ${e.text}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+export function formatStyleInspection(info: ElementStyleInspection): string {
+  if (!info.found) {
+    return `Element not found: ${info.error ?? 'unknown target'}`;
+  }
+  const lines: string[] = [];
+  const header = `${info.role ?? info.tag ?? 'element'}${info.name ? ` ${quote(info.name)}` : ''}${
+    info.ref ? ` (${info.ref})` : ''
+  }`;
+  lines.push(`## UI Inspection: ${header}`);
+  if (info.bbox) {
+    lines.push(
+      `- **Geometry**: x=${info.bbox.x}px, y=${info.bbox.y}px, size=${info.bbox.width}x${info.bbox.height}px`
+    );
+  }
+  if (info.boxModel) {
+    lines.push(
+      `- **Box Model**: padding=${info.boxModel.padding} | margin=${info.boxModel.margin} | border=${info.boxModel.borderWidth} | sizing=${info.boxModel.boxSizing}`
+    );
+  }
+  if (info.layout) {
+    const l = info.layout;
+    const flexInfo = l.flexDirection
+      ? ` flex=${l.flexDirection} align=${l.alignItems} justify=${l.justifyContent} gap=${l.gap}`
+      : '';
+    const gridInfo = l.gridTemplateColumns ? ` gridCols=${l.gridTemplateColumns} gap=${l.gap}` : '';
+    lines.push(
+      `- **Layout**: display=${l.display} position=${l.position}${flexInfo}${gridInfo} overflow=${l.overflowX}/${l.overflowY} z=${l.zIndex} opacity=${l.opacity}`
+    );
+  }
+  if (info.typography) {
+    const t = info.typography;
+    lines.push(
+      `- **Typography**: ${t.fontSize} / ${t.lineHeight} weight=${t.fontWeight} family=${t.fontFamily} align=${t.textAlign}${
+        t.isTruncated ? ' [TRUNCATED]' : ''
+      }`
+    );
+  }
+  if (info.visual) {
+    const v = info.visual;
+    lines.push(
+      `- **Visual**: color=${v.color} | bg=${v.backgroundColor} (effective=${v.effectiveBackgroundColor}) | radius=${v.borderRadius} | cursor=${v.cursor}`
+    );
+    if (v.boxShadow !== 'none' || v.backdropFilter !== 'none') {
+      lines.push(`  - shadow=${v.boxShadow} | backdrop=${v.backdropFilter}`);
+    }
+  }
+  if (info.contrast) {
+    const c = info.contrast;
+    lines.push(
+      `- **WCAG Contrast**: **${c.ratio}:1** (${c.isLargeText ? 'large text' : 'normal text'} — AA: ${
+        c.aa ? 'PASS' : 'FAIL'
+      }, AAA: ${c.aaa ? 'PASS' : 'FAIL'})`
+    );
+  }
+  if (info.hitTarget) {
+    const h = info.hitTarget;
+    lines.push(
+      `- **Hit Target**: ${h.width}x${h.height}px (>=24px: ${h.meetsMin24 ? 'PASS' : 'FAIL'}, >=32px: ${
+        h.meetsMin32 ? 'PASS' : 'FAIL'
+      })`
+    );
+  }
+  if (info.relation) {
+    const r = info.relation;
+    const alignments = [
+      r.alignedTop ? 'top' : '',
+      r.alignedCenterY ? 'centerY' : '',
+      r.alignedBottom ? 'bottom' : '',
+      r.alignedLeft ? 'left' : '',
+      r.alignedCenterX ? 'centerX' : '',
+      r.alignedRight ? 'right' : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
+    lines.push(
+      `- **Relation vs ${r.targetName}**: dx=${r.dx}px dy=${r.dy}px gapX=${r.gapX}px gapY=${r.gapY}px | aligned=[${
+        alignments || 'none'
+      }]${r.overlaps ? ` | OVERLAPS (${r.overlapAreaPx}px²)` : ''}`
+    );
+  }
+  if (info.hoverDiff) {
+    const entries = Object.entries(info.hoverDiff);
+    lines.push(
+      `- **Hover State Diff**: ${
+        entries.length === 0
+          ? '(no visual style change on hover)'
+          : entries.map(([k, v]) => `${k}: ${v.before} -> ${v.after}`).join('; ')
+      }`
+    );
+  }
+  if (info.focusDiff) {
+    const entries = Object.entries(info.focusDiff);
+    lines.push(
+      `- **Focus State Diff**: ${
+        entries.length === 0
+          ? '(no visual style change on focus)'
+          : entries.map(([k, v]) => `${k}: ${v.before} -> ${v.after}`).join('; ')
+      }`
+    );
+  }
+  return lines.join('\n');
+}
+
+export function formatUxAuditReport(report: UxAuditReport): string {
+  const lines: string[] = [];
+  lines.push(
+    `## UI/UX Audit (Score: ${report.score}/100) — ${report.viewport.width}x${report.viewport.height} @${report.viewport.devicePixelRatio}x (${report.detectedTheme} theme)`
+  );
+  lines.push(
+    `- **Summary**: interactive=${report.summary.totalInteractive}, unlabeled=${report.summary.unlabeledInteractive}, contrastFails=${report.summary.lowContrastCount}, overlaps=${report.summary.overlapCount}, truncated=${report.summary.truncatedCount}, smallTargets=${report.summary.smallTargetCount}, misaligned=${report.summary.misalignedCount}, horizontalOverflow=${report.summary.horizontalOverflow}`
+  );
+
+  const countEntries = Object.entries(report.issueCounts);
+  if (countEntries.length > 0) {
+    lines.push(`- **Issues by Type**: ${countEntries.map(([k, v]) => `${k}=${v}`).join(', ')}`);
+  }
+
+  if (report.issues.length === 0) {
+    lines.push('- **Findings**: (0 UI/UX issues detected)');
+  } else {
+    lines.push(`\n### Findings (${report.issues.length})`);
+    for (const iss of report.issues.slice(0, 30)) {
+      const sev = iss.severity ? `[${iss.severity.toUpperCase()}] ` : '';
+      const box = iss.bbox ? ` (${iss.bbox.x},${iss.bbox.y} ${iss.bbox.width}x${iss.bbox.height})` : '';
+      lines.push(
+        `- ${sev}[${iss.type}] ${iss.ref ? `${iss.ref} ` : ''}${iss.target}${box}: ${iss.detail}${
+          iss.suggestion ? ` — Fix: ${iss.suggestion}` : ''
+        }`
+      );
+    }
+  }
+
+  if (report.typography.fontFamilies.length > 0 || report.typography.headingIssues.length > 0) {
+    lines.push('\n### Typography & Headings');
+    if (report.typography.fontFamilies.length > 0) {
+      lines.push(`- **Font Families**: ${report.typography.fontFamilies.join(', ')}`);
+    }
+    if (report.typography.fontSizes.length > 0) {
+      lines.push(
+        `- **Font Size Scale**: ${report.typography.fontSizes.map((s) => `${s.size}(${s.count})`).join(', ')}`
+      );
+    }
+    if (report.typography.headingHierarchy.length > 0) {
+      lines.push(
+        `- **Headings**: ${report.typography.headingHierarchy.map((h) => `h${h.level} "${h.text}"`).join(' -> ')}`
+      );
+    }
+    if (report.typography.headingIssues.length > 0) {
+      lines.push(`- **Heading Warnings**: ${report.typography.headingIssues.join('; ')}`);
     }
   }
 

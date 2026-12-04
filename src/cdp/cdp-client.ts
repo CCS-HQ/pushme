@@ -186,6 +186,18 @@ export class CdpClient implements PageTransport {
     });
   }
 
+  onNavigate(listener: () => void): void {
+    this.on('Page.frameNavigated', (params) => {
+      const frame = params.frame as { parentId?: string } | undefined;
+      if (!frame || !frame.parentId) {
+        listener();
+      }
+    });
+    this.on('Runtime.executionContextDestroyed', () => {
+      listener();
+    });
+  }
+
   private emit(event: string, params: Record<string, unknown>): void {
     const set = this.listeners.get(event);
     if (!set) return;
@@ -431,25 +443,35 @@ export class CdpClient implements PageTransport {
     const clickCount = options.clickCount ?? 1;
     const buttons = button === 'left' ? 1 : button === 'right' ? 2 : 4;
 
-    await this.dispatchMouseMove(x, y);
+    const batch: Array<Promise<unknown>> = [
+      this.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x,
+        y,
+        button: 'none',
+      }),
+    ];
     for (let i = 1; i <= clickCount; i++) {
-      await this.send('Input.dispatchMouseEvent', {
-        type: 'mousePressed',
-        x,
-        y,
-        button,
-        buttons,
-        clickCount: i,
-      });
-      await this.send('Input.dispatchMouseEvent', {
-        type: 'mouseReleased',
-        x,
-        y,
-        button,
-        buttons: 0,
-        clickCount: i,
-      });
+      batch.push(
+        this.send('Input.dispatchMouseEvent', {
+          type: 'mousePressed',
+          x,
+          y,
+          button,
+          buttons,
+          clickCount: i,
+        }),
+        this.send('Input.dispatchMouseEvent', {
+          type: 'mouseReleased',
+          x,
+          y,
+          button,
+          buttons: 0,
+          clickCount: i,
+        })
+      );
     }
+    await Promise.all(batch);
   }
 
   async dispatchDragAndDrop(
@@ -457,19 +479,21 @@ export class CdpClient implements PageTransport {
     fromY: number,
     toX: number,
     toY: number,
-    steps = 12
+    steps = 8
   ): Promise<void> {
     const numSteps = Math.max(4, steps);
-    await this.dispatchMouseMove(fromX, fromY);
-    await this.send('Input.dispatchMouseEvent', {
-      type: 'mousePressed',
-      x: fromX,
-      y: fromY,
-      button: 'left',
-      buttons: 1,
-      clickCount: 1,
-    });
-    await new Promise((r) => setTimeout(r, 40));
+    await Promise.all([
+      this.dispatchMouseMove(fromX, fromY),
+      this.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: fromX,
+        y: fromY,
+        button: 'left',
+        buttons: 1,
+        clickCount: 1,
+      }),
+    ]);
+    await new Promise((r) => setTimeout(r, 12));
 
     for (let i = 1; i <= numSteps; i++) {
       const t = i / numSteps;
@@ -482,10 +506,10 @@ export class CdpClient implements PageTransport {
         button: 'left',
         buttons: 1,
       });
-      await new Promise((r) => setTimeout(r, 15));
+      await new Promise((r) => setTimeout(r, 6));
     }
 
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 12));
     await this.send('Input.dispatchMouseEvent', {
       type: 'mouseReleased',
       x: toX,
@@ -518,24 +542,26 @@ export class CdpClient implements PageTransport {
     const known = KEY_DEFINITIONS[key];
 
     if (known) {
-      await this.send('Input.dispatchKeyEvent', {
-        type: known.text && modifierMask === 0 ? 'keyDown' : 'rawKeyDown',
-        key: known.key,
-        code: known.code,
-        windowsVirtualKeyCode: known.windowsVirtualKeyCode,
-        nativeVirtualKeyCode: known.windowsVirtualKeyCode,
-        modifiers: modifierMask,
-        text: modifierMask === 0 ? known.text : undefined,
-        unmodifiedText: modifierMask === 0 ? known.text : undefined,
-      });
-      await this.send('Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key: known.key,
-        code: known.code,
-        windowsVirtualKeyCode: known.windowsVirtualKeyCode,
-        nativeVirtualKeyCode: known.windowsVirtualKeyCode,
-        modifiers: modifierMask,
-      });
+      await Promise.all([
+        this.send('Input.dispatchKeyEvent', {
+          type: known.text && modifierMask === 0 ? 'keyDown' : 'rawKeyDown',
+          key: known.key,
+          code: known.code,
+          windowsVirtualKeyCode: known.windowsVirtualKeyCode,
+          nativeVirtualKeyCode: known.windowsVirtualKeyCode,
+          modifiers: modifierMask,
+          text: modifierMask === 0 ? known.text : undefined,
+          unmodifiedText: modifierMask === 0 ? known.text : undefined,
+        }),
+        this.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: known.key,
+          code: known.code,
+          windowsVirtualKeyCode: known.windowsVirtualKeyCode,
+          nativeVirtualKeyCode: known.windowsVirtualKeyCode,
+          modifiers: modifierMask,
+        }),
+      ]);
       return;
     }
 
@@ -548,27 +574,94 @@ export class CdpClient implements PageTransport {
         ? `Digit${upper}`
         : undefined;
 
-      await this.send('Input.dispatchKeyEvent', {
-        type: modifierMask === 0 ? 'keyDown' : 'rawKeyDown',
-        key,
-        code,
-        windowsVirtualKeyCode: vk,
-        nativeVirtualKeyCode: vk,
-        modifiers: modifierMask,
-        text: modifierMask === 0 ? key : undefined,
-        unmodifiedText: modifierMask === 0 ? key : undefined,
-      });
-      await this.send('Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key,
-        code,
-        windowsVirtualKeyCode: vk,
-        nativeVirtualKeyCode: vk,
-        modifiers: modifierMask,
-      });
+      await Promise.all([
+        this.send('Input.dispatchKeyEvent', {
+          type: modifierMask === 0 ? 'keyDown' : 'rawKeyDown',
+          key,
+          code,
+          windowsVirtualKeyCode: vk,
+          nativeVirtualKeyCode: vk,
+          modifiers: modifierMask,
+          text: modifierMask === 0 ? key : undefined,
+          unmodifiedText: modifierMask === 0 ? key : undefined,
+        }),
+        this.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key,
+          code,
+          windowsVirtualKeyCode: vk,
+          nativeVirtualKeyCode: vk,
+          modifiers: modifierMask,
+        }),
+      ]);
       return;
     }
 
     await this.dispatchInsertText(key);
+  }
+
+  async captureScreenshot(
+    options: {
+      format?: 'jpeg' | 'png' | 'webp';
+      quality?: number;
+      clip?: { x: number; y: number; width: number; height: number; scale?: number };
+    } = {}
+  ): Promise<string> {
+    const format = options.format ?? 'jpeg';
+    const params: Record<string, unknown> = {
+      format,
+      fromSurface: true,
+    };
+    if (format !== 'png' && options.quality !== undefined) {
+      params.quality = options.quality;
+    }
+    if (options.clip) {
+      params.clip = {
+        x: options.clip.x,
+        y: options.clip.y,
+        width: options.clip.width,
+        height: options.clip.height,
+        scale: options.clip.scale ?? 1,
+      };
+    }
+    const res = await this.send<{ data: string }>('Page.captureScreenshot', params);
+    return res.data;
+  }
+
+  async setViewport(config: {
+    width: number;
+    height: number;
+    deviceScaleFactor?: number;
+  }): Promise<void> {
+    await this.send('Emulation.setDeviceMetricsOverride', {
+      width: config.width,
+      height: config.height,
+      deviceScaleFactor: config.deviceScaleFactor ?? 1,
+      mobile: false,
+    });
+  }
+
+  async clearViewport(): Promise<void> {
+    await this.send('Emulation.clearDeviceMetricsOverride');
+  }
+
+  async setEmulatedMedia(options: {
+    colorScheme?: 'light' | 'dark' | 'no-preference';
+    reducedMotion?: 'reduce' | 'no-preference';
+  }): Promise<void> {
+    const features: Array<{ name: string; value: string }> = [];
+    if (options.colorScheme) {
+      features.push({
+        name: 'prefers-color-scheme',
+        value: options.colorScheme === 'no-preference' ? '' : options.colorScheme,
+      });
+    }
+    if (options.reducedMotion) {
+      features.push({
+        name: 'prefers-reduced-motion',
+        value: options.reducedMotion === 'no-preference' ? '' : options.reducedMotion,
+      });
+    }
+    await this.send('Emulation.setEmulatedMedia', { features });
   }
 }

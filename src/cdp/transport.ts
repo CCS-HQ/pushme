@@ -20,5 +20,17 @@ export interface PageTransport {
   dispatchInsertText(text: string): Promise<void>;
   dispatchKey(key: string, modifiers?: Array<'Alt' | 'Control' | 'Meta' | 'Shift'>): Promise<void>;
   onConsole?(listener: ConsoleEventListener): void;
+  onNavigate?(listener: () => void): void;
   setIpcMocks?(mocks: IpcMockRule[]): Promise<void>;
+  captureScreenshot?(options?: {
+    format?: 'jpeg' | 'png' | 'webp';
+    quality?: number;
+    clip?: { x: number; y: number; width: number; height: number; scale?: number };
+  }): Promise<string>;
+  setViewport?(config: { width: number; height: number; deviceScaleFactor?: number }): Promise<void>;
+  clearViewport?(): Promise<void>;
+  setEmulatedMedia?(options: {
+    colorScheme?: 'light' | 'dark' | 'no-preference';
+    reducedMotion?: 'reduce' | 'no-preference';
+  }): Promise<void>;
 }

@@ -47,15 +47,13 @@ function getFlag(flags: Map<string, string[]>, name: string): string | undefined
 }
 
 async function waitForHydration(session: SessionManager, timeoutMs = 25_000): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const snap = await session.captureSnapshot({ includeLayoutAudit: false });
-    if (snap.raw.stats.totalInteractive > 0) {
-      await new Promise((r) => setTimeout(r, 700));
-      return;
-    }
-    await new Promise((r) => setTimeout(r, 400));
-  }
+  await session
+    .waitFor({
+      type: 'element_visible',
+      locator: { css: 'button, a[href], input:not([type="hidden"]), [role="button"], [role="tab"]' },
+      timeoutMs,
+    })
+    .catch(() => null);
 }
 
 async function openTargetSession(session: SessionManager, flags: Map<string, string[]>): Promise<boolean> {

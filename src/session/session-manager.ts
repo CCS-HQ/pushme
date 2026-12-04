@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { analyzeTauriProject } from '../analyzer/tauri-analyzer.js';
 import { BridgeClient } from '../bridge/bridge-client.js';
 import { CdpClient } from '../cdp/cdp-client.js';
@@ -20,13 +22,17 @@ import type {
   AppMap,
   CdpTarget,
   ConsoleLogEntry,
+  ElementStyleInspection,
   IpcMockRule,
   IpcTraceEntry,
   RawUiSnapshot,
   RecordedStep,
+  ScreenshotOptions,
   SemanticElement,
   SemanticLocator,
   SnapshotDiff,
+  UxAuditReport,
+  ViewportConfig,
 } from '../types.js';
 
 interface PreparedTargetInfo {
@@ -81,6 +87,7 @@ export class SessionManager {
   private recordingEnabled = true;
   private activeMocks: IpcMockRule[] = [];
   private appMap: AppMap | null = null;
+  private probeReady = false;
 
   get isConnected(): boolean {
     return Boolean(this.transport?.connected);
@@ -145,11 +152,14 @@ export class SessionManager {
     this.cdpHost = handle.host;
     this.cdpPort = handle.cdpPort;
 
-    const targets = await waitForCdpTargets(handle.cdpPort, {
-      host: handle.host,
-      timeoutMs: options.startupTimeoutMs ?? 20_000,
-      urlIncludes: options.urlIncludes,
-    });
+    const targets =
+      handle.targets.length > 0
+        ? handle.targets
+        : await waitForCdpTargets(handle.cdpPort, {
+            host: handle.host,
+            timeoutMs: options.startupTimeoutMs ?? 20_000,
+            urlIncludes: options.urlIncludes,
+          });
 
     await this.attachToTarget(targets[0]);
     const snap = await this.captureSnapshot({ includeLayoutAudit: true });
@@ -243,6 +253,7 @@ export class SessionManager {
     bridge.setWindowLabel(chosen.label);
     await bridge.addInitScript(PROBE_SCRIPT);
     await bridge.evaluate(PROBE_SCRIPT, false);
+    this.probeReady = true;
 
     this.transport = bridge;
     this.cdpPort = null;
@@ -306,6 +317,7 @@ export class SessionManager {
       const bridge = this.transport as BridgeClient;
       await bridge.focusWindow(chosen.id);
       await bridge.evaluate(PROBE_SCRIPT, false);
+      this.probeReady = true;
       this.activeTarget = chosen;
     } else {
       await this.attachToTarget(chosen);
@@ -330,9 +342,13 @@ export class SessionManager {
     client.onConsole((entry) => {
       this.pushConsole(entry);
     });
+    client.onNavigate(() => {
+      this.probeReady = false;
+    });
 
     await client.addInitScript(PROBE_SCRIPT);
     await client.evaluate(PROBE_SCRIPT, false);
+    this.probeReady = true;
 
     this.transport = client;
     this.activeTarget = target;
@@ -360,14 +376,29 @@ export class SessionManager {
 
   private async ensureProbe(): Promise<PageTransport> {
     const t = this.requireTransport();
-    const ready = await t.evaluate<boolean>('Boolean(window.__PUSHME__)', false);
-    if (!ready) {
+    if (!this.probeReady) {
       await t.evaluate(PROBE_SCRIPT, false);
       if (this.activeMocks.length > 0) {
         await t.evaluate(`window.__PUSHME__.setIpcMocks(${JSON.stringify(this.activeMocks)})`, false);
       }
+      this.probeReady = true;
     }
     return t;
+  }
+
+  private async evalProbe<T>(expression: string, awaitPromise = false): Promise<T> {
+    const t = await this.ensureProbe();
+    try {
+      return await t.evaluate<T>(expression, awaitPromise);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/Cannot read properties of undefined|__PUSHME__|is not defined/i.test(msg)) {
+        this.probeReady = false;
+        await this.ensureProbe();
+        return await t.evaluate<T>(expression, awaitPromise);
+      }
+      throw err;
+    }
   }
 
   private enrichLocatorWithI18n(locator?: SemanticLocator): SemanticLocator | undefined {
@@ -421,6 +452,7 @@ export class SessionManager {
       maxElements?: number;
       includeLayoutAudit?: boolean;
       diffOnly?: boolean;
+      mode?: 'compact' | 'ux';
     } = {}
   ): Promise<{
     raw: RawUiSnapshot;
@@ -428,8 +460,7 @@ export class SessionManager {
     formatted: string;
     diffText: string;
   }> {
-    const t = await this.ensureProbe();
-    const raw = await t.evaluate<RawUiSnapshot>(
+    const raw = await this.evalProbe<RawUiSnapshot>(
       `window.__PUSHME__.snapshot(${JSON.stringify({
         scope: options.scope,
         preferTopLayer: options.preferTopLayer,
@@ -444,6 +475,7 @@ export class SessionManager {
     const formatted = formatSemanticSnapshot(raw, {
       windowTitle: raw.title || this.activeTarget?.title,
       includeLayoutAudit: options.includeLayoutAudit ?? true,
+      mode: options.mode ?? 'compact',
     });
 
     this.lastSnapshot = raw;
@@ -457,8 +489,7 @@ export class SessionManager {
     css?: string;
     limit?: number;
   }): Promise<{ total: number; matches: SemanticElement[]; error?: string }> {
-    const t = await this.ensureProbe();
-    return await t.evaluate(
+    return await this.evalProbe(
       `window.__PUSHME__.queryElements(${JSON.stringify(query)})`,
       false
     );
@@ -470,8 +501,7 @@ export class SessionManager {
     content?: string;
     error?: string;
   }> {
-    const t = await this.ensureProbe();
-    return await t.evaluate(
+    return await this.evalProbe(
       `window.__PUSHME__.getEditorContent(${JSON.stringify({
         ref: target?.ref,
         locator: this.enrichLocatorWithI18n(target?.locator),
@@ -486,9 +516,8 @@ export class SessionManager {
     layoutIssues: RawUiSnapshot['layoutIssues'];
     processLogs?: { stdout: string[]; stderr: string[] };
   }> {
-    const t = await this.ensureProbe();
     const limit = options.limit ?? 40;
-    const ipcTraces = await t.evaluate<IpcTraceEntry[]>(
+    const ipcTraces = await this.evalProbe<IpcTraceEntry[]>(
       `window.__PUSHME__.getIpcTraces(0, ${limit})`,
       false
     );
@@ -509,11 +538,222 @@ export class SessionManager {
     };
   }
 
+  async fastCheckText(text: string): Promise<boolean> {
+    return await this.evalProbe<boolean>(`window.__PUSHME__.fastCheckText(${JSON.stringify(text)})`, false);
+  }
+
+  async getRoute(): Promise<string> {
+    return await this.evalProbe<string>('window.__PUSHME__.getRoute()', false);
+  }
+
+  async inspectElement(options: {
+    ref?: string;
+    locator?: SemanticLocator;
+    compareWith?: { ref?: string; locator?: SemanticLocator };
+    checkHover?: boolean;
+    checkFocus?: boolean;
+  }): Promise<ElementStyleInspection> {
+    const targetPayload = {
+      ref: options.ref,
+      locator: this.enrichLocatorWithI18n(options.locator),
+    };
+    const comparePayload = options.compareWith
+      ? {
+          ref: options.compareWith.ref,
+          locator: this.enrichLocatorWithI18n(options.compareWith.locator),
+        }
+      : undefined;
+
+    const info = await this.evalProbe<ElementStyleInspection>(
+      `window.__PUSHME__.inspectElement(${JSON.stringify(targetPayload)}, ${JSON.stringify({
+        compareWith: comparePayload,
+      })})`,
+      false
+    );
+
+    if (!info.found || !info.bbox) {
+      return info;
+    }
+
+    const t = this.requireTransport();
+    const cx = Math.round(info.bbox.x + info.bbox.width / 2);
+    const cy = Math.round(info.bbox.y + info.bbox.height / 2);
+
+    if (options.checkHover) {
+      const before = await this.evalProbe<Record<string, string> | null>(
+        `window.__PUSHME__.captureVisualSnapshot(${JSON.stringify(targetPayload)})`,
+        false
+      );
+      await t.dispatchMouseMove(cx, cy);
+      await new Promise((r) => setTimeout(r, 40));
+      const after = await this.evalProbe<Record<string, string> | null>(
+        `window.__PUSHME__.captureVisualSnapshot(${JSON.stringify(targetPayload)})`,
+        false
+      );
+      await t.dispatchMouseMove(0, 0).catch(() => {});
+      const diff: Record<string, { before: string; after: string }> = {};
+      if (before && after) {
+        for (const k of Object.keys(before)) {
+          if (before[k] !== after[k]) {
+            diff[k] = { before: before[k], after: after[k] };
+          }
+        }
+      }
+      info.hoverDiff = diff;
+    }
+
+    if (options.checkFocus) {
+      const before = await this.evalProbe<Record<string, string> | null>(
+        `window.__PUSHME__.captureVisualSnapshot(${JSON.stringify(targetPayload)})`,
+        false
+      );
+      await this.evalProbe(
+        `window.__PUSHME__.focusElement(${JSON.stringify(targetPayload)})`,
+        false
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      const after = await this.evalProbe<Record<string, string> | null>(
+        `window.__PUSHME__.captureVisualSnapshot(${JSON.stringify(targetPayload)})`,
+        false
+      );
+      const diff: Record<string, { before: string; after: string }> = {};
+      if (before && after) {
+        for (const k of Object.keys(before)) {
+          if (before[k] !== after[k]) {
+            diff[k] = { before: before[k], after: after[k] };
+          }
+        }
+      }
+      info.focusDiff = diff;
+    }
+
+    return info;
+  }
+
+  async auditUx(options: { scope?: string; preferTopLayer?: boolean } = {}): Promise<UxAuditReport> {
+    return await this.evalProbe<UxAuditReport>(
+      `window.__PUSHME__.auditUx(${JSON.stringify({
+        scope: options.scope,
+        preferTopLayer: options.preferTopLayer,
+      })})`,
+      false
+    );
+  }
+
+  async setViewport(config: ViewportConfig): Promise<{
+    width: number;
+    height: number;
+    deviceScaleFactor: number;
+    colorScheme?: string;
+    reducedMotion?: string;
+  }> {
+    const t = this.requireTransport();
+    if (config.reset) {
+      if (t.clearViewport) await t.clearViewport();
+      if (t.setEmulatedMedia) await t.setEmulatedMedia({ colorScheme: 'no-preference', reducedMotion: 'no-preference' });
+    } else {
+      if (config.width && config.height) {
+        if (!t.setViewport) {
+          throw new Error(`Current transport (${t.kind}) does not support viewport resizing.`);
+        }
+        await t.setViewport({
+          width: config.width,
+          height: config.height,
+          deviceScaleFactor: config.deviceScaleFactor ?? 1,
+        });
+      }
+      if ((config.colorScheme || config.reducedMotion) && t.setEmulatedMedia) {
+        await t.setEmulatedMedia({
+          colorScheme: config.colorScheme,
+          reducedMotion: config.reducedMotion,
+        });
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 40));
+    const dims = await this.evalProbe<{ width: number; height: number; devicePixelRatio: number }>(
+      '({ width: window.innerWidth, height: window.innerHeight, devicePixelRatio: window.devicePixelRatio || 1 })',
+      false
+    );
+    return {
+      width: dims.width,
+      height: dims.height,
+      deviceScaleFactor: dims.devicePixelRatio,
+      colorScheme: config.colorScheme,
+      reducedMotion: config.reducedMotion,
+    };
+  }
+
+  async captureScreenshot(options: ScreenshotOptions = {}): Promise<{
+    base64: string;
+    mimeType: string;
+    width?: number;
+    height?: number;
+    savedPath?: string;
+  }> {
+    const t = this.requireTransport();
+    if (!t.captureScreenshot) {
+      throw new Error(`Screenshot capture is not supported on transport "${t.kind}".`);
+    }
+
+    const format = options.format ?? 'jpeg';
+    const quality = format === 'png' ? undefined : (options.quality ?? 80);
+    let clip = options.clip;
+
+    if (!clip && (options.ref || options.locator)) {
+      const info = await this.evalProbe<PreparedTargetInfo & { bbox?: { x: number; y: number; width: number; height: number } }>(
+        `window.__PUSHME__.prepareForInteraction(${JSON.stringify({
+          ref: options.ref,
+          locator: this.enrichLocatorWithI18n(options.locator),
+        })})`,
+        false
+      );
+      if (!info.found || !info.bbox) {
+        throw new Error(`Screenshot target not found (${options.ref ?? JSON.stringify(options.locator)}).`);
+      }
+      const pad = options.padding ?? 8;
+      const vp = await this.evalProbe<{ w: number; h: number }>(
+        '({ w: window.innerWidth, h: window.innerHeight })',
+        false
+      );
+      const x = Math.max(0, Math.floor(info.bbox.x - pad));
+      const y = Math.max(0, Math.floor(info.bbox.y - pad));
+      const right = Math.min(vp.w, Math.ceil(info.bbox.x + info.bbox.width + pad));
+      const bottom = Math.min(vp.h, Math.ceil(info.bbox.y + info.bbox.height + pad));
+      clip = {
+        x,
+        y,
+        width: Math.max(1, right - x),
+        height: Math.max(1, bottom - y),
+      };
+    }
+
+    const base64 = await t.captureScreenshot({
+      format,
+      quality,
+      clip: clip ? { ...clip, scale: 1 } : undefined,
+    });
+
+    let savedPath: string | undefined;
+    if (options.savePath) {
+      savedPath = path.resolve(options.savePath);
+      await fs.mkdir(path.dirname(savedPath), { recursive: true });
+      await fs.writeFile(savedPath, Buffer.from(base64, 'base64'));
+    }
+
+    return {
+      base64,
+      mimeType: format === 'png' ? 'image/png' : format === 'webp' ? 'image/webp' : 'image/jpeg',
+      width: clip ? clip.width : undefined,
+      height: clip ? clip.height : undefined,
+      savedPath,
+    };
+  }
+
   async act(req: ActionRequest): Promise<ActionExecutionResult> {
     const t = await this.ensureProbe();
     const prevSnapshot =
       this.lastSnapshot ?? (await this.captureSnapshot({ includeLayoutAudit: false })).raw;
-    const beforeIpcId = await t.evaluate<number>('window.__PUSHME__.getLastIpcId()', false);
     const beforeConsoleLen = this.consoleLogs.length;
 
     const enrichedLocator = this.enrichLocatorWithI18n(req.locator);
@@ -528,20 +768,22 @@ export class SessionManager {
       req.action !== 'editor_set' &&
       !(req.action === 'scroll' && !req.ref && !enrichedLocator);
 
-    if (needsTarget) {
-      if (!req.ref && !enrichedLocator) {
-        throw new Error(`Action "${req.action}" requires either "ref" (e.g. "@e3") or "locator".`);
-      }
-      resolvedInfo = await t.evaluate<PreparedTargetInfo>(
-        `window.__PUSHME__.prepareForInteraction(${JSON.stringify({
-          ref: req.ref,
-          locator: enrichedLocator,
-        })})`,
-        false
-      );
+    if (needsTarget && !req.ref && !enrichedLocator) {
+      throw new Error(`Action "${req.action}" requires either "ref" (e.g. "@e3") or "locator".`);
+    }
 
-      if (!resolvedInfo.found || !resolvedInfo.center) {
-        const fresh = await this.captureSnapshot({ includeLayoutAudit: true });
+    const prep = await this.evalProbe<{ lastIpcId: number; target: PreparedTargetInfo | null }>(
+      `window.__PUSHME__.prepareAndGetIpc(${JSON.stringify(
+        needsTarget ? { ref: req.ref, locator: enrichedLocator } : null
+      )})`,
+      false
+    );
+    const beforeIpcId = prep.lastIpcId;
+    resolvedInfo = prep.target;
+
+    if (needsTarget) {
+      if (!resolvedInfo || !resolvedInfo.found || !resolvedInfo.center) {
+        const fresh = await this.captureSnapshot({ includeLayoutAudit: false });
         return {
           ok: false,
           action: req.action,
@@ -555,7 +797,7 @@ export class SessionManager {
       }
 
       if (resolvedInfo.disabled && req.action !== 'hover' && req.action !== 'scroll') {
-        const fresh = await this.captureSnapshot({ includeLayoutAudit: true });
+        const fresh = await this.captureSnapshot({ includeLayoutAudit: false });
         return {
           ok: false,
           action: req.action,
@@ -594,13 +836,13 @@ export class SessionManager {
         await t.dispatchMouseMove(cx, cy);
         break;
       case 'focus':
-        await t.evaluate(
+        await this.evalProbe(
           `window.__PUSHME__.focusElement(${JSON.stringify({ ref: req.ref, locator: enrichedLocator })})`,
           false
         );
         break;
       case 'clear': {
-        const res = await t.evaluate<{ ok: boolean; error?: string }>(
+        const res = await this.evalProbe<{ ok: boolean; error?: string }>(
           `window.__PUSHME__.clearInput(${JSON.stringify({ ref: req.ref, locator: enrichedLocator })})`,
           false
         );
@@ -609,7 +851,7 @@ export class SessionManager {
       }
       case 'fill': {
         await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 1 });
-        const clearRes = await t.evaluate<{ ok: boolean; error?: string }>(
+        const clearRes = await this.evalProbe<{ ok: boolean; error?: string }>(
           `window.__PUSHME__.clearInput(${JSON.stringify({ ref: req.ref, locator: enrichedLocator })})`,
           false
         );
@@ -639,13 +881,22 @@ export class SessionManager {
       }
       case 'select_option': {
         if (req.value === undefined) throw new Error('Action "select_option" requires "value".');
-        const res = await t.evaluate<{ ok: boolean; error?: string }>(
+        let res = await this.evalProbe<{ ok: boolean; isCustomSelect?: boolean; error?: string }>(
           `window.__PUSHME__.setSelectOption(${JSON.stringify({
             ref: req.ref,
             locator: enrichedLocator,
           })}, ${JSON.stringify(req.value)})`,
           false
         );
+        if (!res.ok && res.isCustomSelect) {
+          res = await this.evalProbe<{ ok: boolean; error?: string }>(
+            `window.__PUSHME__.selectCustomOption(${JSON.stringify({
+              ref: req.ref,
+              locator: enrichedLocator,
+            })}, ${JSON.stringify(req.value)})`,
+            true
+          );
+        }
         if (!res.ok) throw new Error(res.error || 'Failed to select option');
         break;
       }
@@ -664,7 +915,7 @@ export class SessionManager {
       case 'scroll': {
         const dir = req.direction ?? 'down';
         const amt = req.amount ?? 400;
-        await t.evaluate(
+        await this.evalProbe(
           `window.__PUSHME__.scrollTarget(${JSON.stringify(
             req.ref || enrichedLocator ? { ref: req.ref, locator: enrichedLocator } : null
           )}, ${JSON.stringify(dir)}, ${amt})`,
@@ -676,7 +927,7 @@ export class SessionManager {
         let toX = cx + (req.offsetX ?? 0);
         let toY = cy + (req.offsetY ?? 0);
         if (req.targetRef || enrichedTargetLocator) {
-          const destInfo = await t.evaluate<PreparedTargetInfo>(
+          const destInfo = await this.evalProbe<PreparedTargetInfo>(
             `window.__PUSHME__.prepareForInteraction(${JSON.stringify({
               ref: req.targetRef,
               locator: enrichedTargetLocator,
@@ -684,7 +935,7 @@ export class SessionManager {
             false
           );
           if (!destInfo.found || !destInfo.center) {
-            const fresh = await this.captureSnapshot({ includeLayoutAudit: true });
+            const fresh = await this.captureSnapshot({ includeLayoutAudit: false });
             return {
               ok: false,
               action: req.action,
@@ -701,7 +952,7 @@ export class SessionManager {
         } else if (req.offsetX === undefined && req.offsetY === undefined) {
           throw new Error('drag_and_drop requires targetRef/targetLocator or offsetX/offsetY.');
         }
-        await t.dispatchDragAndDrop(cx, cy, toX, toY, 12);
+        await t.dispatchDragAndDrop(cx, cy, toX, toY, 8);
         break;
       }
       case 'scroll_until_visible': {
@@ -714,33 +965,20 @@ export class SessionManager {
           throw new Error('scroll_until_visible requires targetLocator/locator or text.');
         }
 
-        let found = false;
-        for (let step = 0; step <= maxScrolls; step++) {
-          const matched = await t.evaluate<boolean>(
-            `window.__PUSHME__.checkCondition(${JSON.stringify(
-              searchLocator
-                ? { type: 'element_visible', locator: searchLocator }
-                : { type: 'text_appear', text: searchText }
-            )})`,
-            false
-          );
-          if (matched) {
-            found = true;
-            break;
-          }
-          if (step === maxScrolls) break;
-          const scrollRes = await t.evaluate<{ scrolled: boolean; atEnd: boolean }>(
-            `window.__PUSHME__.scrollTarget(${JSON.stringify(
-              req.ref || enrichedLocator ? { ref: req.ref, locator: enrichedLocator } : null
-            )}, ${JSON.stringify(dir)}, ${amt})`,
-            false
-          );
-          await new Promise((r) => setTimeout(r, 120));
-          if (scrollRes.atEnd && !scrollRes.scrolled) break;
-        }
+        const scrollRes = await this.evalProbe<{ found: boolean; scrollsDone: number }>(
+          `window.__PUSHME__.scrollUntilVisibleAsync(${JSON.stringify({
+            containerTarget: req.ref || enrichedLocator ? { ref: req.ref, locator: enrichedLocator } : null,
+            searchLocator,
+            searchText,
+            direction: dir,
+            amount: amt,
+            maxScrolls,
+          })})`,
+          true
+        );
 
-        if (!found) {
-          const fresh = await this.captureSnapshot({ includeLayoutAudit: true });
+        if (!scrollRes.found) {
+          const fresh = await this.captureSnapshot({ includeLayoutAudit: false });
           return {
             ok: false,
             action: req.action,
@@ -755,7 +993,7 @@ export class SessionManager {
         break;
       }
       case 'editor_set': {
-        const res = await t.evaluate<{
+        const res = await this.evalProbe<{
           ok: boolean;
           error?: string;
           needsCdpReplace?: boolean;
@@ -783,20 +1021,19 @@ export class SessionManager {
     }
 
     const settleMs = req.settleMs ?? 150;
-    if (settleMs > 0) {
-      await new Promise((r) => setTimeout(r, settleMs));
-    }
-
-    await this.ensureProbe();
-
-    const nextSnapshot = await t.evaluate<RawUiSnapshot>(
-      `window.__PUSHME__.snapshot(${JSON.stringify({ includeLayoutAudit: true })})`,
-      false
+    const quietMs = req.quietMs ?? 35;
+    const post = await this.evalProbe<{ snapshot: RawUiSnapshot; newIpc: IpcTraceEntry[] }>(
+      `window.__PUSHME__.postActionCapture(${JSON.stringify({
+        settleMs,
+        quietMs,
+        beforeIpcId,
+        includeLayoutAudit: req.includeLayoutAudit ?? false,
+      })})`,
+      true
     );
-    const newIpc = await t.evaluate<IpcTraceEntry[]>(
-      `window.__PUSHME__.getIpcTraces(${beforeIpcId}, 30)`,
-      false
-    );
+
+    const nextSnapshot = post.snapshot;
+    const newIpc = post.newIpc;
     const newErrors = this.consoleLogs
       .slice(beforeConsoleLen)
       .filter((l) => l.level === 'error' || l.level === 'exception');
@@ -849,45 +1086,29 @@ export class SessionManager {
     elapsedMs: number;
     snapshotText: string;
   }> {
-    const t = await this.ensureProbe();
     const timeoutMs = cond.timeoutMs ?? 8000;
-    const pollMs = cond.pollIntervalMs ?? 200;
-    const start = Date.now();
-
     const initialRoute = this.lastSnapshot?.route ?? '';
-    const sinceIpcId = await t.evaluate<number>('window.__PUSHME__.getLastIpcId()', false);
+    const sinceIpcId = await this.evalProbe<number>('window.__PUSHME__.getLastIpcId()', false);
     const enrichedLoc = this.enrichLocatorWithI18n(cond.locator);
 
-    while (Date.now() - start <= timeoutMs) {
-      await this.ensureProbe();
-      const matched = await t.evaluate<boolean>(
-        `window.__PUSHME__.checkCondition(${JSON.stringify({
-          type: cond.type,
-          text: cond.text,
-          ref: cond.ref,
-          locator: enrichedLoc,
-          expected: cond.expected,
-          command: cond.command,
-          initialRoute,
-          sinceIpcId,
-        })})`,
-        false
-      );
-      if (matched) {
-        const snap = await this.captureSnapshot({ includeLayoutAudit: true });
-        return {
-          satisfied: true,
-          elapsedMs: Date.now() - start,
-          snapshotText: snap.formatted,
-        };
-      }
-      await new Promise((r) => setTimeout(r, pollMs));
-    }
+    const res = await this.evalProbe<{ satisfied: boolean; elapsedMs: number }>(
+      `window.__PUSHME__.waitForConditionAsync(${JSON.stringify({
+        type: cond.type,
+        text: cond.text,
+        ref: cond.ref,
+        locator: enrichedLoc,
+        expected: cond.expected,
+        command: cond.command,
+        initialRoute,
+        sinceIpcId,
+      })}, ${timeoutMs})`,
+      true
+    );
 
-    const snap = await this.captureSnapshot({ includeLayoutAudit: true });
+    const snap = await this.captureSnapshot({ includeLayoutAudit: false });
     return {
-      satisfied: false,
-      elapsedMs: Date.now() - start,
+      satisfied: res.satisfied,
+      elapsedMs: res.elapsedMs,
       snapshotText: snap.formatted,
     };
   }
@@ -905,6 +1126,7 @@ export class SessionManager {
   }
 
   private async disconnectTransportOnly(): Promise<void> {
+    this.probeReady = false;
     if (this.transport) {
       await this.transport.close().catch(() => {});
       this.transport = null;

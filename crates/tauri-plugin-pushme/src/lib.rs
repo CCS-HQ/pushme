@@ -126,6 +126,7 @@ async fn run_ws_server<R: Runtime>(
     log::info!("[tauri-plugin-pushme] Listening on ws://{addr}");
 
     while let Ok((stream, _peer)) = listener.accept().await {
+        let _ = stream.set_nodelay(true);
         let app_clone = app.clone();
         let state_clone = state.clone();
         tauri::async_runtime::spawn(async move {
@@ -170,55 +171,89 @@ async fn run_ws_server<R: Runtime>(
 async fn handle_http_eval_result(mut stream: TcpStream, state: &Arc<PushmeState>) {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
-    let mut header_end: Option<usize> = None;
-    let mut content_len: usize = 0;
 
-    while buf.len() < 4 * 1024 * 1024 {
-        let n = match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut tmp)).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-            Ok(Ok(n)) => n,
-        };
-        buf.extend_from_slice(&tmp[..n]);
-        if header_end.is_none() {
+    loop {
+        let mut header_end: Option<usize> = None;
+        let mut content_len: usize = 0;
+        let mut close_requested = false;
+
+        while buf.len() < 4 * 1024 * 1024 {
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 header_end = Some(pos + 4);
                 let headers = String::from_utf8_lossy(&buf[..pos]);
+                let mut first_line = true;
                 for line in headers.lines() {
+                    if first_line {
+                        first_line = false;
+                        if line.contains("HTTP/1.0") {
+                            close_requested = true;
+                        }
+                        continue;
+                    }
                     if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        let key = k.trim();
+                        let val = v.trim();
+                        if key.eq_ignore_ascii_case("content-length") {
+                            content_len = val.parse::<usize>().unwrap_or(0);
+                        } else if key.eq_ignore_ascii_case("connection") {
+                            if val.eq_ignore_ascii_case("close") {
+                                close_requested = true;
+                            } else if val.eq_ignore_ascii_case("keep-alive") {
+                                close_requested = false;
+                            }
                         }
                     }
                 }
                 if buf.starts_with(b"OPTIONS ") {
                     let _ = stream
                         .write_all(
-                            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
                         )
                         .await;
-                    return;
+                    let consumed = pos + 4 + content_len.min(buf.len().saturating_sub(pos + 4));
+                    buf.drain(..consumed);
+                    header_end = None;
+                    content_len = 0;
+                    if close_requested {
+                        return;
+                    }
+                    continue;
+                }
+                if buf.len() >= pos + 4 + content_len {
+                    break;
                 }
             }
-        }
-        if let Some(end) = header_end {
-            if buf.len() >= end + content_len {
-                break;
-            }
-        }
-    }
 
-    if let Some(end) = header_end {
+            let wait_dur = if buf.is_empty() {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(3)
+            };
+            let n = match tokio::time::timeout(wait_dur, stream.read(&mut tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(n)) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        let Some(end) = header_end else {
+            return;
+        };
         let body_end = (end + content_len).min(buf.len());
         if let Ok(payload) = serde_json::from_slice::<EvalResultPayload>(&buf[end..body_end]) {
             state.registry.resolve(payload);
         }
-    }
+        buf.drain(..body_end);
 
-    let _ = stream
-        .write_all(
-            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-        )
-        .await;
+        let resp: &[u8] = if close_requested {
+            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        } else {
+            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\nok"
+        };
+        if stream.write_all(resp).await.is_err() || close_requested {
+            return;
+        }
+    }
 }
 
 async fn handle_request<R: Runtime>(
@@ -259,6 +294,19 @@ async fn handle_request<R: Runtime>(
                     BridgeResponse::success(id, json!({ "focused": win.label() }))
                 }
                 None => BridgeResponse::failure(id, "Window not found"),
+            }
+        }
+        "window_resize" => {
+            let label = req.params.get("window").and_then(|v| v.as_str());
+            let width = req.params.get("width").and_then(|v| v.as_f64());
+            let height = req.params.get("height").and_then(|v| v.as_f64());
+            match (find_window(app, label), width, height) {
+                (Some(win), Some(w), Some(h)) => {
+                    let _ = win.set_size(tauri::LogicalSize::new(w, h));
+                    BridgeResponse::success(id, json!({ "window": win.label(), "width": w, "height": h }))
+                }
+                (None, _, _) => BridgeResponse::failure(id, "Window not found"),
+                _ => BridgeResponse::failure(id, "Missing params.width or params.height"),
             }
         }
         "set_init_script" => {
@@ -329,7 +377,7 @@ mod tests {
         let mut client = TcpStream::connect(addr).await.expect("connect");
         let body = r#"{"request_id":"eval-http-1","ok":true,"value":{"hello":"macos"},"error":null}"#;
         let req = format!(
-            "POST /__pushme_eval_result HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /__pushme_eval_result HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         client.write_all(req.as_bytes()).await.expect("write");
@@ -344,5 +392,49 @@ mod tests {
         let payload = rx.await.expect("resolved payload");
         assert!(payload.ok);
         assert_eq!(payload.value.unwrap()["hello"], "macos");
+    }
+
+    #[tokio::test]
+    async fn reuses_single_tcp_connection_with_http_keep_alive() {
+        let state = Arc::new(PushmeState::default());
+        let rx1 = state.registry.register("eval-ka-1".to_string());
+        let rx2 = state.registry.register("eval-ka-2".to_string());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let state_clone = state.clone();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_http_eval_result(stream, &state_clone).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+
+        let body1 = r#"{"request_id":"eval-ka-1","ok":true,"value":1,"error":null}"#;
+        let req1 = format!(
+            "POST /__pushme_eval_result HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{body1}",
+            body1.len()
+        );
+        client.write_all(req1.as_bytes()).await.expect("write1");
+        let mut buf1 = [0u8; 512];
+        let n1 = client.read(&mut buf1).await.expect("read1");
+        let s1 = String::from_utf8_lossy(&buf1[..n1]);
+        assert!(s1.contains("Connection: keep-alive"));
+
+        let body2 = r#"{"request_id":"eval-ka-2","ok":true,"value":2,"error":null}"#;
+        let req2 = format!(
+            "POST /__pushme_eval_result HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body2}",
+            body2.len()
+        );
+        client.write_all(req2.as_bytes()).await.expect("write2");
+        let mut buf2 = Vec::new();
+        client.read_to_end(&mut buf2).await.expect("read2");
+        let s2 = String::from_utf8_lossy(&buf2);
+        assert!(s2.starts_with("HTTP/1.1 200 OK"));
+
+        server.await.expect("server join");
+        assert_eq!(rx1.await.unwrap().value.unwrap(), 1);
+        assert_eq!(rx2.await.unwrap().value.unwrap(), 2);
     }
 }

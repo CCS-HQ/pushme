@@ -4,11 +4,11 @@
 
 **Zero-Screenshot Semantic AI Testing Platform for Tauri Desktop Apps**
 
-面向 **Tauri 桌面应用** 的 **100% 零截图、纯语义** AI 自动化测试平台  
-内置 **MCP Server（22 个工具）** · **独立 CLI Runner** · **跨平台 Rust Bridge 插件（`tauri-plugin-pushme`）**
+面向 **Tauri 桌面应用** 的 **高速语义 + 精准 UI/UX** AI 自动化测试平台  
+内置 **MCP Server（26 个工具）** · **独立 CLI Runner** · **跨平台 Rust Bridge 插件（`tauri-plugin-pushme`）**
 
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app/)
-[![MCP](https://img.shields.io/badge/MCP-22%20Tools-6E56CF)](https://modelcontextprotocol.io/)
+[![MCP](https://img.shields.io/badge/MCP-26%20Tools-6E56CF)](https://modelcontextprotocol.io/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563)](#平台支持矩阵)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](./package.json)
 
@@ -56,7 +56,8 @@ flowchart LR
 
 | 能力模块 | 关键特性 |
 | :--- | :--- |
-| **纯语义感知与复杂组件** | 提取精简 ARIA/DOM + Shadow DOM 交互树（支持 `diffOnly` / `preferTopLayer`）；内置 `drag_and_drop`（`@dnd-kit`）、`scroll_until_visible`（虚拟列表）与 `editor_set` / `ui_editor_get`（CodeMirror 6 / Monaco） |
+| **纯语义感知与复杂组件** | O(N) 零回流提取精简 ARIA/DOM + Shadow DOM 交互树（支持 `diffOnly` / `preferTopLayer` / `mode="ux"`）；事件驱动自适应等待；内置 `drag_and_drop`（`@dnd-kit`）、`scroll_until_visible`（虚拟列表）、Radix/shadcn 自定义下拉与 `editor_set` / `ui_editor_get`（CodeMirror 6 / Monaco） |
+| **精准 UI/UX 审查与按需截图** | `ui_inspect` 测量盒模型/排版/颜色/WCAG 2.1 对比度/相对对齐与 Hover·Focus 状态 Diff；`ui_ux_audit` 10 维自动体检并输出 0-100 UX 评分；`ui_viewport` 切换响应式视口与深浅色主题；`ui_screenshot` 按需截取元素/视口图 |
 | **测试沙盒与零侵入 IPC Mock** | `--sandbox` 隔离 `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`，支持 `backupPaths` 测试前备份与结束后自动还原；`ipc_mock` 双层拦截任意 Tauri `invoke()`，模拟返回值、错误与延迟 |
 | **静态应用认知 (`analyze`)** | 扫描 `tauri.conf.json`、Rust `#[tauri::command]`、前端路由/状态导航与弹窗图（`navigationGraph`）、`locales/*.json` 多语言双向词典（`i18nAliases`）与 UI → Rust `invoke()` 调用边 |
 | **主动自愈与自主探索** | `run` / `flow_replay` **默认主动自愈**（优先本地零 Token：i18n 双向词典 + 滚动探测 + 语义匹配，配置 Key 时自动升级 LLM 并输出 `.healed.yaml`）；`explore` 自主遍历安全视图生成冒烟 YAML，支持自然语言 `action: goal` 锁定为 `.lock.yaml` |
@@ -198,14 +199,15 @@ claude mcp add pushme-tauri -- node /path/to/pushme/dist/cli.js
 
 </details>
 
-### MCP 工具清单（22 Tools）
+### MCP 工具清单（26 Tools）
 
 | 分类 | 工具名称 | 用途 |
 | :--- | :--- | :--- |
 | **生命周期与连接** | `app_launch`, `app_connect`, `app_connect_bridge`, `app_close`, `app_status` | 拉起应用（支持沙盒与备份还原），或附着 CDP / `tauri-plugin-pushme` Bridge |
 | **多窗口管理** | `window_list`, `window_switch` | 列出并切换多 Tauri WebView 窗口 |
-| **语义感知与诊断** | `ui_snapshot`, `ui_query`, `ui_editor_get`, `ui_diagnostics` | 获取精简语义树、检索元素、读取 CodeMirror/Monaco 内容、查看 IPC 追踪与 Console/布局问题 |
-| **交互与等待** | `ui_act`, `ui_wait` | 点击、输入、快捷键、`drag_and_drop`、`scroll_until_visible`、`editor_set` 与条件等待（每次返回增量 Diff + IPC + 报错） |
+| **语义感知与诊断** | `ui_snapshot`, `ui_query`, `ui_editor_get`, `ui_diagnostics` | 获取精简语义树（支持 `mode="ux"` 坐标输出）、检索元素、读取编辑器、查看 IPC 与 Console/布局问题 |
+| **UI/UX 深度审查与视觉** | `ui_inspect`, `ui_ux_audit`, `ui_viewport`, `ui_screenshot` | 计算样式/WCAG 对比度/元素对齐/Hover·Focus Diff、10 维 UX 体检评分、响应式/深浅色切换、按需元素/视口截图 |
+| **交互与等待** | `ui_act`, `ui_wait` | 点击、输入、快捷键、`drag_and_drop`、`scroll_until_visible`、`editor_set` 与事件驱动条件等待（返回增量 Diff + IPC + 报错） |
 | **零侵入 IPC Mock** | `ipc_mock`, `ipc_mock_clear` | 动态拦截任意 `invoke()` 并返回指定数据、错误或延迟 |
 | **静态分析与探索** | `app_analyze`, `app_explore` | 扫描源码生成 AppMap（含 i18n 双向词典与导航图）；自主安全遍历并生成冒烟 YAML |
 | **语义工作流** | `flow_export`, `flow_replay` | 导出并回放语义 YAML（支持 `${VAR}`、自然语言 `goal` 与主动自愈） |

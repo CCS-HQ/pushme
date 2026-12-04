@@ -22,38 +22,96 @@ const IGNORED_DIRS = new Set([
   'out',
 ]);
 
-async function walkFiles(dir: string, exts: Set<string>, out: string[] = [], depth = 0): Promise<string[]> {
-  if (depth > 8) return out;
+async function walkFilesGrouped(
+  dir: string,
+  exts: Set<string>,
+  depth = 0
+): Promise<Map<string, string[]>> {
+  const grouped = new Map<string, string[]>();
+  for (const ext of exts) grouped.set(ext, []);
+  if (depth > 8) return grouped;
+
   let entries;
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
   } catch {
-    return out;
+    return grouped;
   }
+
+  const subPromises: Array<Promise<Map<string, string[]>>> = [];
   for (const entry of entries) {
     if (entry.isDirectory()) {
       if (IGNORED_DIRS.has(entry.name)) continue;
-      await walkFiles(path.join(dir, entry.name), exts, out, depth + 1);
+      subPromises.push(walkFilesGrouped(path.join(dir, entry.name), exts, depth + 1));
     } else if (entry.isFile()) {
       const ext = path.extname(entry.name).toLowerCase();
-      if (exts.has(ext)) {
-        out.push(path.join(dir, entry.name));
+      const bucket = grouped.get(ext);
+      if (bucket) {
+        bucket.push(path.join(dir, entry.name));
       }
     }
   }
-  return out;
+
+  if (subPromises.length > 0) {
+    const subResults = await Promise.all(subPromises);
+    for (const sub of subResults) {
+      for (const [ext, files] of sub.entries()) {
+        if (files.length > 0) {
+          grouped.get(ext)!.push(...files);
+        }
+      }
+    }
+  }
+  return grouped;
 }
 
-function lineNumberAt(content: string, index: number): number {
-  let line = 1;
-  for (let i = 0; i < index; i++) {
-    if (content.charCodeAt(i) === 10) line++;
+async function mapConcurrent<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        results[idx] = await fn(items[idx], idx);
+      }
+    })
+  );
+  return results;
+}
+
+function buildLineIndex(content: string): number[] {
+  const starts = [0];
+  let idx = content.indexOf('\n');
+  while (idx !== -1) {
+    starts.push(idx + 1);
+    idx = content.indexOf('\n', idx + 1);
   }
-  return line;
+  return starts;
+}
+
+function lineNumberAt(lineStarts: number[], index: number): number {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineStarts[mid] <= index) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return hi + 1;
 }
 
 function parseRustCommands(content: string, relFile: string): TauriCommandInfo[] {
   const results: TauriCommandInfo[] = [];
+  const lineStarts = buildLineIndex(content);
   const re =
     /#\[\s*(?:tauri::)?command(?:\([^)]*\))?\s*\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?(async\s+)?fn\s+([a-zA-Z0-9_]+)\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*->\s*([^\{;]+))?/gms;
 
@@ -62,7 +120,7 @@ function parseRustCommands(content: string, relFile: string): TauriCommandInfo[]
     results.push({
       name: m[2],
       file: relFile,
-      line: lineNumberAt(content, m.index),
+      line: lineNumberAt(lineStarts, m.index),
       isAsync: Boolean(m[1]),
       params: m[3].replace(/\s+/g, ' ').trim().slice(0, 160),
       returnType: m[4]?.replace(/\s+/g, ' ').trim().slice(0, 100),
@@ -88,6 +146,7 @@ function parseFrontendFile(
   const invokes: FrontendInvokeEdge[] = [];
   const tKeys = new Set<string>();
   const stateViews = new Set<string>();
+  const lineStarts = buildLineIndex(content);
 
   const routePatterns = [
     /<Route\b[^>]*\bpath\s*=\s*["'`]([^"'`]+)["'`][^>]*(?:\belement\s*=\s*\{?\s*<([A-Za-z0-9_]+))?/g,
@@ -120,7 +179,7 @@ function parseFrontendFile(
     invokes.push({
       command: im[1],
       file: relFile,
-      line: lineNumberAt(content, im.index),
+      line: lineNumberAt(lineStarts, im.index),
     });
   }
 
@@ -178,12 +237,11 @@ function flattenJsonTranslations(
   return out;
 }
 
-async function scanI18nLocales(feRoot: string): Promise<{
+async function scanI18nLocalesFromFiles(jsonFiles: string[]): Promise<{
   i18nLocales: string[];
   i18nEntries: I18nEntry[];
   i18nAliases: Record<string, string[]>;
 }> {
-  const jsonFiles = await walkFiles(feRoot, new Set(['.json']));
   const localeFiles = jsonFiles.filter((f) =>
     /(?:^|[\\/])(locales?|i18n|lang)(?:[\\/]|$)/i.test(f) &&
     !/package\.json|tsconfig/i.test(f)
@@ -196,18 +254,22 @@ async function scanI18nLocales(feRoot: string): Promise<{
   const byLocale = new Map<string, Record<string, string>>();
   const allKeys = new Set<string>();
 
-  for (const file of localeFiles) {
+  const localeResults = await mapConcurrent(localeFiles, 16, async (file) => {
     const locale = path.basename(file, '.json');
     try {
       const raw = await fs.readFile(file, 'utf8');
       const parsed = JSON.parse(raw);
       const flat = flattenJsonTranslations(parsed);
-      if (Object.keys(flat).length === 0) continue;
-      byLocale.set(locale, flat);
-      for (const k of Object.keys(flat)) allKeys.add(k);
+      return { locale, flat };
     } catch {
-      // Ignore malformed JSON locale file
+      return null;
     }
+  });
+
+  for (const item of localeResults) {
+    if (!item || Object.keys(item.flat).length === 0) continue;
+    byLocale.set(item.locale, item.flat);
+    for (const k of Object.keys(item.flat)) allKeys.add(k);
   }
 
   const i18nLocales = [...byLocale.keys()].sort();
@@ -321,22 +383,42 @@ export async function analyzeTauriProject(
     }
   }
 
-  const rustFiles = await walkFiles(tauriDir, new Set(['.rs']));
-  const rustCommands: TauriCommandInfo[] = [];
-  for (const file of rustFiles) {
-    const content = await fs.readFile(file, 'utf8').catch(() => '');
-    const rel = path.relative(absRoot, file).replace(/\\/g, '/');
-    rustCommands.push(...parseRustCommands(content, rel));
-  }
-
   const feRoot = await fs
     .stat(path.join(absRoot, 'src'))
     .then(() => path.join(absRoot, 'src'))
     .catch(() => absRoot);
 
-  const i18nData = await scanI18nLocales(feRoot);
-  const feFiles = await walkFiles(feRoot, new Set(['.ts', '.tsx', '.js', '.jsx', '.vue', '.svelte']));
+  const [rustGrouped, feGrouped] = await Promise.all([
+    walkFilesGrouped(tauriDir, new Set(['.rs'])),
+    walkFilesGrouped(feRoot, new Set(['.json', '.ts', '.tsx', '.js', '.jsx', '.vue', '.svelte'])),
+  ]);
 
+  const rustFiles = rustGrouped.get('.rs') ?? [];
+  const jsonFiles = feGrouped.get('.json') ?? [];
+  const feFiles = [
+    ...(feGrouped.get('.ts') ?? []),
+    ...(feGrouped.get('.tsx') ?? []),
+    ...(feGrouped.get('.js') ?? []),
+    ...(feGrouped.get('.jsx') ?? []),
+    ...(feGrouped.get('.vue') ?? []),
+    ...(feGrouped.get('.svelte') ?? []),
+  ];
+
+  const [rustCommandBatches, i18nData, parsedFeBatches] = await Promise.all([
+    mapConcurrent(rustFiles, 32, async (file) => {
+      const content = await fs.readFile(file, 'utf8').catch(() => '');
+      const rel = path.relative(absRoot, file).replace(/\\/g, '/');
+      return parseRustCommands(content, rel);
+    }),
+    scanI18nLocalesFromFiles(jsonFiles),
+    mapConcurrent(feFiles, 32, async (file) => {
+      const content = await fs.readFile(file, 'utf8').catch(() => '');
+      const rel = path.relative(absRoot, file).replace(/\\/g, '/');
+      return { rel, parsed: parseFrontendFile(content, rel) };
+    }),
+  ]);
+
+  const rustCommands: TauriCommandInfo[] = rustCommandBatches.flat();
   const routes: FrontendRouteInfo[] = [];
   const allTestIds: Array<{ id: string; file: string }> = [];
   const invokeEdges: FrontendInvokeEdge[] = [];
@@ -344,10 +426,7 @@ export async function analyzeTauriProject(
   const navigationGraph: NavigationNode[] = [];
   const seenNavIds = new Set<string>();
 
-  for (const file of feFiles) {
-    const content = await fs.readFile(file, 'utf8').catch(() => '');
-    const rel = path.relative(absRoot, file).replace(/\\/g, '/');
-    const parsed = parseFrontendFile(content, rel);
+  for (const { rel, parsed } of parsedFeBatches) {
 
     routes.push(...parsed.routes);
     for (const id of parsed.testIds) {

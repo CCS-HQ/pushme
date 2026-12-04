@@ -10,9 +10,14 @@ import { BridgeClient } from '../src/bridge/bridge-client.js';
 import { findFreePort } from '../src/cdp/launcher.js';
 import { parseFlowYaml, recordedStepsToFlow, serializeFlowYaml } from '../src/flow/flow-engine.js';
 import {
+  PROBE_SCRIPT,
+} from '../src/probe/probe-script.js';
+import {
   computeSnapshotDiff,
   formatSemanticSnapshot,
   formatSnapshotDiff,
+  formatStyleInspection,
+  formatUxAuditReport,
 } from '../src/probe/snapshot-formatter.js';
 import { renderAuditHtml, renderFlowSuiteHtml } from '../src/report/html-report.js';
 import { createSandbox } from '../src/sandbox/sandbox-manager.js';
@@ -504,5 +509,114 @@ describe('flow-engine serialization and html-report', () => {
       processStdoutWarnings: ['[WARN] tray icon failed'],
     });
     expect(auditHtml).toContain('get_providers: 7x');
+  });
+
+  it('validates PROBE_SCRIPT syntax and formats ux snapshot, inspection, and ux audit reports', () => {
+    expect(() => new Function(PROBE_SCRIPT)).not.toThrow();
+
+    const uxSnap = formatSemanticSnapshot(
+      {
+        capturedAt: 1,
+        title: 'UX App',
+        url: 'http://localhost/',
+        route: '/',
+        viewport: { width: 1280, height: 800 },
+        tree: [{ kind: 'interactive', role: 'button', ref: '@e1', name: 'Submit' }],
+        elements: [
+          {
+            ref: '@e1',
+            role: 'button',
+            tag: 'button',
+            name: 'Submit',
+            states: { inViewport: true },
+            bbox: { x: 20, y: 40, width: 90, height: 36 },
+            locator: { role: 'button', name: 'Submit', tag: 'button' },
+          },
+        ],
+        scrollables: [],
+        layoutIssues: [
+          {
+            type: 'low_contrast',
+            severity: 'error',
+            ref: '@e1',
+            target: 'button "Submit"',
+            detail: 'Contrast 2.1:1 < 4.5:1',
+            suggestion: 'Darken text color.',
+          },
+        ],
+        stats: { totalInteractive: 1, visibleInteractive: 1, totalNodes: 4 },
+      },
+      { mode: 'ux' }
+    );
+    expect(uxSnap).toContain('@(20,40 90x36)');
+    expect(uxSnap).toContain('[error] [low_contrast]');
+    expect(uxSnap).toContain('fix: Darken text color.');
+
+    const inspectMd = formatStyleInspection({
+      found: true,
+      ref: '@e1',
+      role: 'button',
+      name: 'Submit',
+      bbox: { x: 20, y: 40, width: 90, height: 36 },
+      typography: {
+        fontFamily: 'Inter',
+        fontSize: '14px',
+        fontWeight: '600',
+        lineHeight: '20px',
+        letterSpacing: '0px',
+        textAlign: 'center',
+        whiteSpace: 'nowrap',
+        textOverflow: 'ellipsis',
+        isTruncated: false,
+      },
+      contrast: {
+        foreground: 'rgb(17, 24, 39)',
+        background: 'rgb(255, 255, 255)',
+        ratio: 16.7,
+        isLargeText: false,
+        aa: true,
+        aaa: true,
+      },
+      hitTarget: { width: 90, height: 36, meetsMin24: true, meetsMin32: true },
+    });
+    expect(inspectMd).toContain('WCAG Contrast');
+    expect(inspectMd).toContain('16.7:1');
+    expect(inspectMd).toContain('AA: PASS');
+
+    const auditMd = formatUxAuditReport({
+      auditedAt: 1,
+      viewport: { width: 1280, height: 800, devicePixelRatio: 1 },
+      detectedTheme: 'light',
+      score: 88,
+      issueCounts: { low_contrast: 1 },
+      issues: [
+        {
+          type: 'low_contrast',
+          severity: 'warning',
+          ref: '@e2',
+          target: 'span "Muted"',
+          detail: 'Contrast 2.8:1 < WCAG AA 4.5:1',
+        },
+      ],
+      typography: {
+        fontFamilies: ['Inter'],
+        fontSizes: [{ size: '14px', count: 10 }],
+        headingHierarchy: [{ level: 1, text: 'Dashboard' }],
+        headingIssues: [],
+      },
+      summary: {
+        totalInteractive: 10,
+        unlabeledInteractive: 0,
+        lowContrastCount: 1,
+        overlapCount: 0,
+        truncatedCount: 0,
+        smallTargetCount: 0,
+        misalignedCount: 0,
+        horizontalOverflow: false,
+      },
+    });
+    expect(auditMd).toContain('Score: 88/100');
+    expect(auditMd).toContain('light theme');
+    expect(auditMd).toContain('low_contrast=1');
   });
 });

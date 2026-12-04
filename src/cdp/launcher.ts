@@ -31,12 +31,15 @@ export interface LaunchOptions {
   userDataDir?: string;
   /** Max time to wait for CDP endpoint & first WebView window */
   startupTimeoutMs?: number;
+  /** Optional URL substring filter for initial CDP target matching */
+  urlIncludes?: string;
 }
 
 export interface LaunchedAppHandle {
   pid: number;
   cdpPort: number;
   host: string;
+  targets: CdpTarget[];
   process: ChildProcess;
   tempProfileDir?: string;
   sandboxRoot?: string;
@@ -91,6 +94,7 @@ export async function waitForCdpTargets(
   const deadline = Date.now() + timeoutMs;
 
   let lastError = 'CDP endpoint did not respond';
+  let delayMs = 30;
 
   while (Date.now() < deadline) {
     const abortReason = options.shouldAbort?.();
@@ -112,7 +116,8 @@ export async function waitForCdpTargets(
       lastError = err instanceof Error ? err.message : String(err);
     }
 
-    await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, delayMs));
+    delayMs = Math.min(150, Math.round(delayMs * 1.5));
   }
 
   throw new Error(
@@ -241,10 +246,12 @@ export async function launchTauriApp(options: LaunchOptions): Promise<LaunchedAp
     }
   };
 
+  let targets: CdpTarget[] = [];
   try {
-    await waitForCdpTargets(cdpPort, {
+    targets = await waitForCdpTargets(cdpPort, {
       host,
       timeoutMs: options.startupTimeoutMs ?? 25_000,
+      urlIncludes: options.urlIncludes,
       shouldAbort: () => {
         if (spawnError) {
           return `Failed to spawn app process: ${spawnError.message}`;
@@ -271,6 +278,7 @@ export async function launchTauriApp(options: LaunchOptions): Promise<LaunchedAp
     pid: child.pid ?? -1,
     cdpPort,
     host,
+    targets,
     process: child,
     tempProfileDir,
     sandboxRoot: sandboxHandle?.rootDir,

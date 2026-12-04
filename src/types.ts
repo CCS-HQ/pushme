@@ -77,11 +77,161 @@ export interface ScrollableArea {
   maxScrollLeft: number;
 }
 
+export type LayoutIssueType =
+  | 'occluded'
+  | 'truncated'
+  | 'broken_image'
+  | 'offscreen_focused'
+  | 'overlap'
+  | 'horizontal_overflow'
+  | 'clipped_overlay'
+  | 'low_contrast'
+  | 'small_target'
+  | 'misaligned'
+  | 'empty_media';
+
 export interface LayoutIssue {
-  type: 'occluded' | 'truncated' | 'broken_image' | 'offscreen_focused';
+  type: LayoutIssueType;
+  severity?: 'error' | 'warning' | 'info';
   ref?: string;
   target: string;
   detail: string;
+  bbox?: BoundingBox;
+  suggestion?: string;
+}
+
+export interface ContrastResult {
+  foreground: string;
+  background: string;
+  ratio: number;
+  isLargeText: boolean;
+  aa: boolean;
+  aaa: boolean;
+}
+
+export interface ElementRelationMetrics {
+  targetRef?: string;
+  targetName: string;
+  dx: number;
+  dy: number;
+  gapX: number;
+  gapY: number;
+  alignedTop: boolean;
+  alignedCenterY: boolean;
+  alignedBottom: boolean;
+  alignedLeft: boolean;
+  alignedCenterX: boolean;
+  alignedRight: boolean;
+  overlaps: boolean;
+  overlapAreaPx: number;
+}
+
+export interface ElementStyleInspection {
+  found: boolean;
+  ref?: string;
+  tag?: string;
+  role?: string;
+  name?: string;
+  bbox?: BoundingBox;
+  boxModel?: {
+    padding: string;
+    margin: string;
+    borderWidth: string;
+    boxSizing: string;
+  };
+  layout?: {
+    display: string;
+    position: string;
+    flexDirection?: string;
+    justifyContent?: string;
+    alignItems?: string;
+    gap?: string;
+    gridTemplateColumns?: string;
+    overflowX: string;
+    overflowY: string;
+    zIndex: string;
+    opacity: string;
+    pointerEvents: string;
+  };
+  typography?: {
+    fontFamily: string;
+    fontSize: string;
+    fontWeight: string;
+    lineHeight: string;
+    letterSpacing: string;
+    textAlign: string;
+    whiteSpace: string;
+    textOverflow: string;
+    isTruncated: boolean;
+  };
+  visual?: {
+    color: string;
+    backgroundColor: string;
+    effectiveBackgroundColor: string;
+    borderColor: string;
+    borderRadius: string;
+    boxShadow: string;
+    backdropFilter: string;
+    cursor: string;
+    transition: string;
+    transform: string;
+  };
+  contrast?: ContrastResult;
+  hitTarget?: {
+    width: number;
+    height: number;
+    meetsMin24: boolean;
+    meetsMin32: boolean;
+  };
+  relation?: ElementRelationMetrics;
+  hoverDiff?: Record<string, { before: string; after: string }>;
+  focusDiff?: Record<string, { before: string; after: string }>;
+  error?: string;
+}
+
+export interface UxAuditReport {
+  auditedAt: number;
+  viewport: { width: number; height: number; devicePixelRatio: number };
+  detectedTheme: 'light' | 'dark' | 'unknown';
+  score: number;
+  issueCounts: Record<string, number>;
+  issues: LayoutIssue[];
+  typography: {
+    fontFamilies: string[];
+    fontSizes: Array<{ size: string; count: number }>;
+    headingHierarchy: Array<{ level: number; text: string }>;
+    headingIssues: string[];
+  };
+  summary: {
+    totalInteractive: number;
+    unlabeledInteractive: number;
+    lowContrastCount: number;
+    overlapCount: number;
+    truncatedCount: number;
+    smallTargetCount: number;
+    misalignedCount: number;
+    horizontalOverflow: boolean;
+  };
+}
+
+export interface ViewportConfig {
+  width?: number;
+  height?: number;
+  deviceScaleFactor?: number;
+  colorScheme?: 'light' | 'dark' | 'no-preference';
+  reducedMotion?: 'reduce' | 'no-preference';
+  reset?: boolean;
+}
+
+export interface ScreenshotOptions {
+  ref?: string;
+  locator?: SemanticLocator;
+  padding?: number;
+  clip?: { x: number; y: number; width: number; height: number };
+  format?: 'jpeg' | 'png' | 'webp';
+  quality?: number;
+  fullPage?: boolean;
+  savePath?: string;
 }
 
 export interface IpcTraceEntry {
@@ -187,6 +337,8 @@ export interface ActionRequest {
   amount?: number;
   maxScrolls?: number;
   settleMs?: number;
+  quietMs?: number;
+  includeLayoutAudit?: boolean;
 }
 
 export interface RecordedStep {
@@ -223,7 +375,11 @@ export interface FlowStep {
     | 'assert_element'
     | 'assert_ipc'
     | 'assert_no_errors'
-    | 'assert_no_layout_issues';
+    | 'assert_no_layout_issues'
+    | 'set_viewport'
+    | 'assert_style'
+    | 'assert_contrast'
+    | 'assert_ux';
   locator?: SemanticLocator;
   targetLocator?: SemanticLocator;
   offsetX?: number;
@@ -250,6 +406,12 @@ export interface FlowStep {
   };
   timeoutMs?: number;
   settleMs?: number;
+  viewport?: ViewportConfig;
+  expectedStyle?: Record<string, string>;
+  minContrast?: number;
+  contrastLevel?: 'AA' | 'AAA';
+  maxUxIssues?: number;
+  failOnTypes?: LayoutIssueType[];
 }
 
 export interface FlowDefinition {

@@ -1,3 +1,4 @@
+import { formatSemanticSnapshot } from '../probe/snapshot-formatter.js';
 import type { SessionManager } from '../session/session-manager.js';
 import type { AppAuditReport, AuditViewReport, IpcTraceEntry } from '../types.js';
 
@@ -32,7 +33,6 @@ export async function runAppAudit(
   const startupDuplicateIpcBursts = detectDuplicateBursts(startupIpcCalls, 3);
 
   const views: AuditViewReport[] = [];
-  let seenIpcId = startupIpcCalls.length > 0 ? startupIpcCalls[startupIpcCalls.length - 1].id : 0;
   let seenConsoleCount = initialDiag.consoleLogs.length;
 
   session.setRecording(false);
@@ -66,20 +66,28 @@ export async function runAppAudit(
           action: 'click',
           locator: { role: 'button', name: viewName },
           settleMs,
+          quietMs: 60,
+          includeLayoutAudit: true,
         });
 
-        // Wait a tiny extra moment if view shows loading spinner/text
-        let snap = await session.captureSnapshot({ includeLayoutAudit: true });
-        if (snap.formatted.includes('加载中') || snap.formatted.toLowerCase().includes('loading')) {
-          await new Promise((r) => setTimeout(r, 900));
-          snap = await session.captureSnapshot({ includeLayoutAudit: true });
+        let rawSnap = actRes.snapshot;
+        let formattedSnap = formatSemanticSnapshot(rawSnap, { includeLayoutAudit: true });
+
+        // Wait event-driven for loading text to disappear if still loading
+        if (formattedSnap.includes('加载中') || formattedSnap.toLowerCase().includes('loading')) {
+          const loadingToken = formattedSnap.includes('加载中') ? '加载中' : 'loading';
+          await session.waitFor({
+            type: 'text_disappear',
+            text: loadingToken,
+            timeoutMs: 1200,
+          });
+          const refreshed = await session.captureSnapshot({ includeLayoutAudit: true });
+          rawSnap = refreshed.raw;
+          formattedSnap = refreshed.formatted;
         }
 
+        const newIpc = actRes.newIpc;
         const diag = await session.getDiagnostics({ includeLogs: true, limit: 150 });
-        const newIpc = diag.ipcTraces.filter((t) => t.id > seenIpcId);
-        if (diag.ipcTraces.length > 0) {
-          seenIpcId = diag.ipcTraces[diag.ipcTraces.length - 1].id;
-        }
         const newConsole = diag.consoleLogs.slice(seenConsoleCount);
         seenConsoleCount = diag.consoleLogs.length;
 
@@ -88,19 +96,19 @@ export async function runAppAudit(
           clicked: actRes.ok,
           error: actRes.ok ? undefined : actRes.error,
           durationMs: Date.now() - vStart,
-          route: snap.raw.route,
-          interactiveCount: snap.raw.stats.totalInteractive,
-          unlabeledInteractive: snap.raw.elements
+          route: rawSnap.route,
+          interactiveCount: rawSnap.stats.totalInteractive,
+          unlabeledInteractive: rawSnap.elements
             .filter((e) => !e.name || e.name.trim().length === 0)
             .map((e) => ({ ref: e.ref, role: e.role, tag: e.tag, testId: e.testId, css: e.locator.css })),
-          layoutIssues: snap.raw.layoutIssues,
+          layoutIssues: rawSnap.layoutIssues,
           ipcCalls: newIpc,
           ipcErrors: newIpc.filter((t) => t.status === 'error'),
           slowIpcCalls: newIpc.filter((t) => (t.durationMs ?? 0) >= slowMs),
           duplicateIpcBursts: detectDuplicateBursts(newIpc, 3),
           consoleErrors: newConsole.filter((l) => l.level === 'error' || l.level === 'exception'),
           consoleWarnings: newConsole.filter((l) => l.level === 'warn'),
-          snapshotText: snap.formatted,
+          snapshotText: formattedSnap,
         });
       } catch (err) {
         const snap = await session.captureSnapshot({ includeLayoutAudit: true }).catch(() => null);

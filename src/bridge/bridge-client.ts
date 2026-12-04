@@ -208,26 +208,11 @@ export class BridgeClient implements PageTransport {
     fromY: number,
     toX: number,
     toY: number,
-    steps = 10
+    steps = 8
   ): Promise<void> {
     await this.evaluate(
-      `window.__PUSHME__.dispatchDomMouse('mousemove', ${fromX}, ${fromY}, 'left', 1);` +
-        `window.__PUSHME__.dispatchDomMouse('mousedown', ${fromX}, ${fromY}, 'left', 1);`,
-      false
-    );
-    for (let i = 1; i <= steps; i++) {
-      const t = i / steps;
-      const cx = Math.round(fromX + (toX - fromX) * t);
-      const cy = Math.round(fromY + (toY - fromY) * t);
-      await this.evaluate(
-        `window.__PUSHME__.dispatchDomMouse('mousemove', ${cx}, ${cy}, 'left', 1);`,
-        false
-      );
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    await this.evaluate(
-      `window.__PUSHME__.dispatchDomMouse('mouseup', ${toX}, ${toY}, 'left', 1);`,
-      false
+      `window.__PUSHME__.dispatchDomDragAndDrop(${fromX}, ${fromY}, ${toX}, ${toY}, ${steps})`,
+      true
     );
   }
 
@@ -250,5 +235,13 @@ export class BridgeClient implements PageTransport {
       `window.__PUSHME__.dispatchDomKey(${JSON.stringify(key)}, ${JSON.stringify(modifiers ?? [])})`,
       false
     );
+  }
+
+  async setViewport(config: { width: number; height: number }): Promise<void> {
+    await this.request('window_resize', {
+      window: this._windowLabel,
+      width: config.width,
+      height: config.height,
+    });
   }
 }

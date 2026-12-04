@@ -1,5 +1,6 @@
 import YAML from 'yaml';
 import { formatAppMapMarkdown } from '../analyzer/tauri-analyzer.js';
+import { formatSemanticSnapshot } from '../probe/snapshot-formatter.js';
 import type { SessionManager } from '../session/session-manager.js';
 import type {
   ActionRequest,
@@ -57,10 +58,7 @@ export async function exploreTauriApp(
 
   const landingSnap = await session.captureSnapshot({ includeLayoutAudit: true });
   const initialDiag = await session.getDiagnostics({ includeLogs: false, limit: 150 });
-  let seenIpcId =
-    initialDiag.ipcTraces.length > 0
-      ? initialDiag.ipcTraces[initialDiag.ipcTraces.length - 1].id
-      : 0;
+  let currentSnap = landingSnap.raw;
 
   const discoveredViews: ExplorationReport['discoveredViews'] = [
     {
@@ -114,30 +112,28 @@ export async function exploreTauriApp(
 
       visitedNames.add(cand.name);
 
-      // Re-check if candidate still exists on current screen before clicking
-      const query = await session.queryElements({
-        role: cand.role,
-        text: cand.name,
-        testId: cand.testId,
-      });
-      if (query.total === 0) continue;
+      // Check in-memory snapshot first to avoid extra queryElements round-trip
+      const stillPresent = currentSnap.elements.some(
+        (el) =>
+          (cand.testId && el.testId === cand.testId) ||
+          (el.role === cand.role && el.name === cand.name)
+      );
+      if (!stillPresent) continue;
 
       const actRes = await session.act({
         action: 'click',
         locator: cand.locator,
         settleMs,
+        quietMs: 50,
+        includeLayoutAudit: true,
       });
 
       if (!actRes.ok) continue;
 
-      const diag = await session.getDiagnostics({ includeLogs: false, limit: 100 });
-      const newIpc = diag.ipcTraces.filter((t) => t.id > seenIpcId);
-      if (diag.ipcTraces.length > 0) {
-        seenIpcId = diag.ipcTraces[diag.ipcTraces.length - 1].id;
-      }
-
-      const snap = await session.captureSnapshot({ includeLayoutAudit: true });
-      const headings = extractHeadings(snap.formatted);
+      const newIpc = actRes.newIpc;
+      currentSnap = actRes.snapshot;
+      const formattedSnap = formatSemanticSnapshot(currentSnap, { includeLayoutAudit: true });
+      const headings = extractHeadings(formattedSnap);
       const viewLabel = cand.name;
 
       transitions.push({
@@ -154,11 +150,11 @@ export async function exploreTauriApp(
 
       discoveredViews.push({
         name: viewLabel,
-        route: snap.raw.route,
-        interactiveCount: snap.raw.stats.totalInteractive,
+        route: currentSnap.route,
+        interactiveCount: currentSnap.stats.totalInteractive,
         keyHeadings: headings,
         ipcCommands: [...new Set(newIpc.map((t) => t.cmd))],
-        layoutIssueCount: snap.raw.layoutIssues.length,
+        layoutIssueCount: currentSnap.layoutIssues.length,
       });
 
       smokeSteps.push({
@@ -176,13 +172,20 @@ export async function exploreTauriApp(
       }
 
       // If clicking opened a modal dialog, close it cleanly so exploration continues safely
-      if (snap.raw.activeTopLayer) {
-        await session.act({ action: 'press_key', key: 'Escape', settleMs: 250 }).catch(() => null);
-        const afterEsc = await session.captureSnapshot({ includeLayoutAudit: false });
-        if (afterEsc.raw.activeTopLayer) {
-          await session
-            .act({ action: 'click', locator: { role: 'button', name: '取消' }, settleMs: 250 })
+      if (currentSnap.activeTopLayer) {
+        const escRes = await session
+          .act({ action: 'press_key', key: 'Escape', settleMs: 250, quietMs: 40 })
+          .catch(() => null);
+        if (escRes) {
+          currentSnap = escRes.snapshot;
+        }
+        if (currentSnap.activeTopLayer) {
+          const cancelRes = await session
+            .act({ action: 'click', locator: { role: 'button', name: '取消' }, settleMs: 250, quietMs: 40 })
             .catch(() => null);
+          if (cancelRes) {
+            currentSnap = cancelRes.snapshot;
+          }
         }
       }
 
