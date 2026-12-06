@@ -8,6 +8,7 @@ import { actOsControl, inspectOsWindow, listOsWindows } from '../os/windows-uia.
 import { formatStyleInspection, formatUxAuditReport } from '../probe/snapshot-formatter.js';
 import { renderFlowSuiteHtml, writeHtmlReport } from '../report/html-report.js';
 import { SessionManager } from '../session/session-manager.js';
+import { PUSHME_VERSION } from '../version.js';
 
 const locatorSchema = z
   .object({
@@ -39,7 +40,7 @@ export function createPushmeMcpServer(session = new SessionManager()): {
 } {
   const server = new McpServer({
     name: 'pushme-tauri-mcp',
-    version: '0.3.0',
+    version: PUSHME_VERSION,
   });
 
   // 1. app_launch

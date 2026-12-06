@@ -10,6 +10,7 @@ import { parseFlowYaml, replayFlow, type ReplayReport } from './flow/flow-engine
 import { createPushmeMcpServer } from './mcp/server.js';
 import { renderAuditHtml, renderFlowSuiteHtml, writeHtmlReport } from './report/html-report.js';
 import { SessionManager } from './session/session-manager.js';
+import { PUSHME_VERSION } from './version.js';
 import type { AppAuditReport, AuditBaselineDiff, SandboxConfig } from './types.js';
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Map<string, string[]> } {
@@ -365,7 +366,8 @@ function printHelp(): void {
   console.log(`PushMe — Zero-Screenshot AI Automation Testing for Tauri (Windows CDP + Cross-Platform Bridge + UIA)
 
 Usage:
-  pushme [mcp]                                      Start MCP Server on stdio (22 tools)
+  pushme [mcp]                                      Start MCP Server on stdio (26 tools)
+  pushme --version                                  Print PushMe version
   pushme analyze <tauri-project-dir> [--out file]   Scan Tauri repo (commands, routes, i18n, nav graph)
   pushme explore [target opts]                      Autonomously explore app & generate smoke YAML
     --project <dir> --max-views <12> --out-flow <smoke.yaml>
@@ -394,6 +396,10 @@ async function main(): Promise<void> {
   }
   if (sub === '--help' || sub === '-h' || sub === 'help') {
     printHelp();
+    return;
+  }
+  if (sub === '--version' || sub === '-v' || sub === 'version') {
+    console.log(PUSHME_VERSION);
     return;
   }
   if (sub === 'analyze') {

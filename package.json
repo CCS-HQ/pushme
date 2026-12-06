@@ -1,31 +1,72 @@
 {
   "name": "pushme-tauri-mcp",
   "version": "0.1.0",
-  "description": "Zero-screenshot, semantic AI-driven automation testing MCP server for Tauri desktop apps (Windows WebView2 CDP)",
+  "description": "Zero-screenshot semantic AI testing & UI/UX auditing platform (MCP server + CLI) for Tauri v2 desktop apps on Windows, macOS, and Linux",
   "type": "module",
   "bin": {
     "pushme": "./dist/cli.js",
     "pushme-mcp": "./dist/cli.js"
   },
   "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "examples",
+    "README.md",
+    "README_ZH.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/cli.ts",
     "start": "node dist/cli.js",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "test:rust": "cargo test --manifest-path crates/tauri-plugin-pushme/Cargo.toml",
+    "typecheck": "tsc --noEmit",
+    "pack:check": "npm pack --dry-run",
+    "prepublishOnly": "pnpm typecheck && pnpm build && pnpm test"
   },
   "keywords": [
     "tauri",
+    "tauri-v2",
     "mcp",
     "webview2",
     "cdp",
+    "webkit",
+    "desktop-automation",
+    "ui-ux",
+    "semantic-testing",
     "computer-use",
     "ai-testing",
-    "e2e"
+    "e2e",
+    "windows",
+    "macos",
+    "linux"
   ],
+  "author": "CCS-HQ",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CCS-HQ/pushme.git"
+  },
+  "homepage": "https://github.com/CCS-HQ/pushme#readme",
+  "bugs": {
+    "url": "https://github.com/CCS-HQ/pushme/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
     "ws": "^8.18.1",
