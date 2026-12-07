@@ -319,7 +319,10 @@ describe('E2E MCP Server + Real WebView2/Edge CDP (Phase 3)', () => {
 
     if (process.platform === 'win32') {
       const osWins = await mcpClient.callTool({ name: 'os_window_list', arguments: {} });
-      expect(osWins.isError).toBeFalsy();
+      const osWinsText = (osWins.content as Array<{ type: string; text?: string }>)
+        .map((c) => c.text ?? '')
+        .join('\n');
+      expect(osWins.isError, osWinsText).toBeFalsy();
     }
   }, 35_000);
 

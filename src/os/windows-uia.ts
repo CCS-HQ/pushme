@@ -8,60 +8,78 @@ function assertWindows(): void {
 }
 
 const RES_PREFIX = '__PUSHME_UIA_RES__';
+const READY_MARKER = '__PUSHME_UIA_READY__';
 
 const WORKER_PRELUDE = `
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+  [Console]::InputEncoding = [System.Text.Encoding]::UTF8
+  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {}
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
 function Invoke-PushmeList($argsObj) {
-  $root = [System.Windows.Automation.AutomationElement]::RootElement
-  $cond = [System.Windows.Automation.Condition]::TrueCondition
-  $children = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)
-  $script:listResults = @()
+  $cr = New-Object System.Windows.Automation.CacheRequest
+  $cr.TreeScope = [System.Windows.Automation.TreeScope]::Element
+  $cr.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::ClassNameProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::ProcessIdProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
 
-  function Add-Win($el) {
-    try {
-      $cur = $el.Current
-      if ($cur.IsOffscreen) { return }
-      $rect = $cur.BoundingRectangle
-      if ([double]::IsInfinity($rect.Width) -or $rect.Width -le 0 -or $rect.Height -le 0) { return }
-      if ($argsObj.pid -and $cur.ProcessId -ne [int]$argsObj.pid) { return }
-      if ($argsObj.titleIncludes -and ($cur.Name -notlike "*$($argsObj.titleIncludes)*")) { return }
-      if ($argsObj.className -and ($cur.ClassName -ne $argsObj.className)) { return }
-      $script:listResults += [pscustomobject]@{
-        handle = ('0x{0:X}' -f $cur.NativeWindowHandle)
-        pid = $cur.ProcessId
-        title = [string]$cur.Name
-        className = [string]$cur.ClassName
-        controlType = ($cur.ControlType.ProgrammaticName -replace '^ControlType\\.', '')
-        bbox = [pscustomobject]@{
-          x = [int][Math]::Round($rect.X)
-          y = [int][Math]::Round($rect.Y)
-          width = [int][Math]::Round($rect.Width)
-          height = [int][Math]::Round($rect.Height)
+  $script:listResults = @()
+  $scope = $cr.Activate()
+  try {
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $cond = [System.Windows.Automation.Condition]::TrueCondition
+    $children = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)
+
+    function Add-Win($el) {
+      try {
+        $cur = $el.Cached
+        if ($cur.IsOffscreen) { return }
+        $rect = $cur.BoundingRectangle
+        if ([double]::IsInfinity($rect.Width) -or $rect.Width -le 0 -or $rect.Height -le 0) { return }
+        if ($argsObj.pid -and $cur.ProcessId -ne [int]$argsObj.pid) { return }
+        if ($argsObj.titleIncludes -and ($cur.Name -notlike "*$($argsObj.titleIncludes)*")) { return }
+        if ($argsObj.className -and ($cur.ClassName -ne $argsObj.className)) { return }
+        $script:listResults += [pscustomobject]@{
+          handle = ('0x{0:X}' -f $cur.NativeWindowHandle)
+          pid = $cur.ProcessId
+          title = [string]$cur.Name
+          className = [string]$cur.ClassName
+          controlType = ($cur.ControlType.ProgrammaticName -replace '^ControlType\\.', '')
+          bbox = [pscustomobject]@{
+            x = [int][Math]::Round($rect.X)
+            y = [int][Math]::Round($rect.Y)
+            width = [int][Math]::Round($rect.Width)
+            height = [int][Math]::Round($rect.Height)
+          }
+        }
+      } catch {}
+    }
+
+    for ($i = 0; $i -lt $children.Count; $i++) {
+      $w = $children.Item($i)
+      Add-Win $w
+      if ($argsObj.pid -and $w.Cached.ProcessId -eq [int]$argsObj.pid) {
+        $dlgCond = New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::Window
+        )
+        $subWins = $w.FindAll([System.Windows.Automation.TreeScope]::Children, $dlgCond)
+        for ($j = 0; $j -lt $subWins.Count; $j++) {
+          Add-Win $subWins.Item($j)
         }
       }
-    } catch {}
-  }
-
-  for ($i = 0; $i -lt $children.Count; $i++) {
-    $w = $children.Item($i)
-    Add-Win $w
-    if ($argsObj.pid -and $w.Current.ProcessId -eq [int]$argsObj.pid) {
-      $dlgCond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::Window
-      )
-      $subWins = $w.FindAll([System.Windows.Automation.TreeScope]::Children, $dlgCond)
-      for ($j = 0; $j -lt $subWins.Count; $j++) {
-        Add-Win $subWins.Item($j)
-      }
     }
+  } finally {
+    $scope.Dispose()
   }
-  return @($script:listResults)
+  return [pscustomobject]@{ items = @($script:listResults) }
 }
 
 function Resolve-PushmeWindow($argsObj) {
@@ -236,6 +254,9 @@ function Invoke-PushmeAct($argsObj) {
   return [pscustomobject]@{ ok = $true; matched = $matchedName; detail = $detail }
 }
 
+[Console]::Out.WriteLine("${READY_MARKER}")
+[Console]::Out.Flush()
+
 while (($__line = [Console]::In.ReadLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($__line)) { continue }
   $__id = 0
@@ -276,6 +297,19 @@ class PersistentUiaWorker {
   private stderrBuf = '';
   private exitHooked = false;
   private isWarm = false;
+  private ready = false;
+  private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+
+  private rejectAll(err: Error): void {
+    for (const waiter of this.readyWaiters.splice(0)) {
+      waiter.reject(err);
+    }
+    for (const [id, req] of this.pending.entries()) {
+      clearTimeout(req.timer);
+      req.reject(err);
+      this.pending.delete(id);
+    }
+  }
 
   private ensureStarted(): ChildProcess {
     if (this.child && this.child.exitCode === null && !this.child.killed) {
@@ -286,7 +320,7 @@ class PersistentUiaWorker {
     const encoded = Buffer.from(WORKER_PRELUDE, 'utf16le').toString('base64');
     const child = spawn(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      ['-NoProfile', '-NonInteractive', '-MTA', '-InputFormat', 'None', '-EncodedCommand', encoded],
       {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
@@ -294,6 +328,7 @@ class PersistentUiaWorker {
     );
     child.unref();
 
+    this.ready = false;
     this.stdoutBuf = '';
     this.stderrBuf = '';
 
@@ -313,17 +348,23 @@ class PersistentUiaWorker {
       this.stderrBuf = (this.stderrBuf + chunk).slice(-2000);
     });
 
+    child.once('error', (err) => {
+      if (this.child === child) {
+        this.child = null;
+        this.ready = false;
+        this.isWarm = false;
+      }
+      this.rejectAll(new Error(`Failed to spawn Windows UIA worker: ${err.message}`));
+    });
+
     child.once('exit', (code) => {
       if (this.child === child) {
         this.child = null;
+        this.ready = false;
         this.isWarm = false;
       }
       const errMsg = `Windows UIA worker exited (code=${code})${this.stderrBuf ? `: ${this.stderrBuf.trim()}` : ''}`;
-      for (const [id, req] of this.pending.entries()) {
-        clearTimeout(req.timer);
-        req.reject(new Error(errMsg));
-        this.pending.delete(id);
-      }
+      this.rejectAll(new Error(errMsg));
     });
 
     this.child = child;
@@ -337,6 +378,14 @@ class PersistentUiaWorker {
   }
 
   private handleStdoutLine(line: string): void {
+    if (line === READY_MARKER) {
+      this.ready = true;
+      this.isWarm = true;
+      for (const waiter of this.readyWaiters.splice(0)) {
+        waiter.resolve();
+      }
+      return;
+    }
     if (!line.startsWith(RES_PREFIX)) return;
     const jsonStr = line.slice(RES_PREFIX.length);
     let msg: { id?: number; ok?: boolean; result?: unknown; error?: string };
@@ -358,17 +407,53 @@ class PersistentUiaWorker {
     }
   }
 
+  private async waitUntilReady(timeoutMs: number, op: string, totalTimeoutMs: number): Promise<void> {
+    if (this.ready) return;
+    await new Promise<void>((resolve, reject) => {
+      const waiter = {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+      const timer = setTimeout(() => {
+        const idx = this.readyWaiters.indexOf(waiter);
+        if (idx !== -1) this.readyWaiters.splice(idx, 1);
+        const stderrNote = this.stderrBuf.trim() ? `; stderr=${this.stderrBuf.trim()}` : '';
+        this.dispose();
+        reject(
+          new Error(`Windows UIA ${op} timed out waiting for worker startup after ${totalTimeoutMs}ms${stderrNote}`)
+        );
+      }, timeoutMs);
+      timer.unref();
+      this.readyWaiters.push(waiter);
+    });
+  }
+
   async call<T>(op: 'list' | 'inspect' | 'act', args: Record<string, unknown>, timeoutMs?: number): Promise<T> {
-    const child = this.ensureStarted();
     const effectiveTimeoutMs = timeoutMs ?? (this.isWarm ? 15_000 : 30_000);
+    const deadline = Date.now() + effectiveTimeoutMs;
+    const child = this.ensureStarted();
+    if (!this.ready) {
+      await this.waitUntilReady(Math.max(100, deadline - Date.now()), op, effectiveTimeoutMs);
+    }
+
     const id = this.nextId++;
     const payload = JSON.stringify({ id, op, args });
+    const remainingMs = Math.max(100, deadline - Date.now());
 
     return await new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Windows UIA ${op} timed out after ${effectiveTimeoutMs}ms`));
-      }, effectiveTimeoutMs);
+        const stderrNote = this.stderrBuf.trim() ? `; stderr=${this.stderrBuf.trim()}` : '';
+        const wasReady = this.ready;
+        this.dispose();
+        reject(new Error(`Windows UIA ${op} timed out after ${effectiveTimeoutMs}ms (ready=${wasReady})${stderrNote}`));
+      }, remainingMs);
       timer.unref();
 
       this.pending.set(id, {
@@ -388,14 +473,17 @@ class PersistentUiaWorker {
   }
 
   dispose(): void {
+    this.ready = false;
     this.isWarm = false;
-    if (this.child) {
+    const child = this.child;
+    this.child = null;
+    if (child) {
       try {
-        this.child.stdin?.end();
-        this.child.kill();
+        child.stdin?.end();
+        child.kill();
       } catch {}
-      this.child = null;
     }
+    this.rejectAll(new Error('Windows UIA worker disposed'));
   }
 }
 
@@ -412,8 +500,20 @@ export async function listOsWindows(
     className?: string;
   } = {}
 ): Promise<OsWindowInfo[]> {
-  const raw = await uiaWorker.call<OsWindowInfo | OsWindowInfo[]>('list', filter);
-  return Array.isArray(raw) ? raw : raw ? [raw] : [];
+  const raw = await uiaWorker.call<{ items?: OsWindowInfo[] } | OsWindowInfo | OsWindowInfo[]>('list', filter);
+  const list: unknown[] =
+    raw && !Array.isArray(raw) && 'items' in raw && Array.isArray(raw.items)
+      ? raw.items
+      : Array.isArray(raw)
+        ? raw
+        : raw
+          ? [raw]
+          : [];
+  return list.filter((w): w is OsWindowInfo => {
+    if (!w || typeof w !== 'object') return false;
+    const rec = w as Partial<OsWindowInfo>;
+    return typeof rec.handle === 'string' && Boolean(rec.bbox);
+  });
 }
 
 export async function inspectOsWindow(options: {
@@ -424,7 +524,8 @@ export async function inspectOsWindow(options: {
   maxDepth?: number;
 }): Promise<{ window: OsWindowInfo; elements: OsUiaElement[]; formatted: string }> {
   const res = await uiaWorker.call<{ window: OsWindowInfo; elements: OsUiaElement[] }>('inspect', options);
-  const elements = Array.isArray(res.elements) ? res.elements : res.elements ? [res.elements] : [];
+  const rawElements = Array.isArray(res.elements) ? res.elements : res.elements ? [res.elements] : [];
+  const elements = rawElements.filter((el): el is OsUiaElement => Boolean(el && typeof el.ref === 'string'));
   const lines: string[] = [
     `os_window: "${res.window.title}" (${res.window.className}, handle=${res.window.handle}, pid=${res.window.pid}, ${res.window.bbox.width}x${res.window.bbox.height})`,
     `controls (${elements.length}):`,

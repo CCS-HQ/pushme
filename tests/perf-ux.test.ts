@@ -488,6 +488,9 @@ steps:
     await listOsWindows();
     const warm2Ms = Math.round(performance.now() - tWarm2);
 
+    const empty = await listOsWindows({ titleIncludes: '__pushme_nonexistent_window__' });
+    expect(empty).toEqual([]);
+
     console.log(
       `[PushMe Benchmark] Windows UIA listOsWindows: cold=${coldMs}ms, warm1=${warm1Ms}ms, warm2=${warm2Ms}ms (windows=${first.length}/${second.length})`
     );
