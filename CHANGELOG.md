@@ -8,11 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- npm package (`pushme-tauri-mcp`) and crates.io (`tauri-plugin-pushme`) release metadata and `LICENSE` files.
-- Single-source package versioning (`src/version.ts`) synced across CLI `--version` and MCP server handshake.
+- `LICENSE` files and single-source package versioning (`src/version.ts`) synced across CLI `--version` and MCP server handshake.
 - Cross-platform GitHub Actions CI matrix (`.github/workflows/ci.yml`) covering Ubuntu, macOS, and Windows for both Node/TypeScript and Rust Bridge.
-- Automated tag-driven release workflow (`.github/workflows/release.yml`) with version consistency gate, GitHub Release asset uploads, and conditional npm / crates.io publishing.
-- Bilingual documentation (`README.md` in English, `README_ZH.md` in Simplified Chinese), `CONTRIBUTING.md`, `docs/ci-integration.md`, and `docs/releasing.md`.
+- Bilingual documentation (`README.md` in English, `README_ZH.md` in Simplified Chinese), `CONTRIBUTING.md`, and `docs/ci-integration.md`.
+- Local-clone-only repository configuration (`package.json` `private: true`, `Cargo.toml` `publish = false`) and automated contract checks (`tests/repo-contracts.test.ts`).
 
 ### Fixed
 - Corrected CLI `--help` output and `README` directory documentation to reflect all 26 MCP tools.

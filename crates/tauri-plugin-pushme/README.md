@@ -12,12 +12,11 @@ In your Tauri app's `src-tauri/Cargo.toml`:
 pushme-test = ["dep:tauri-plugin-pushme"]
 
 [dependencies]
-# From crates.io:
-tauri-plugin-pushme = { version = "0.1", optional = true }
+# From local PushMe clone:
+tauri-plugin-pushme = { path = "/path/to/pushme/crates/tauri-plugin-pushme", optional = true }
 
-# Or from Git / local checkout:
+# Or directly from Git:
 # tauri-plugin-pushme = { git = "https://github.com/CCS-HQ/pushme", optional = true }
-# tauri-plugin-pushme = { path = "/path/to/pushme/crates/tauri-plugin-pushme", optional = true }
 ```
 
 In `src-tauri/src/lib.rs`:

@@ -30,9 +30,15 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm tauri build --debug
 
+      - name: Clone & build PushMe CLI locally
+        run: |
+          git clone --depth 1 https://github.com/CCS-HQ/pushme.git .pushme-cli
+          pnpm --dir .pushme-cli install --frozen-lockfile
+          pnpm --dir .pushme-cli build
+
       - name: Run PushMe smoke flow in sandbox
         run: |
-          npx -y pushme-tauri-mcp run ./tests/e2e/smoke.yaml `
+          node .pushme-cli/dist/cli.js run ./tests/e2e/smoke.yaml `
             --exe ./src-tauri/target/debug/your-app.exe `
             --project . `
             --sandbox `
@@ -40,7 +46,7 @@ jobs:
 
       - name: Run PushMe audit against baseline
         run: |
-          npx -y pushme-tauri-mcp audit `
+          node .pushme-cli/dist/cli.js audit `
             --name "My Tauri App" `
             --views "Home,Settings" `
             --exe ./src-tauri/target/debug/your-app.exe `
@@ -102,6 +108,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm tauri build --debug -- --features pushme-test
 
+      - name: Clone & build PushMe CLI locally
+        run: |
+          git clone --depth 1 https://github.com/CCS-HQ/pushme.git .pushme-cli
+          pnpm --dir .pushme-cli install --frozen-lockfile
+          pnpm --dir .pushme-cli build
+
       - name: Start Tauri app with PushMe bridge & run smoke flow
         shell: bash
         run: |
@@ -120,7 +132,7 @@ jobs:
             sleep 1
           done
 
-          npx -y pushme-tauri-mcp run ./tests/e2e/smoke.yaml \
+          node .pushme-cli/dist/cli.js run ./tests/e2e/smoke.yaml \
             --bridge ws://127.0.0.1:19876 \
             --project . \
             --report ./reports/smoke.html

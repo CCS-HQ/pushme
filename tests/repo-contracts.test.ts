@@ -69,7 +69,7 @@ function extractPushmeCliFlagsFromMarkdown(markdown: string): string[] {
     for (const line of joinedLines) {
       // Ignore comments and lines that are not invoking pushme CLI
       if (line.startsWith('#')) continue;
-      const cmdMatch = /(?:^|[;&|]\s*)(?:npx\s+(?:-y\s+)?pushme-tauri-mcp|pushme)(?=\s|$)(.*)$/.exec(
+      const cmdMatch = /(?:^|[;&|]\s*)(?:node\s+\S*dist\/cli\.js|pushme)(?=\s|$)(.*)$/.exec(
         line
       );
       if (!cmdMatch) continue;
@@ -91,9 +91,14 @@ function extractPushmeCliFlagsFromMarkdown(markdown: string): string[] {
 }
 
 describe('repo-contracts', () => {
-  it('keeps package.json, Cargo.toml, and PUSHME_VERSION synchronized and packaging paths valid', async () => {
+  it('keeps package.json, Cargo.toml, and PUSHME_VERSION synchronized and non-publishable', async () => {
     const pkgRaw = await fs.readFile(path.join(REPO_ROOT, 'package.json'), 'utf8');
-    const pkg = JSON.parse(pkgRaw) as { version: string; files: string[] };
+    const pkg = JSON.parse(pkgRaw) as {
+      version: string;
+      private?: boolean;
+      publishConfig?: unknown;
+      files?: unknown;
+    };
 
     const cargoRaw = await fs.readFile(
       path.join(REPO_ROOT, 'crates/tauri-plugin-pushme/Cargo.toml'),
@@ -105,11 +110,11 @@ describe('repo-contracts', () => {
     expect(cargoVersion).toBeTruthy();
     expect(pkg.version).toBe(cargoVersion);
     expect(PUSHME_VERSION).toBe(pkg.version);
+    expect(pkg.private).toBe(true);
+    expect(pkg.publishConfig).toBeUndefined();
+    expect(pkg.files).toBeUndefined();
+    expect(cargoRaw).toMatch(/^publish\s*=\s*false\b/m);
 
-    for (const entry of pkg.files) {
-      if (entry === 'dist') continue;
-      await expect(fs.access(path.join(REPO_ROOT, entry))).resolves.toBeUndefined();
-    }
     expect(cargoReadme).toBeTruthy();
     await expect(
       fs.access(path.join(REPO_ROOT, 'crates/tauri-plugin-pushme', cargoReadme!))
@@ -225,6 +230,32 @@ describe('repo-contracts', () => {
     ]) {
       expect(bridgeReadme).toContain(invariant);
       expect(rustSource).toContain(invariant);
+    }
+  });
+
+  it('enforces local-clone-only posture without registry publishing docs or workflows', async () => {
+    await expect(fs.access(path.join(REPO_ROOT, '.github/workflows/release.yml'))).rejects.toThrow();
+    await expect(fs.access(path.join(REPO_ROOT, 'docs/releasing.md'))).rejects.toThrow();
+
+    const docFiles = [
+      'README.md',
+      'README_ZH.md',
+      'docs/ci-integration.md',
+      'crates/tauri-plugin-pushme/README.md',
+      'CONTRIBUTING.md',
+    ];
+    const forbidden = [
+      'npm install -g pushme-tauri-mcp',
+      'npx -y pushme-tauri-mcp',
+      'crates.io',
+      'pack:check',
+    ];
+
+    for (const rel of docFiles) {
+      const content = await fs.readFile(path.join(REPO_ROOT, rel), 'utf8');
+      for (const token of forbidden) {
+        expect(content, `${rel} should not reference "${token}"`).not.toContain(token);
+      }
     }
   });
 });

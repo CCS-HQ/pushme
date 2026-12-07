@@ -10,14 +10,12 @@
 [English](./README.md) | 简体中文
 
 [![CI](https://github.com/CCS-HQ/pushme/actions/workflows/ci.yml/badge.svg)](https://github.com/CCS-HQ/pushme/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/pushme-tauri-mcp?color=CB3837&logo=npm)](https://www.npmjs.com/package/pushme-tauri-mcp)
-[![crates.io](https://img.shields.io/crates/v/tauri-plugin-pushme?color=F97316&logo=rust)](https://crates.io/crates/tauri-plugin-pushme)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app/)
 [![MCP](https://img.shields.io/badge/MCP-26%20Tools-6E56CF)](https://modelcontextprotocol.io/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563)](#平台支持矩阵)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](./LICENSE)
 
-**[快速开始](#快速开始) · [MCP 接入](#mcp-server-接入ai-助手驱动) · [CLI Runner](#独立-cli-runner) · [CI 集成指南](./docs/ci-integration.md) · [发布指南](./docs/releasing.md)**
+**[快速开始](#快速开始) · [MCP 接入](#mcp-server-接入ai-助手驱动) · [CLI Runner](#独立-cli-runner) · [CI 集成指南](./docs/ci-integration.md)**
 
 </div>
 
@@ -74,21 +72,11 @@ flowchart LR
 
 ## 快速开始
 
-### 1. 安装（推荐 npm，或从源码构建）
+### 1. 本地克隆与构建
 
-需要 **Node.js 20+**（如需在 macOS / Linux 编译 Bridge 插件，还需 Rust 1.77+ 工具链）：
-
-```bash
-# 方式 A：通过 npm 全局安装或直接使用 npx
-npm install -g pushme-tauri-mcp
-pushme --version
-
-# 或免安装直接运行
-npx -y pushme-tauri-mcp --help
-```
+需要 **Node.js 20+** 与 **pnpm 10**（如需在 macOS / Linux 编译 Bridge 插件，还需 Rust 1.77+ 工具链）：
 
 ```bash
-# 方式 B：从源码构建（开发 / 贡献）
 git clone https://github.com/CCS-HQ/pushme.git
 cd pushme
 
@@ -96,8 +84,12 @@ pnpm install
 pnpm build
 pnpm test
 
-# 验证跨平台 Rust Bridge 插件
-cargo test --manifest-path crates/tauri-plugin-pushme/Cargo.toml
+# 可选：全局链接 `pushme` / `pushme-mcp` 命令，或直接用 node 运行
+pnpm link --global
+node dist/cli.js --help
+
+# 可选：验证跨平台 Rust Bridge 插件
+pnpm test:rust
 ```
 
 > **提示**：开发修改 `src/` 后请重新执行 `pnpm build`，以更新 `dist/cli.js`。
@@ -133,11 +125,10 @@ macOS（WKWebView）与 Linux（WebKitGTK）不开放 WebView2 CDP，只需在�
    pushme-test = ["dep:tauri-plugin-pushme"]
 
    [dependencies]
-   # crates.io 发布版：
-   tauri-plugin-pushme = { version = "0.1", optional = true }
-   # 或直接引用 Git / 本地路径：
+   # 引用本地克隆的 PushMe 路径：
+   tauri-plugin-pushme = { path = "/path/to/pushme/crates/tauri-plugin-pushme", optional = true }
+   # 或直接引用 Git：
    # tauri-plugin-pushme = { git = "https://github.com/CCS-HQ/pushme", optional = true }
-   # tauri-plugin-pushme = { path = "/path/to/pushme/crates/tauri-plugin-pushme", optional = true }
    ```
 2. 在 `src-tauri/src/lib.rs` 中注册插件：
    ```rust
@@ -171,22 +162,18 @@ macOS（WKWebView）与 Linux（WebKitGTK）不开放 WebView2 CDP，只需在�
 {
   "mcpServers": {
     "pushme-tauri": {
-      "command": "npx",
-      "args": ["-y", "pushme-tauri-mcp"]
+      "command": "node",
+      "args": ["/path/to/pushme/dist/cli.js"]
     }
   }
 }
 ```
 
-> 若使用本地源码构建版，可将 `command` / `args` 改为 `"node"` 和 `["/path/to/pushme/dist/cli.js"]`；**macOS 提示**：若桌面端未继承 Homebrew PATH，建议将 `command` 写为 `which npx` / `which node` 返回的绝对路径（例如 `/opt/homebrew/bin/node`）；Windows 本地路径建议使用正斜杠（例如 `C:/Projects/pushme/dist/cli.js`）。保存后在右上角 **Additional Options (`...`) > MCP Servers** 确认 `pushme-tauri` 已连接。
+> 将 `args` 指向你本地构建的 `dist/cli.js`；**macOS 提示**：若桌面端未继承 Homebrew PATH，建议将 `command` 写为 `which node` 返回的绝对路径（例如 `/opt/homebrew/bin/node`）；Windows 本地路径建议使用正斜杠（例如 `C:/Projects/pushme/dist/cli.js`）。保存后在右上角 **Additional Options (`...`) > MCP Servers** 确认 `pushme-tauri` 已连接。
 
 ### Claude Code
 
 ```bash
-# 通过 npm / npx 接入
-claude mcp add pushme-tauri -- npx -y pushme-tauri-mcp
-
-# 或本地源码版
 claude mcp add pushme-tauri -- node /path/to/pushme/dist/cli.js
 ```
 
@@ -203,8 +190,8 @@ claude mcp add pushme-tauri -- node /path/to/pushme/dist/cli.js
 {
   "mcpServers": {
     "pushme-tauri": {
-      "command": "npx",
-      "args": ["-y", "pushme-tauri-mcp"],
+      "command": "node",
+      "args": ["/path/to/pushme/dist/cli.js"],
       "env": {
         "PUSHME_LLM_API_KEY": "sk-...",
         "PUSHME_LLM_BASE_URL": "https://api.openai.com/v1",
@@ -245,6 +232,8 @@ claude mcp add pushme-tauri -- node /path/to/pushme/dist/cli.js
 ---
 
 ## 独立 CLI Runner
+
+> 以下示例假设已在本地仓库执行 `pnpm link --global`（也可直接将 `pushme` 替换为 `node /path/to/pushme/dist/cli.js`）。
 
 ```bash
 # 1. 静态分析 Tauri 项目（生成命令清单、导航/弹窗拓扑与 i18n 双向词典）
@@ -320,7 +309,7 @@ pushme/
 │   └── report/       # Zero-screenshot HTML trace & audit reports
 ├── crates/
 │   └── tauri-plugin-pushme/  # Cross-platform Rust bridge plugin
-├── docs/             # CI integration & release runbooks
+├── docs/             # CI integration guide
 ├── examples/         # Sample YAML test flows
 └── tests/            # Unit & E2E MCP/CDP test suites
 ```
@@ -330,7 +319,7 @@ pnpm typecheck    # TypeScript 类型检查
 pnpm build        # 编译 dist/
 pnpm test         # 运行 Vitest 单测与 E2E
 pnpm test:rust    # 运行 Rust Bridge 单测
-pnpm pack:check   # 检查 npm 发布包内容
+pnpm lint:rust    # 运行 Rust Bridge Clippy 检查
 ```
 
 ---
@@ -338,9 +327,8 @@ pnpm pack:check   # 检查 npm 发布包内容
 ## 文档与贡献
 
 - [CI 集成指南](./docs/ci-integration.md) — Windows CDP、macOS/Linux Bridge 与基线回归门禁的 GitHub Actions 模板
-- [发布指南](./docs/releasing.md) — 版本同步、npm 与 crates.io 自动化发版流程
 - [更新日志](./CHANGELOG.md) — 版本变更记录
-- [贡献指南](./CONTRIBUTING.md) — 本地开发环境、代码结构与 PR 检查清单
+- [贡献指南](./CONTRIBUTING.md) — 本地开发环境与验证说明
 
 ## License
 

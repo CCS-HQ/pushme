@@ -1,6 +1,7 @@
 {
   "name": "pushme-tauri-mcp",
   "version": "0.1.0",
+  "private": true,
   "description": "Zero-screenshot semantic AI testing & UI/UX auditing platform (MCP server + CLI) for Tauri v2 desktop apps on Windows, macOS, and Linux",
   "type": "module",
   "bin": {
@@ -15,14 +16,6 @@
       "import": "./dist/index.js"
     }
   },
-  "files": [
-    "dist",
-    "examples",
-    "README.md",
-    "README_ZH.md",
-    "LICENSE",
-    "CHANGELOG.md"
-  ],
   "engines": {
     "node": ">=20.0.0"
   },
@@ -34,9 +27,7 @@
     "test:watch": "vitest",
     "test:rust": "cargo test --manifest-path crates/tauri-plugin-pushme/Cargo.toml",
     "lint:rust": "cargo clippy --manifest-path crates/tauri-plugin-pushme/Cargo.toml --all-targets -- -D warnings",
-    "typecheck": "tsc -p tsconfig.test.json --noEmit",
-    "pack:check": "npm pack --dry-run",
-    "prepublishOnly": "pnpm typecheck && pnpm build && pnpm test"
+    "typecheck": "tsc -p tsconfig.test.json --noEmit"
   },
   "keywords": [
     "tauri",
@@ -64,9 +55,6 @@
   "homepage": "https://github.com/CCS-HQ/pushme#readme",
   "bugs": {
     "url": "https://github.com/CCS-HQ/pushme/issues"
-  },
-  "publishConfig": {
-    "access": "public"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",

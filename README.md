@@ -10,14 +10,12 @@ Built-in **MCP Server (26 Tools)** · **Standalone CLI Runner** · **Cross-Platf
 English | [简体中文](./README_ZH.md)
 
 [![CI](https://github.com/CCS-HQ/pushme/actions/workflows/ci.yml/badge.svg)](https://github.com/CCS-HQ/pushme/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/pushme-tauri-mcp?color=CB3837&logo=npm)](https://www.npmjs.com/package/pushme-tauri-mcp)
-[![crates.io](https://img.shields.io/crates/v/tauri-plugin-pushme?color=F97316&logo=rust)](https://crates.io/crates/tauri-plugin-pushme)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app/)
 [![MCP](https://img.shields.io/badge/MCP-26%20Tools-6E56CF)](https://modelcontextprotocol.io/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563)](#platform-support-matrix)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](./LICENSE)
 
-**[Quick Start](#quick-start) · [MCP Setup](#mcp-server-setup) · [CLI Runner](#standalone-cli-runner) · [CI Guide](./docs/ci-integration.md) · [Releasing](./docs/releasing.md)**
+**[Quick Start](#quick-start) · [MCP Setup](#mcp-server-setup) · [CLI Runner](#standalone-cli-runner) · [CI Guide](./docs/ci-integration.md)**
 
 </div>
 
@@ -74,21 +72,11 @@ flowchart LR
 
 ## Quick Start
 
-### 1. Install (npm or from source)
+### 1. Clone & Build Locally
 
-Requires **Node.js 20+** (plus Rust 1.77+ if building the cross-platform Bridge crate):
-
-```bash
-# Option A: Install globally from npm or run via npx
-npm install -g pushme-tauri-mcp
-pushme --version
-
-# Or invoke directly without global install
-npx -y pushme-tauri-mcp --help
-```
+Requires **Node.js 20+** and **pnpm 10** (plus Rust 1.77+ if building the cross-platform Bridge crate):
 
 ```bash
-# Option B: Build from source (for development / contributions)
 git clone https://github.com/CCS-HQ/pushme.git
 cd pushme
 
@@ -96,8 +84,12 @@ pnpm install
 pnpm build
 pnpm test
 
+# Optional: register the `pushme` / `pushme-mcp` CLI globally, or invoke directly via node
+pnpm link --global
+node dist/cli.js --help
+
 # Optional: run Rust Bridge tests
-cargo test --manifest-path crates/tauri-plugin-pushme/Cargo.toml
+pnpm test:rust
 ```
 
 > **Note**: Both the MCP server and CLI execute compiled output in `dist/cli.js`. Re-run `pnpm build` after editing files in `src/`.
@@ -133,11 +125,10 @@ macOS (`WKWebView`) and Linux (`WebKitGTK`) do not expose WebView2 CDP. Add 2 li
    pushme-test = ["dep:tauri-plugin-pushme"]
 
    [dependencies]
-   # From crates.io:
-   tauri-plugin-pushme = { version = "0.1", optional = true }
-   # Or via Git / local path:
+   # From local PushMe clone:
+   tauri-plugin-pushme = { path = "/path/to/pushme/crates/tauri-plugin-pushme", optional = true }
+   # Or directly via Git:
    # tauri-plugin-pushme = { git = "https://github.com/CCS-HQ/pushme", optional = true }
-   # tauri-plugin-pushme = { path = "/path/to/pushme/crates/tauri-plugin-pushme", optional = true }
    ```
 2. Register the plugin in `src-tauri/src/lib.rs`:
    ```rust
@@ -171,22 +162,18 @@ Edit `~/.gemini/config/mcp_config.json` (`%USERPROFILE%\.gemini\config\mcp_confi
 {
   "mcpServers": {
     "pushme-tauri": {
-      "command": "npx",
-      "args": ["-y", "pushme-tauri-mcp"]
+      "command": "node",
+      "args": ["/path/to/pushme/dist/cli.js"]
     }
   }
 }
 ```
 
-> If running from a local source checkout, set `"command": "node"` and `"args": ["/path/to/pushme/dist/cli.js"]`. On **macOS**, use the absolute binary path from `which node` / `which npx` (e.g. `/opt/homebrew/bin/node`) if GUI apps do not inherit your Homebrew `PATH`. On **Windows**, prefer forward slashes (e.g. `C:/Projects/pushme/dist/cli.js`).
+> Point `args` to your local `dist/cli.js` build. On **macOS**, use the absolute binary path from `which node` (e.g. `/opt/homebrew/bin/node`) if GUI apps do not inherit your Homebrew `PATH`. On **Windows**, prefer forward slashes (e.g. `C:/Projects/pushme/dist/cli.js`).
 
 ### Claude Code
 
 ```bash
-# Via npm / npx
-claude mcp add pushme-tauri -- npx -y pushme-tauri-mcp
-
-# Or from a local checkout
 claude mcp add pushme-tauri -- node /path/to/pushme/dist/cli.js
 ```
 
@@ -203,8 +190,8 @@ Only needed if you want standalone `pushme run` (without a host MCP AI) to escal
 {
   "mcpServers": {
     "pushme-tauri": {
-      "command": "npx",
-      "args": ["-y", "pushme-tauri-mcp"],
+      "command": "node",
+      "args": ["/path/to/pushme/dist/cli.js"],
       "env": {
         "PUSHME_LLM_API_KEY": "sk-...",
         "PUSHME_LLM_BASE_URL": "https://api.openai.com/v1",
@@ -245,6 +232,8 @@ Standard environment variables `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMIN
 ---
 
 ## Standalone CLI Runner
+
+> Examples below assume `pnpm link --global` (or replace `pushme` with `node /path/to/pushme/dist/cli.js`).
 
 ```bash
 # 1. Statically analyze a Tauri repo (commands, routes/modals, i18n dictionary)
@@ -320,7 +309,7 @@ pushme/
 │   └── report/       # Zero-screenshot HTML trace & audit reports
 ├── crates/
 │   └── tauri-plugin-pushme/  # Cross-platform Rust bridge plugin
-├── docs/             # CI integration & release runbooks
+├── docs/             # CI integration guide
 ├── examples/         # Sample YAML test flows
 └── tests/            # Unit & E2E MCP/CDP test suites
 ```
@@ -330,7 +319,7 @@ pnpm typecheck    # TypeScript type checking
 pnpm build        # Compile dist/
 pnpm test         # Run Vitest unit & E2E suites
 pnpm test:rust    # Run Rust Bridge unit tests
-pnpm pack:check   # Inspect npm tarball contents (dry-run)
+pnpm lint:rust    # Run Rust Bridge clippy lints
 ```
 
 ---
@@ -338,9 +327,8 @@ pnpm pack:check   # Inspect npm tarball contents (dry-run)
 ## Documentation & Links
 
 - [CI Integration Guide](./docs/ci-integration.md) — GitHub Actions templates for Windows CDP, macOS/Linux Bridge, and baseline regression gates
-- [Release Runbook](./docs/releasing.md) — Maintainer checklist for publishing to npm, crates.io, and GitHub Releases
 - [Changelog](./CHANGELOG.md) — Release notes and history
-- [Contributing](./CONTRIBUTING.md) — Local setup, architecture overview, and PR guidelines
+- [Contributing](./CONTRIBUTING.md) — Local setup and verification guidelines
 
 ## License
 

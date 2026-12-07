@@ -46,10 +46,6 @@ jobs:
           node dist/cli.js --version
           node dist/cli.js --help
 
-      - name: Dry-run npm package
-        if: matrix.os == 'ubuntu-latest'
-        run: pnpm pack:check
-
   rust-bridge:
     name: Rust Bridge (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -84,7 +80,3 @@ jobs:
 
       - name: Run Rust Bridge tests
         run: cargo test --manifest-path crates/tauri-plugin-pushme/Cargo.toml
-
-      - name: Verify crates.io package manifest
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo package --manifest-path crates/tauri-plugin-pushme/Cargo.toml --list --allow-dirty

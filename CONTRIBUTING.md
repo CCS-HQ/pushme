@@ -13,7 +13,7 @@ sudo apt-get update && sudo apt-get install -y \
 
 ```bash
 pnpm install
-pnpm typecheck && pnpm build && pnpm test && pnpm test:rust && pnpm lint:rust && pnpm pack:check
+pnpm typecheck && pnpm build && pnpm test && pnpm test:rust && pnpm lint:rust
 ```
 
 - On Windows with Edge installed, `tests/e2e-mcp-cdp.test.ts` and `tests/perf-ux.test.ts` run live WebView2 CDP and Windows UIA tests; on macOS/Linux they skip cleanly when Edge is absent.

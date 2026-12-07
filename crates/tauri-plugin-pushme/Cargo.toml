@@ -3,16 +3,13 @@ name = "tauri-plugin-pushme"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.77"
+publish = false
 authors = ["CCS-HQ"]
 description = "Cross-platform WebSocket test bridge plugin for PushMe zero-screenshot Tauri automation (macOS / Linux / Windows)"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/CCS-HQ/pushme"
 homepage = "https://github.com/CCS-HQ/pushme"
-documentation = "https://docs.rs/tauri-plugin-pushme"
-keywords = ["tauri", "tauri-plugin", "testing", "automation", "mcp"]
-categories = ["development-tools::testing", "gui"]
-exclude = ["target/"]
 
 [dependencies]
 tauri = "2"
