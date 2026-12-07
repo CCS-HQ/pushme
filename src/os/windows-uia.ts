@@ -1,4 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { OsUiaElement, OsWindowInfo } from '../types.js';
 
 function assertWindows(): void {
@@ -7,14 +10,65 @@ function assertWindows(): void {
   }
 }
 
+function buildWorkerEnv(): { psExe: string; env: NodeJS.ProcessEnv; tempDir: string } {
+  const env: Record<string, string> = {};
+  const lowerKeys = new Set<string>();
+
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v !== 'string') continue;
+    env[k] = v;
+    lowerKeys.add(k.toLowerCase());
+  }
+
+  const getAny = (name: string): string | undefined => {
+    const lower = name.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower && v) return v;
+    }
+    return undefined;
+  };
+
+  const setIfMissing = (name: string, fallback: string): void => {
+    if (!lowerKeys.has(name.toLowerCase()) && fallback) {
+      env[name] = fallback;
+      lowerKeys.add(name.toLowerCase());
+    }
+  };
+
+  const systemDrive = getAny('SystemDrive') || 'C:';
+  const systemRoot = getAny('SystemRoot') || `${systemDrive}\\Windows`;
+  const programData = getAny('ProgramData') || `${systemDrive}\\ProgramData`;
+  const tempDir = getAny('TEMP') || getAny('TMP') || os.tmpdir();
+
+  setIfMissing('SystemDrive', systemDrive);
+  setIfMissing('SystemRoot', systemRoot);
+  setIfMissing('windir', systemRoot);
+  setIfMissing('ComSpec', `${systemRoot}\\System32\\cmd.exe`);
+  setIfMissing('PATHEXT', '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC');
+  setIfMissing('ProgramData', programData);
+  setIfMissing('ALLUSERSPROFILE', programData);
+  setIfMissing('ProgramFiles', `${systemDrive}\\Program Files`);
+  setIfMissing('ProgramFiles(x86)', `${systemDrive}\\Program Files (x86)`);
+  setIfMissing('CommonProgramFiles', `${systemDrive}\\Program Files\\Common Files`);
+  setIfMissing('OS', 'Windows_NT');
+  setIfMissing('TEMP', tempDir);
+  setIfMissing('TMP', tempDir);
+
+  for (const k of Object.keys(env)) {
+    if (k.toLowerCase() === 'psmodulepath') {
+      delete env[k];
+    }
+  }
+  env.PSModulePath = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
+
+  const psExe = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  return { psExe, env, tempDir };
+}
+
 const RES_PREFIX = '__PUSHME_UIA_RES__';
 const READY_MARKER = '__PUSHME_UIA_READY__';
 
 const WORKER_PRELUDE = `
-try {
-  [Console]::InputEncoding = [System.Text.Encoding]::UTF8
-  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-} catch {}
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -254,10 +308,13 @@ function Invoke-PushmeAct($argsObj) {
   return [pscustomobject]@{ ok = $true; matched = $matchedName; detail = $detail }
 }
 
-[Console]::Out.WriteLine("${READY_MARKER}")
-[Console]::Out.Flush()
+$__utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$__reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+$__writer = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $__utf8NoBom)
+$__writer.AutoFlush = $true
+$__writer.WriteLine("${READY_MARKER}")
 
-while (($__line = [Console]::In.ReadLine()) -ne $null) {
+while (($__line = $__reader.ReadLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($__line)) { continue }
   $__id = 0
   try {
@@ -272,13 +329,11 @@ while (($__line = [Console]::In.ReadLine()) -ne $null) {
       default { throw "Unknown UIA op: $__op" }
     }
     $__out = [pscustomobject]@{ id = $__id; ok = $true; result = $__res } | ConvertTo-Json -Depth 7 -Compress
-    [Console]::Out.WriteLine("${RES_PREFIX}" + $__out)
-    [Console]::Out.Flush()
+    $__writer.WriteLine("${RES_PREFIX}" + $__out)
   } catch {
     $__err = $_.Exception.Message
     $__out = [pscustomobject]@{ id = $__id; ok = $false; error = $__err } | ConvertTo-Json -Depth 3 -Compress
-    [Console]::Out.WriteLine("${RES_PREFIX}" + $__out)
-    [Console]::Out.Flush()
+    $__writer.WriteLine("${RES_PREFIX}" + $__out)
   }
 }
 `;
@@ -291,6 +346,7 @@ interface PendingWorkerReq {
 
 class PersistentUiaWorker {
   private child: ChildProcess | null = null;
+  private scriptPath: string | null = null;
   private nextId = 1;
   private pending = new Map<number, PendingWorkerReq>();
   private stdoutBuf = '';
@@ -299,6 +355,16 @@ class PersistentUiaWorker {
   private isWarm = false;
   private ready = false;
   private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+
+  private cleanupScriptFile(filePath: string | null): void {
+    if (!filePath) return;
+    try {
+      fs.unlinkSync(filePath);
+    } catch {}
+    if (this.scriptPath === filePath) {
+      this.scriptPath = null;
+    }
+  }
 
   private rejectAll(err: Error): void {
     for (const waiter of this.readyWaiters.splice(0)) {
@@ -317,11 +383,19 @@ class PersistentUiaWorker {
     }
 
     assertWindows();
-    const encoded = Buffer.from(WORKER_PRELUDE, 'utf16le').toString('base64');
+    const { psExe, env, tempDir } = buildWorkerEnv();
+    const scriptPath = path.join(
+      tempDir,
+      `pushme-uia-worker-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.ps1`
+    );
+    fs.writeFileSync(scriptPath, WORKER_PRELUDE, 'utf8');
+    this.scriptPath = scriptPath;
+
     const child = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-MTA', '-InputFormat', 'None', '-EncodedCommand', encoded],
+      psExe,
+      ['-NoProfile', '-NonInteractive', '-MTA', '-InputFormat', 'None', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
       {
+        env,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       }
@@ -354,6 +428,7 @@ class PersistentUiaWorker {
         this.ready = false;
         this.isWarm = false;
       }
+      this.cleanupScriptFile(scriptPath);
       this.rejectAll(new Error(`Failed to spawn Windows UIA worker: ${err.message}`));
     });
 
@@ -363,6 +438,7 @@ class PersistentUiaWorker {
         this.ready = false;
         this.isWarm = false;
       }
+      this.cleanupScriptFile(scriptPath);
       const errMsg = `Windows UIA worker exited (code=${code})${this.stderrBuf ? `: ${this.stderrBuf.trim()}` : ''}`;
       this.rejectAll(new Error(errMsg));
     });
@@ -423,10 +499,16 @@ class PersistentUiaWorker {
       const timer = setTimeout(() => {
         const idx = this.readyWaiters.indexOf(waiter);
         if (idx !== -1) this.readyWaiters.splice(idx, 1);
-        const stderrNote = this.stderrBuf.trim() ? `; stderr=${this.stderrBuf.trim()}` : '';
+        const pidNote = `pid=${this.child?.pid ?? 'none'}`;
+        const outTail = this.stdoutBuf.trim();
+        const errTail = this.stderrBuf.trim();
+        const outNote = outTail ? `; stdout=${outTail}` : '';
+        const errNote = errTail ? `; stderr=${errTail}` : '';
         this.dispose();
         reject(
-          new Error(`Windows UIA ${op} timed out waiting for worker startup after ${totalTimeoutMs}ms${stderrNote}`)
+          new Error(
+            `Windows UIA ${op} timed out waiting for worker startup after ${totalTimeoutMs}ms (${pidNote}${outNote}${errNote})`
+          )
         );
       }, timeoutMs);
       timer.unref();
@@ -476,13 +558,16 @@ class PersistentUiaWorker {
     this.ready = false;
     this.isWarm = false;
     const child = this.child;
+    const scriptPath = this.scriptPath;
     this.child = null;
+    this.scriptPath = null;
     if (child) {
       try {
         child.stdin?.end();
         child.kill();
       } catch {}
     }
+    this.cleanupScriptFile(scriptPath);
     this.rejectAll(new Error('Windows UIA worker disposed'));
   }
 }
