@@ -281,10 +281,11 @@ describe('E2E MCP Server + Real WebView2/Edge CDP (Phase 3)', () => {
     }
   });
 
-  it('registers all 22 MCP tools including IPC mock, explore, bridge, and Windows UIA', async () => {
+  it('registers all 26 MCP tools including IPC mock, explore, bridge, UI/UX audit, and Windows UIA', async () => {
     if (!edgeBinary) return;
     const { tools } = await mcpClient.listTools();
     const names = tools.map((t) => t.name);
+    expect(names).toHaveLength(26);
     expect(names).toEqual(
       expect.arrayContaining([
         'app_launch',
@@ -309,6 +310,10 @@ describe('E2E MCP Server + Real WebView2/Edge CDP (Phase 3)', () => {
         'os_window_list',
         'os_ui_snapshot',
         'os_ui_act',
+        'ui_inspect',
+        'ui_ux_audit',
+        'ui_viewport',
+        'ui_screenshot',
       ])
     );
 

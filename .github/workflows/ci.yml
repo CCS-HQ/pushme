@@ -72,10 +72,15 @@ jobs:
             pkg-config
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/tauri-plugin-pushme -> target
+
+      - name: Run Rust Bridge clippy
+        run: cargo clippy --manifest-path crates/tauri-plugin-pushme/Cargo.toml --all-targets -- -D warnings
 
       - name: Run Rust Bridge tests
         run: cargo test --manifest-path crates/tauri-plugin-pushme/Cargo.toml
