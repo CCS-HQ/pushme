@@ -347,6 +347,7 @@ export class SessionManager {
     });
 
     await client.addInitScript(PROBE_SCRIPT);
+    await this.waitForDocumentReady(client, target.url);
     await client.evaluate(PROBE_SCRIPT, false);
     this.probeReady = true;
 
@@ -355,6 +356,42 @@ export class SessionManager {
 
     if (this.activeMocks.length > 0) {
       await this.syncMocksToTransport();
+    }
+  }
+
+  private async waitForDocumentReady(
+    client: CdpClient,
+    expectedUrl: string,
+    timeoutMs = 10_000
+  ): Promise<void> {
+    const expectNonBlank = Boolean(expectedUrl) && !/^about:blank(?:[?#].*)?$/i.test(expectedUrl);
+    const deadline = Date.now() + timeoutMs;
+    let interactiveSince: number | null = null;
+
+    while (Date.now() < deadline && client.connected) {
+      try {
+        const state = await client.evaluate<{
+          href?: string;
+          readyState?: string;
+          hasBody?: boolean;
+        }>('({ href: window.location.href, readyState: document.readyState, hasBody: Boolean(document.body) })', false);
+
+        const isBlank = !state?.href || /^about:blank(?:[?#].*)?$/i.test(state.href);
+        if (!expectNonBlank || !isBlank) {
+          if (state?.readyState === 'complete' && state?.hasBody) {
+            return;
+          }
+          if (state?.readyState === 'interactive' && state?.hasBody) {
+            interactiveSince ??= Date.now();
+            if (Date.now() - interactiveSince >= 1_500) {
+              return;
+            }
+          }
+        }
+      } catch {
+        // Ignore transient execution context errors while navigation commits.
+      }
+      await new Promise((r) => setTimeout(r, 25));
     }
   }
 
@@ -392,7 +429,8 @@ export class SessionManager {
       return await t.evaluate<T>(expression, awaitPromise);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (/Cannot read properties of undefined|__PUSHME__|is not defined/i.test(msg)) {
+      if (/Cannot read properties of undefined|__PUSHME__|is not defined|Execution context was destroyed|Cannot find context/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, 50));
         this.probeReady = false;
         await this.ensureProbe();
         return await t.evaluate<T>(expression, awaitPromise);

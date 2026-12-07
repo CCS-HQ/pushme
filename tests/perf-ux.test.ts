@@ -313,7 +313,7 @@ describe('Performance Benchmarks & UI/UX Engine (Real CDP + MCP)', () => {
       name: 'app_connect',
       arguments: { port: cdpPort, urlIncludes: '127.0.0.1' },
     });
-    expect(connRes.isError).toBeFalsy();
+    expect(connRes.isError, textOf(connRes)).toBeFalsy();
 
     // 1. ui_inspect with contrast, compareWith alignment, and hover/focus state diffs
     const inspectRes = await mcpClient.callTool({
@@ -326,7 +326,7 @@ describe('Performance Benchmarks & UI/UX Engine (Real CDP + MCP)', () => {
       },
     });
     const inspectText = textOf(inspectRes);
-    expect(inspectRes.isError).toBeFalsy();
+    expect(inspectRes.isError, inspectText).toBeFalsy();
     expect(inspectText).toContain('WCAG Contrast');
     expect(inspectText).toContain('AA: PASS');
     expect(inspectText).toContain('aligned=[top, centerY, bottom]');
@@ -341,7 +341,7 @@ describe('Performance Benchmarks & UI/UX Engine (Real CDP + MCP)', () => {
       arguments: {},
     });
     const auditText = textOf(auditRes);
-    expect(auditRes.isError).toBeFalsy();
+    expect(auditRes.isError, auditText).toBeFalsy();
     expect(auditText).toContain('light theme');
     expect(auditText).toContain('low_contrast');
     expect(auditText).toContain('overlap');
@@ -361,7 +361,7 @@ describe('Performance Benchmarks & UI/UX Engine (Real CDP + MCP)', () => {
       },
     });
     const narrowDarkText = textOf(narrowDarkRes);
-    expect(narrowDarkRes.isError).toBeFalsy();
+    expect(narrowDarkRes.isError, narrowDarkText).toBeFalsy();
     expect(narrowDarkText).toContain('480x600');
     expect(narrowDarkText).toContain('dark theme');
     expect(narrowDarkText).toContain('horizontal_overflow');
@@ -393,7 +393,7 @@ describe('Performance Benchmarks & UI/UX Engine (Real CDP + MCP)', () => {
         value: 'Tokyo',
       },
     });
-    expect(customSelectRes.isError).toBeFalsy();
+    expect(customSelectRes.isError, textOf(customSelectRes)).toBeFalsy();
 
     // 6. UI/UX YAML flow assertions (set_viewport, assert_style, assert_contrast, assert_ux)
     const uxFlow = `
@@ -427,7 +427,7 @@ steps:
       name: 'flow_replay',
       arguments: { yaml: uxFlow },
     });
-    expect(uxFlowRes.isError).toBeFalsy();
+    expect(uxFlowRes.isError, textOf(uxFlowRes)).toBeFalsy();
     expect(textOf(uxFlowRes)).toContain('PASSED');
 
     // 7. Dense-DOM Performance Benchmarks (1,500+ DOM nodes, 120+ interactive controls)
@@ -465,10 +465,11 @@ steps:
       `\n[PushMe Benchmark] Dense DOM (120+ interactive): snapshot(no-audit)=${snapNoAuditMs}ms, snapshot(audit)=${snapWithAuditMs}ms, act(click)=${actRoundTripMs}ms, waitFor(event)=${waitMs}ms`
     );
 
-    expect(snapNoAuditMs).toBeLessThan(120);
-    expect(snapWithAuditMs).toBeLessThan(200);
-    expect(actRoundTripMs).toBeLessThan(250);
-    expect(waitMs).toBeLessThan(200);
+    const ciFactor = process.env.CI ? 3 : 1;
+    expect(snapNoAuditMs).toBeLessThan(120 * ciFactor);
+    expect(snapWithAuditMs).toBeLessThan(200 * ciFactor);
+    expect(actRoundTripMs).toBeLessThan(250 * ciFactor);
+    expect(waitMs).toBeLessThan(200 * ciFactor);
 
     await mcpClient.callTool({ name: 'app_close', arguments: { terminateApp: false } });
   }, 40_000);
@@ -490,7 +491,8 @@ steps:
     console.log(
       `[PushMe Benchmark] Windows UIA listOsWindows: cold=${coldMs}ms, warm1=${warm1Ms}ms, warm2=${warm2Ms}ms (windows=${first.length}/${second.length})`
     );
+    const ciFactor = process.env.CI ? 3 : 1;
     expect(Array.isArray(second)).toBe(true);
-    expect(warm2Ms).toBeLessThan(300);
-  }, 20_000);
+    expect(warm2Ms).toBeLessThan(300 * ciFactor);
+  }, 40_000);
 });

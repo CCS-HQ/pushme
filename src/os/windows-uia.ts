@@ -15,7 +15,6 @@ const WORKER_PRELUDE = `
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-Add-Type -AssemblyName System.Windows.Forms
 
 function Invoke-PushmeList($argsObj) {
   $root = [System.Windows.Automation.AutomationElement]::RootElement
@@ -221,6 +220,10 @@ function Invoke-PushmeAct($argsObj) {
       $detail = "Focused element"
     }
     'send_keys' {
+      if (-not $script:winFormsLoaded) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $script:winFormsLoaded = $true
+      }
       $target.SetFocus()
       Start-Sleep -Milliseconds 60
       [System.Windows.Forms.SendKeys]::SendWait([string]$argsObj.value)
@@ -272,6 +275,7 @@ class PersistentUiaWorker {
   private stdoutBuf = '';
   private stderrBuf = '';
   private exitHooked = false;
+  private isWarm = false;
 
   private ensureStarted(): ChildProcess {
     if (this.child && this.child.exitCode === null && !this.child.killed) {
@@ -312,6 +316,7 @@ class PersistentUiaWorker {
     child.once('exit', (code) => {
       if (this.child === child) {
         this.child = null;
+        this.isWarm = false;
       }
       const errMsg = `Windows UIA worker exited (code=${code})${this.stderrBuf ? `: ${this.stderrBuf.trim()}` : ''}`;
       for (const [id, req] of this.pending.entries()) {
@@ -341,6 +346,7 @@ class PersistentUiaWorker {
       return;
     }
     if (typeof msg.id !== 'number') return;
+    this.isWarm = true;
     const req = this.pending.get(msg.id);
     if (!req) return;
     this.pending.delete(msg.id);
@@ -352,16 +358,17 @@ class PersistentUiaWorker {
     }
   }
 
-  async call<T>(op: 'list' | 'inspect' | 'act', args: Record<string, unknown>, timeoutMs = 15_000): Promise<T> {
+  async call<T>(op: 'list' | 'inspect' | 'act', args: Record<string, unknown>, timeoutMs?: number): Promise<T> {
     const child = this.ensureStarted();
+    const effectiveTimeoutMs = timeoutMs ?? (this.isWarm ? 15_000 : 30_000);
     const id = this.nextId++;
     const payload = JSON.stringify({ id, op, args });
 
     return await new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Windows UIA ${op} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+        reject(new Error(`Windows UIA ${op} timed out after ${effectiveTimeoutMs}ms`));
+      }, effectiveTimeoutMs);
       timer.unref();
 
       this.pending.set(id, {
@@ -381,6 +388,7 @@ class PersistentUiaWorker {
   }
 
   dispose(): void {
+    this.isWarm = false;
     if (this.child) {
       try {
         this.child.stdin?.end();

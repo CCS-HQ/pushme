@@ -321,7 +321,7 @@ describe('E2E MCP Server + Real WebView2/Edge CDP (Phase 3)', () => {
       const osWins = await mcpClient.callTool({ name: 'os_window_list', arguments: {} });
       expect(osWins.isError).toBeFalsy();
     }
-  });
+  }, 35_000);
 
   it('verifies IPC mock, drag_and_drop, virtual scroll, editor read/write, top-layer modal, proactive auto-healing, and goal steps', async () => {
     if (!edgeBinary) return;
