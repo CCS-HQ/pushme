@@ -315,7 +315,7 @@ export class SessionManager {
 
     if (this.transport?.kind === 'bridge') {
       const bridge = this.transport as BridgeClient;
-      await bridge.focusWindow(chosen.id);
+      await bridge.focusWindow(chosen.id, { activate: false });
       await bridge.evaluate(PROBE_SCRIPT, false);
       this.probeReady = true;
       this.activeTarget = chosen;
