@@ -163,8 +163,11 @@ export class BridgeClient implements PageTransport {
     return await this.request<BridgeWindowInfo[]>('window_list');
   }
 
-  async focusWindow(label: string): Promise<void> {
-    await this.request('window_focus', { window: label });
+  async focusWindow(label: string, options: { activate?: boolean } = {}): Promise<void> {
+    const activate = options.activate ?? false;
+    if (activate) {
+      await this.request('window_focus', { window: label, activate: true });
+    }
     this._windowLabel = label;
   }
 

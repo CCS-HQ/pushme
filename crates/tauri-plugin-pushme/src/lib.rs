@@ -18,6 +18,7 @@ pub struct PushmeState {
     registry: Arc<PendingEvalRegistry>,
     init_script: Arc<Mutex<Option<String>>>,
     eval_seq: AtomicU64,
+    silent: bool,
 }
 
 impl Default for PushmeState {
@@ -26,8 +27,15 @@ impl Default for PushmeState {
             registry: Arc::new(PendingEvalRegistry::default()),
             init_script: Arc::new(Mutex::new(None)),
             eval_seq: AtomicU64::new(1),
+            silent: false,
         }
     }
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -48,6 +56,7 @@ fn __pushme_eval_result(
 
 pub struct Builder {
     port: u16,
+    silent: bool,
 }
 
 impl Default for Builder {
@@ -56,7 +65,8 @@ impl Default for Builder {
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(19876);
-        Self { port }
+        let silent = env_flag_enabled("PUSHME_SILENT");
+        Self { port, silent }
     }
 }
 
@@ -70,12 +80,28 @@ impl Builder {
         self
     }
 
+    /// Suppress macOS Dock icon (Accessory activation policy) and avoid stealing OS window focus.
+    /// Can also be enabled via `PUSHME_SILENT=1`.
+    pub fn silent(mut self, silent: bool) -> Self {
+        self.silent = silent;
+        self
+    }
+
     pub fn build<R: Runtime>(self) -> TauriPlugin<R> {
         let port = self.port;
+        let silent = self.silent;
         PluginBuilder::new("pushme")
             .invoke_handler(tauri::generate_handler![__pushme_eval_result])
             .setup(move |app, _api| {
-                let state = Arc::new(PushmeState::default());
+                #[cfg(target_os = "macos")]
+                if silent {
+                    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
+
+                let state = Arc::new(PushmeState {
+                    silent,
+                    ..PushmeState::default()
+                });
                 app.manage(state.clone());
 
                 let app_handle = app.clone();
@@ -269,6 +295,7 @@ async fn handle_request<R: Runtime>(
             json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "platform": std::env::consts::OS,
+                "silent": state.silent,
             }),
         ),
         "window_list" => {
@@ -287,11 +314,21 @@ async fn handle_request<R: Runtime>(
         }
         "window_focus" => {
             let label = req.params.get("window").and_then(|v| v.as_str());
+            let activate = req
+                .params
+                .get("activate")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!state.silent);
             match find_window(app, label) {
                 Some(win) => {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                    BridgeResponse::success(id, json!({ "focused": win.label() }))
+                    if activate {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    BridgeResponse::success(
+                        id,
+                        json!({ "focused": win.label(), "activated": activate }),
+                    )
                 }
                 None => BridgeResponse::failure(id, "Window not found"),
             }

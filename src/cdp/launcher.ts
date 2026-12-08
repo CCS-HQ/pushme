@@ -177,6 +177,9 @@ export async function launchTauriApp(options: LaunchOptions): Promise<LaunchedAp
   if (options.env) {
     Object.assign(baseEnv, options.env);
   }
+  if (process.platform === 'darwin' && baseEnv.PUSHME_SILENT === undefined) {
+    baseEnv.PUSHME_SILENT = '1';
+  }
 
   const existingWvArgs = baseEnv.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS?.trim();
   const cdpFlag = `--remote-debugging-port=${cdpPort}`;
