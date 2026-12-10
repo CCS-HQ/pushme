@@ -179,6 +179,7 @@ export class WindowsNativeDriver implements SurfaceDriver {
       maxElements?: number;
       maxTextNodes?: number;
       includeLayoutAudit?: boolean;
+      includeTreeBbox?: boolean;
       maxDepth?: number;
     } = {}
   ): Promise<RawUiSnapshot> {
@@ -191,7 +192,12 @@ export class WindowsNativeDriver implements SurfaceDriver {
       maxDepth: options.maxDepth ?? 8,
     });
     this.activeWindow = res.window;
-    const built = buildNativeSnapshot(res.window, res.elements, options.includeLayoutAudit ?? true);
+    const built = buildNativeSnapshot(
+      res.window,
+      res.elements,
+      options.includeLayoutAudit ?? true,
+      options.includeTreeBbox ?? false
+    );
     this.lastSnapshot = built.snapshot;
     this.lastRefMap = built.refToControl;
     return built.snapshot;

@@ -46,6 +46,7 @@ export interface SurfaceDriver {
     maxElements?: number;
     maxTextNodes?: number;
     includeLayoutAudit?: boolean;
+    includeTreeBbox?: boolean;
     maxDepth?: number;
   }): Promise<RawUiSnapshot>;
 

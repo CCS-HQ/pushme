@@ -65,6 +65,7 @@ export class WebSurfaceDriver implements SurfaceDriver {
       maxElements?: number;
       maxTextNodes?: number;
       includeLayoutAudit?: boolean;
+      includeTreeBbox?: boolean;
       maxDepth?: number;
     } = {}
   ): Promise<RawUiSnapshot> {
@@ -75,6 +76,7 @@ export class WebSurfaceDriver implements SurfaceDriver {
         maxElements: options.maxElements,
         maxTextNodes: options.maxTextNodes,
         includeLayoutAudit: options.includeLayoutAudit ?? true,
+        includeTreeBbox: options.includeTreeBbox ?? false,
       })})`,
       false
     );

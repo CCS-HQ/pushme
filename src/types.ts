@@ -65,6 +65,7 @@ export interface SemanticTreeNode {
   placeholder?: string;
   testId?: string;
   flags?: string[];
+  bbox?: BoundingBox;
   children?: SemanticTreeNode[];
 }
 

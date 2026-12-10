@@ -8,6 +8,7 @@ import { formatAuditMarkdown, runAppAudit } from './audit/app-auditor.js';
 import { compareAuditReports, formatBaselineDiffMarkdown } from './audit/baseline-diff.js';
 import { formatDoctorReport, runDoctor } from './doctor/doctor.js';
 import { parseFlowYaml, replayFlow, type ReplayReport } from './flow/flow-engine.js';
+import { PushmeLiveServer } from './live/live-server.js';
 import { createPushmeMcpServer } from './mcp/server.js';
 import { disposeOsUiaWorker } from './os/windows-uia.js';
 import { renderAuditHtml, renderFlowSuiteHtml, writeHtmlReport } from './report/html-report.js';
@@ -47,6 +48,54 @@ function parseFlags(argv: string[]): { positional: string[]; flags: Map<string, 
 function getFlag(flags: Map<string, string[]>, name: string): string | undefined {
   const vals = flags.get(name);
   return vals && vals.length > 0 ? vals[vals.length - 1] : undefined;
+}
+
+interface LiveSessionHandle {
+  server: PushmeLiveServer | null;
+  keepOpen: boolean;
+  close: () => Promise<void>;
+}
+
+async function setupLiveForSession(
+  session: SessionManager,
+  flags: Map<string, string[]>
+): Promise<LiveSessionHandle> {
+  const agentId = getFlag(flags, 'agent-id') ?? process.env.PUSHME_AGENT_ID;
+  const agentLabel = getFlag(flags, 'agent-label') ?? process.env.PUSHME_AGENT_LABEL;
+  if (agentId || agentLabel) {
+    session.configureLive({ agentId, agentLabel });
+  }
+
+  const keepOpen = getFlag(flags, 'live-keep-open') === 'true';
+  const liveRaw = getFlag(flags, 'live') ?? process.env.PUSHME_LIVE_PORT;
+  if (!liveRaw || liveRaw === 'false') {
+    return { server: null, keepOpen: false, close: async () => {} };
+  }
+
+  const parsedPort = liveRaw === 'true' ? 19888 : Number(liveRaw);
+  const port = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 19888;
+  const server = new PushmeLiveServer({ port, agentId, agentLabel });
+  const started = await server.start();
+  const { detach } = server.attachSession(session);
+  console.error(`[pushme-live] Zero-screenshot live viewer ready at ${started.url}`);
+
+  return {
+    server,
+    keepOpen,
+    close: async () => {
+      detach();
+      await server.close();
+    },
+  };
+}
+
+async function waitForInterrupt(url: string): Promise<void> {
+  console.error(`[pushme-live] Keeping live viewer open at ${url} (press Ctrl+C to exit)...`);
+  await new Promise<void>((resolve) => {
+    const done = () => resolve();
+    process.once('SIGINT', done);
+    process.once('SIGTERM', done);
+  });
 }
 
 async function waitForHydration(session: SessionManager, timeoutMs = 25_000): Promise<void> {
@@ -184,14 +233,17 @@ async function collectFlowFiles(targetPath: string): Promise<string[]> {
     .sort();
 }
 
-async function runMcpMode(): Promise<void> {
+async function runMcpMode(argv: string[] = []): Promise<void> {
+  const { flags } = parseFlags(argv);
   const { server, session } = createPushmeMcpServer();
+  const live = await setupLiveForSession(session, flags);
   const transport = new StdioServerTransport();
 
   let shuttingDown = false;
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    await live.close().catch(() => {});
     await session.close(true).catch(() => {});
     await server.close().catch(() => {});
     process.exit(0);
@@ -250,6 +302,7 @@ async function runFlowsMode(argv: string[]): Promise<void> {
   const captureSnapshots = Boolean(reportHtml) || getFlag(flags, 'snapshots') === 'true';
 
   const session = new SessionManager();
+  const live = await setupLiveForSession(session, flags);
   let launchedByUs = false;
   const reports: ReplayReport[] = [];
 
@@ -291,7 +344,11 @@ async function runFlowsMode(argv: string[]): Promise<void> {
       await fs.writeFile(abs, JSON.stringify(reports, null, 2), 'utf8');
       console.log(`JSON Report written to: ${abs}`);
     }
+    if (live.keepOpen && live.server) {
+      await waitForInterrupt(live.server.url);
+    }
   } finally {
+    await live.close().catch(() => {});
     await session.close(launchedByUs).catch(() => {});
   }
 
@@ -322,6 +379,7 @@ async function runAuditMode(argv: string[]): Promise<void> {
   const allowNewBursts = getFlag(flags, 'allow-new-bursts') === 'true';
 
   const session = new SessionManager();
+  const live = await setupLiveForSession(session, flags);
   let launchedByUs = false;
   let gateFailed = false;
 
@@ -369,7 +427,11 @@ async function runAuditMode(argv: string[]): Promise<void> {
     }
 
     console.log(md);
+    if (live.keepOpen && live.server) {
+      await waitForInterrupt(live.server.url);
+    }
   } finally {
+    await live.close().catch(() => {});
     await session.close(launchedByUs).catch(() => {});
   }
 
@@ -388,6 +450,7 @@ async function runExploreMode(argv: string[]): Promise<void> {
   const jsonPath = getFlag(flags, 'json');
 
   const session = new SessionManager();
+  const live = await setupLiveForSession(session, flags);
   let launchedByUs = false;
 
   try {
@@ -420,7 +483,11 @@ async function runExploreMode(argv: string[]): Promise<void> {
       );
     }
     console.log('\n## Synthesized Smoke YAML\n```yaml\n' + rep.generatedSmokeYaml.trimEnd() + '\n```');
+    if (live.keepOpen && live.server) {
+      await waitForInterrupt(live.server.url);
+    }
   } finally {
+    await live.close().catch(() => {});
     await session.close(launchedByUs).catch(() => {});
   }
 }
@@ -478,7 +545,7 @@ async function main(): Promise<void> {
   const sub = args[0];
 
   if (!sub || sub === 'mcp') {
-    await runMcpMode();
+    await runMcpMode(sub === 'mcp' ? args.slice(1) : args);
     return;
   }
   if (sub === '--help' || sub === '-h' || sub === 'help') {

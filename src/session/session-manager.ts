@@ -1,5 +1,12 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type {
+  LiveAgentMeta,
+  LiveCursorRole,
+  LiveEvent,
+  LiveSurfaceMeta,
+} from '../live/types.js';
 import { analyzeProject } from '../analyzer/index.js';
 import { BridgeClient } from '../bridge/bridge-client.js';
 import { CdpClient } from '../cdp/cdp-client.js';
@@ -32,6 +39,7 @@ import {
 import type {
   ActionRequest,
   AppMap,
+  BoundingBox,
   CdpTarget,
   ConsoleLogEntry,
   ElementStyleInspection,
@@ -60,6 +68,7 @@ interface PreparedTargetInfo {
   checked?: boolean;
   inViewport?: boolean;
   occludedBy?: string;
+  bbox?: BoundingBox;
   center?: { x: number; y: number };
   locator?: SemanticLocator;
 }
@@ -106,6 +115,30 @@ export class SessionManager {
   private activeMocks: IpcMockRule[] = [];
   private appMap: AppMap | null = null;
   private probeReady = false;
+  private liveListeners = new Set<(event: LiveEvent) => void>();
+  private liveSeq = 0;
+  private liveConfig: {
+    enabled: boolean;
+    includeTreeBbox: boolean;
+    agentId: string;
+    agentLabel: string;
+    color: string;
+    sessionId: string;
+    liveUrl?: string;
+  } = {
+    enabled: false,
+    includeTreeBbox: false,
+    agentId: process.env.PUSHME_AGENT_ID || `agent-${crypto.randomBytes(3).toString('hex')}`,
+    agentLabel: process.env.PUSHME_AGENT_LABEL || 'PushMe Agent',
+    color: '#a855f7',
+    sessionId: crypto.randomBytes(4).toString('hex'),
+  };
+  private lastActionMeta: {
+    ref?: string;
+    bbox?: BoundingBox;
+    center?: { x: number; y: number };
+    beforeValue?: string;
+  } | null = null;
 
   constructor() {
     this.webDriver = new WebSurfaceDriver({
@@ -145,6 +178,161 @@ export class SessionManager {
     this.appMap = map;
   }
 
+  configureLive(opts: {
+    enabled?: boolean;
+    includeTreeBbox?: boolean;
+    agentId?: string;
+    agentLabel?: string;
+    color?: string;
+    liveUrl?: string;
+  }): void {
+    if (opts.enabled !== undefined) this.liveConfig.enabled = opts.enabled;
+    if (opts.includeTreeBbox !== undefined) this.liveConfig.includeTreeBbox = opts.includeTreeBbox;
+    if (opts.agentId) this.liveConfig.agentId = opts.agentId;
+    if (opts.agentLabel) this.liveConfig.agentLabel = opts.agentLabel;
+    if (opts.color) this.liveConfig.color = opts.color;
+    if (opts.liveUrl !== undefined) this.liveConfig.liveUrl = opts.liveUrl;
+  }
+
+  hasLiveListeners(): boolean {
+    return this.liveListeners.size > 0;
+  }
+
+  getLiveAgentMeta(role: LiveCursorRole = 'agent'): LiveAgentMeta {
+    return {
+      agentId: this.liveConfig.agentId,
+      label: this.liveConfig.agentLabel,
+      color: this.liveConfig.color,
+      role,
+      sessionId: this.liveConfig.sessionId,
+    };
+  }
+
+  getCurrentSurfaceMeta(): LiveSurfaceMeta {
+    if (this.activeSurfaceKind === 'native') {
+      const s = this.nativeDriver?.activeSurface;
+      return {
+        surfaceId: s?.id ?? 'native-main',
+        kind: 'native',
+        title: s?.title ?? this.lastSnapshot?.title ?? 'Native Window',
+        url: s ? `native://${s.className ?? 'window'}/${s.id}` : this.lastSnapshot?.url,
+        ...(s?.bbox ? { originOffset: { x: s.bbox.x, y: s.bbox.y } } : {}),
+      };
+    }
+    return {
+      surfaceId: this.activeTarget?.id ?? 'main',
+      kind: 'web',
+      title: this.activeTarget?.title ?? this.lastSnapshot?.title ?? 'Web Target',
+      url: this.activeTarget?.url ?? this.lastSnapshot?.url,
+    };
+  }
+
+  onLiveEvent(listener: (event: LiveEvent) => void): () => void {
+    this.liveListeners.add(listener);
+    if (!this.liveConfig.enabled) {
+      this.liveConfig.enabled = true;
+      this.liveConfig.includeTreeBbox = true;
+    }
+    if (this.isConnected) {
+      try {
+        listener({
+          type: 'session:status',
+          connected: this.isConnected,
+          targetKind: this.status.targetKind,
+          transportKind: this.status.transportKind,
+          capabilities: this.capabilities,
+          surface: this.getCurrentSurfaceMeta(),
+          liveUrl: this.liveConfig.liveUrl,
+          agent: this.getLiveAgentMeta('agent'),
+          timestamp: Date.now(),
+        });
+      } catch {}
+    }
+    return () => {
+      this.liveListeners.delete(listener);
+    };
+  }
+
+  emitLiveEvent(event: LiveEvent): void {
+    if (this.liveListeners.size === 0) return;
+    for (const listener of this.liveListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Live observer errors must never disrupt automation.
+      }
+    }
+  }
+
+  emitLiveCursor(params: {
+    role: LiveCursorRole;
+    ref?: string;
+    bbox?: BoundingBox;
+    center?: { x: number; y: number };
+    label?: string;
+    detail?: string;
+    status?: 'moving' | 'acting' | 'ok' | 'error' | 'idle';
+  }): void {
+    if (this.liveListeners.size === 0) return;
+    const center =
+      params.center ??
+      (params.bbox
+        ? {
+            x: Math.round(params.bbox.x + params.bbox.width / 2),
+            y: Math.round(params.bbox.y + params.bbox.height / 2),
+          }
+        : undefined);
+    this.emitLiveEvent({
+      type: 'cursor:activity',
+      role: params.role,
+      ref: params.ref,
+      bbox: params.bbox,
+      center,
+      label: params.label,
+      detail: params.detail,
+      status: params.status ?? 'moving',
+      agent: this.getLiveAgentMeta(params.role),
+      surface: this.getCurrentSurfaceMeta(),
+      timestamp: Date.now(),
+    });
+  }
+
+  emitLiveFlowStep(step: {
+    flowName: string;
+    stepIndex: number;
+    totalSteps: number;
+    action: string;
+    name: string;
+    status: 'running' | 'ok' | 'failed' | 'healed';
+    durationMs?: number;
+    error?: string;
+  }): void {
+    if (this.liveListeners.size === 0) return;
+    this.emitLiveEvent({
+      type: 'flow:step',
+      ...step,
+      agent: this.getLiveAgentMeta('actuator'),
+      surface: this.getCurrentSurfaceMeta(),
+      timestamp: Date.now(),
+    });
+  }
+
+  private emitSessionStatus(): void {
+    if (this.liveListeners.size === 0) return;
+    const s = this.status;
+    this.emitLiveEvent({
+      type: 'session:status',
+      connected: s.connected,
+      targetKind: s.targetKind,
+      transportKind: s.transportKind,
+      capabilities: s.capabilities,
+      surface: s.connected ? this.getCurrentSurfaceMeta() : null,
+      liveUrl: this.liveConfig.liveUrl,
+      agent: this.getLiveAgentMeta('agent'),
+      timestamp: Date.now(),
+    });
+  }
+
   async analyzeAndLoadContext(
     projectRoot: string,
     appType?: 'auto' | 'tauri' | 'electron' | 'web'
@@ -168,6 +356,7 @@ export class SessionManager {
     recordedStepCount: number;
     activeMockCount: number;
     loadedAppMap: boolean;
+    liveUrl?: string;
   } {
     const activeNative = this.activeSurfaceKind === 'native' ? this.nativeDriver?.activeSurface : null;
     return {
@@ -195,6 +384,7 @@ export class SessionManager {
       recordedStepCount: this.recordedSteps.length,
       activeMockCount: this.activeMocks.length,
       loadedAppMap: Boolean(this.appMap),
+      ...(this.liveConfig.liveUrl ? { liveUrl: this.liveConfig.liveUrl } : {}),
     };
   }
 
@@ -223,6 +413,7 @@ export class SessionManager {
       });
       this.nativeDriver = driver;
       this.activeSurfaceKind = 'native';
+      this.emitSessionStatus();
       const snap = await this.captureSnapshot({ includeLayoutAudit: true });
       const toTarget = (s: SurfaceInfo): CdpTarget => ({
         id: s.id,
@@ -256,8 +447,8 @@ export class SessionManager {
           });
 
     await this.attachToTarget(targets[0]);
+    this.emitSessionStatus();
     const snap = await this.captureSnapshot({ includeLayoutAudit: true });
-
     return {
       targetKind: handle.targetKind,
       pid: handle.pid,
@@ -276,9 +467,21 @@ export class SessionManager {
   }> {
     const driver = this.nativeDriver ?? createPlatformNativeDriver();
     this.nativeDriver = driver;
+    const prevSurface = this.isConnected ? this.getCurrentSurfaceMeta() : null;
     const surface = await driver.connect(selector);
     this.activeSurfaceKind = 'native';
     this.lastSnapshot = null;
+    this.emitSessionStatus();
+    const nextSurface = this.getCurrentSurfaceMeta();
+    if (prevSurface && prevSurface.surfaceId !== nextSurface.surfaceId) {
+      this.emitLiveEvent({
+        type: 'surface:switch',
+        fromSurface: prevSurface,
+        toSurface: nextSurface,
+        agent: this.getLiveAgentMeta('agent'),
+        timestamp: Date.now(),
+      });
+    }
     const snap = await this.captureSnapshot({ includeLayoutAudit: true });
     const windows = await driver.listSurfaces().catch(() => [surface]);
     return {
@@ -326,6 +529,7 @@ export class SessionManager {
     }
 
     await this.attachToTarget(chosen);
+    this.emitSessionStatus();
     const snap = await this.captureSnapshot({ includeLayoutAudit: true });
 
     return {
@@ -382,6 +586,7 @@ export class SessionManager {
       await this.syncMocksToTransport();
     }
 
+    this.emitSessionStatus();
     const snap = await this.captureSnapshot({ includeLayoutAudit: true });
     return {
       bridgeUrl: wsUrl,
@@ -436,6 +641,7 @@ export class SessionManager {
     surface: SurfaceInfo;
     snapshotText: string;
   }> {
+    const prevSurface = this.isConnected ? this.getCurrentSurfaceMeta() : null;
     const wantsNative =
       selector.surface === 'native' ||
       Boolean(selector.handle || selector.className) ||
@@ -482,6 +688,17 @@ export class SessionManager {
     }
 
     this.lastSnapshot = null;
+    this.emitSessionStatus();
+    const nextSurface = this.getCurrentSurfaceMeta();
+    if (prevSurface && prevSurface.surfaceId !== nextSurface.surfaceId) {
+      this.emitLiveEvent({
+        type: 'surface:switch',
+        fromSurface: prevSurface,
+        toSurface: nextSurface,
+        agent: this.getLiveAgentMeta('agent'),
+        timestamp: Date.now(),
+      });
+    }
     const snap = await this.captureSnapshot({ includeLayoutAudit: true });
     const win = this.activeTarget ?? { id: 'main', type: 'page', title: snap.raw.title, url: snap.raw.url };
     return {
@@ -687,12 +904,14 @@ export class SessionManager {
     formatted: string;
     diffText: string;
   }> {
+    const includeTreeBbox = this.liveConfig.includeTreeBbox || this.liveListeners.size > 0;
     const raw = await this.activeDriver.snapshot({
       scope: options.scope,
       preferTopLayer: options.preferTopLayer,
       maxElements: options.maxElements,
       maxTextNodes: options.maxTextNodes,
       includeLayoutAudit: options.includeLayoutAudit ?? true,
+      includeTreeBbox,
     });
 
     const diff = computeSnapshotDiff(this.lastSnapshot, raw);
@@ -704,6 +923,18 @@ export class SessionManager {
     });
 
     this.lastSnapshot = raw;
+    if (this.liveListeners.size > 0) {
+      this.emitLiveEvent({
+        type: 'snapshot:captured',
+        snapshot: raw,
+        formatted,
+        diff,
+        surface: this.getCurrentSurfaceMeta(),
+        agent: this.getLiveAgentMeta('agent'),
+        seq: ++this.liveSeq,
+        timestamp: Date.now(),
+      });
+    }
     return { raw, diff, formatted, diffText };
   }
 
@@ -801,7 +1032,7 @@ export class SessionManager {
     checkHover?: boolean;
     checkFocus?: boolean;
   }): Promise<ElementStyleInspection> {
-    return await this.activeDriver.inspectElement({
+    const info = await this.activeDriver.inspectElement({
       ref: options.ref,
       locator: this.enrichLocatorWithI18n(options.locator),
       compareWith: options.compareWith
@@ -813,10 +1044,42 @@ export class SessionManager {
       checkHover: options.checkHover,
       checkFocus: options.checkFocus,
     });
+    if (info.found && info.bbox && this.liveListeners.size > 0) {
+      this.emitLiveCursor({
+        role: 'inspector',
+        ref: info.ref,
+        bbox: info.bbox,
+        label: `inspect ${info.ref ?? info.name ?? info.role ?? 'element'}`,
+        detail: info.contrast ? `contrast ${info.contrast.ratio}:1` : undefined,
+        status: 'ok',
+      });
+    }
+    return info;
   }
 
   async auditUx(options: { scope?: string; preferTopLayer?: boolean } = {}): Promise<UxAuditReport> {
-    return await this.activeDriver.auditUx(options);
+    const report = await this.activeDriver.auditUx(options);
+    if (this.liveListeners.size > 0) {
+      this.emitLiveEvent({
+        type: 'audit:ux',
+        report,
+        surface: this.getCurrentSurfaceMeta(),
+        agent: this.getLiveAgentMeta('auditor'),
+        timestamp: Date.now(),
+      });
+      const firstIssue = report.issues.find((i) => i.bbox);
+      if (firstIssue?.bbox) {
+        this.emitLiveCursor({
+          role: 'auditor',
+          ref: firstIssue.ref,
+          bbox: firstIssue.bbox,
+          label: `UX audit: ${report.score}/100`,
+          detail: `${report.issues.length} issue(s)`,
+          status: report.issues.some((i) => i.severity === 'error') ? 'error' : 'ok',
+        });
+      }
+    }
+    return report;
   }
 
   async setViewport(config: ViewportConfig): Promise<{
@@ -882,6 +1145,42 @@ export class SessionManager {
       this.lastSnapshot ?? (await this.captureSnapshot({ includeLayoutAudit: false })).raw;
     const beforeConsoleLen = this.consoleLogs.length;
     const enrichedLocator = this.enrichLocatorWithI18n(req.locator);
+    this.lastActionMeta = null;
+
+    if (this.activeSurfaceKind === 'native') {
+      const matched = resolveNativeElement(prevSnapshot, { ref: req.ref, locator: enrichedLocator });
+      const center = matched
+        ? {
+            x: Math.round(matched.bbox.x + matched.bbox.width / 2),
+            y: Math.round(matched.bbox.y + matched.bbox.height / 2),
+          }
+        : undefined;
+      this.lastActionMeta = {
+        ref: matched?.ref ?? req.ref,
+        bbox: matched?.bbox,
+        center,
+        beforeValue: matched?.value,
+      };
+      if (this.liveListeners.size > 0) {
+        this.emitLiveEvent({
+          type: 'action:start',
+          action: req.action,
+          ref: matched?.ref ?? req.ref,
+          target: matched ? `${matched.role}${matched.name ? ` "${matched.name}"` : ''}` : undefined,
+          locator: enrichedLocator ?? matched?.locator,
+          bbox: matched?.bbox,
+          center,
+          value: req.value,
+          text: req.text,
+          beforeValue: matched?.value,
+          key: req.key,
+          agent: this.getLiveAgentMeta('actuator'),
+          surface: this.getCurrentSurfaceMeta(),
+          timestamp: Date.now(),
+        });
+      }
+    }
+
     const res = await this.activeDriver.act(req, enrichedLocator);
     const newErrors =
       this.activeSurfaceKind === 'native'
@@ -893,6 +1192,46 @@ export class SessionManager {
     const diff = computeSnapshotDiff(prevSnapshot, res.snapshot);
     const diffText = formatSnapshotDiff(diff, res.newIpc, newErrors);
     this.lastSnapshot = res.snapshot;
+
+    if (this.liveListeners.size > 0) {
+      const actionMeta = this.lastActionMeta;
+      const targetRef = actionMeta?.ref ?? req.ref;
+      const postEl = targetRef ? res.snapshot.elements.find((e) => e.ref === targetRef) : undefined;
+      const formatted = formatSemanticSnapshot(res.snapshot, {
+        windowTitle: res.snapshot.title || this.activeTarget?.title,
+        includeLayoutAudit: req.includeLayoutAudit ?? false,
+        mode: 'compact',
+      });
+      this.emitLiveEvent({
+        type: 'action:end',
+        action: req.action,
+        ref: targetRef,
+        target: res.target,
+        ok: res.ok,
+        warning: res.warning,
+        error: res.error,
+        bbox: postEl?.bbox ?? actionMeta?.bbox,
+        center:
+          postEl?.bbox
+            ? {
+                x: Math.round(postEl.bbox.x + postEl.bbox.width / 2),
+                y: Math.round(postEl.bbox.y + postEl.bbox.height / 2),
+              }
+            : actionMeta?.center,
+        beforeValue: actionMeta?.beforeValue,
+        afterValue: postEl?.value ?? req.value,
+        diff,
+        diffText,
+        newIpc: res.newIpc,
+        newErrors,
+        snapshot: res.snapshot,
+        formatted,
+        agent: this.getLiveAgentMeta('actuator'),
+        surface: this.getCurrentSurfaceMeta(),
+        timestamp: Date.now(),
+      });
+    }
+    this.lastActionMeta = null;
 
     if (res.ok && this.recordingEnabled) {
       const matched =
@@ -997,6 +1336,38 @@ export class SessionManager {
 
     const cx = resolvedInfo?.center?.x ?? 0;
     const cy = resolvedInfo?.center?.y ?? 0;
+    const resolvedRef = resolvedInfo?.ref ?? req.ref;
+    const prevEl = resolvedRef
+      ? this.lastSnapshot?.elements.find((e) => e.ref === resolvedRef)
+      : undefined;
+    const targetDescPreview = resolvedInfo
+      ? `${resolvedInfo.role ?? resolvedInfo.tag ?? 'element'}${resolvedInfo.name ? ` "${resolvedInfo.name}"` : ''}`
+      : undefined;
+    this.lastActionMeta = {
+      ref: resolvedRef,
+      bbox: resolvedInfo?.bbox ?? prevEl?.bbox,
+      center: resolvedInfo?.center,
+      beforeValue: prevEl?.value,
+    };
+
+    if (this.liveListeners.size > 0 && req.action !== 'drag_and_drop') {
+      this.emitLiveEvent({
+        type: 'action:start',
+        action: req.action,
+        ref: resolvedRef,
+        target: targetDescPreview,
+        locator: resolvedInfo?.locator ?? enrichedLocator,
+        bbox: resolvedInfo?.bbox ?? prevEl?.bbox,
+        center: resolvedInfo?.center,
+        value: req.value,
+        text: req.text,
+        beforeValue: prevEl?.value,
+        key: req.key,
+        agent: this.getLiveAgentMeta('actuator'),
+        surface: this.getCurrentSurfaceMeta(),
+        timestamp: Date.now(),
+      });
+    }
 
     switch (req.action) {
       case 'click':
@@ -1124,6 +1495,21 @@ export class SessionManager {
         } else if (req.offsetX === undefined && req.offsetY === undefined) {
           throw new Error('drag_and_drop requires targetRef/targetLocator or offsetX/offsetY.');
         }
+        if (this.liveListeners.size > 0) {
+          this.emitLiveEvent({
+            type: 'action:start',
+            action: req.action,
+            ref: resolvedRef,
+            target: targetDescPreview,
+            locator: resolvedInfo?.locator ?? enrichedLocator,
+            bbox: resolvedInfo?.bbox ?? prevEl?.bbox,
+            fromCenter: { x: cx, y: cy },
+            center: { x: toX, y: toY },
+            agent: this.getLiveAgentMeta('actuator'),
+            surface: this.getCurrentSurfaceMeta(),
+            timestamp: Date.now(),
+          });
+        }
         await t.dispatchDragAndDrop(cx, cy, toX, toY, 8);
         break;
       }
@@ -1196,6 +1582,7 @@ export class SessionManager {
         quietMs,
         beforeIpcId,
         includeLayoutAudit: req.includeLayoutAudit ?? false,
+        includeTreeBbox: this.liveConfig.includeTreeBbox || this.liveListeners.size > 0,
       })})`,
       true
     );
@@ -1314,5 +1701,6 @@ export class SessionManager {
       this.launchedApp = null;
       await app.terminate();
     }
+    this.emitSessionStatus();
   }
 }
