@@ -234,7 +234,27 @@ export interface ScreenshotOptions {
   savePath?: string;
 }
 
-export type TargetKind = 'auto' | 'tauri' | 'electron' | 'web' | 'cdp';
+export type TargetKind = 'auto' | 'tauri' | 'electron' | 'web' | 'cdp' | 'native';
+
+export interface SurfaceCapabilities {
+  cssInspect: boolean;
+  wcagContrast: boolean;
+  networkMock: boolean;
+  viewportEmulation: boolean;
+  screenshot: boolean;
+  focusFreeActions: boolean;
+}
+
+export interface SurfaceInfo {
+  id: string;
+  kind: 'web' | 'native';
+  title: string;
+  url?: string;
+  pid?: number;
+  className?: string;
+  handle?: string;
+  bbox?: BoundingBox;
+}
 
 export type RuntimeTransportKind = 'tauri' | 'electron' | 'fetch' | 'xhr';
 
@@ -304,6 +324,7 @@ export interface RawUiSnapshot {
     totalInteractive: number;
     visibleInteractive: number;
     totalNodes: number;
+    omittedTextNodes?: number;
   };
 }
 
@@ -379,10 +400,17 @@ export interface RecordedStep {
 
 export interface FlowStep {
   name?: string;
+  surface?: 'web' | 'native';
+  titleIncludes?: string;
+  urlIncludes?: string;
+  handle?: string;
+  pid?: number;
+  className?: string;
   action:
     | ActionType
     | 'wait'
     | 'goal'
+    | 'switch_surface'
     | 'mock_ipc'
     | 'clear_ipc_mocks'
     | 'assert_text'
@@ -523,6 +551,11 @@ export interface OsUiaElement {
   value?: string;
   enabled: boolean;
   offscreen: boolean;
+  checked?: boolean;
+  selected?: boolean;
+  expanded?: boolean;
+  readonly?: boolean;
+  focused?: boolean;
   patterns: string[];
   bbox: BoundingBox;
   depth: number;

@@ -7,6 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { findChromiumBinary, launchElectronApp } from '../src/cdp/launcher.js';
+import { SessionManager } from '../src/session/session-manager.js';
 
 const WEB_SPA_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -147,6 +148,21 @@ describe('E2E Web / SPA & Electron Launchers (M1)', () => {
       if (reqPath === '/api/fail') {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Injected 500 failure' }));
+        return;
+      }
+      if (reqPath === '/dense-scroll-test') {
+        const rows = Array.from({ length: 1000 }, (_, idx) => {
+          const n = idx + 1;
+          return `<div class="dense-row"><span>Row ${n}</span><span>Meta ${n}</span><button data-testid="row-btn-${n}">Run ${n}</button></div>`;
+        }).join('');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Dense Scroll Test</title>
+<style>.box { height: 240px; overflow-y: auto; border: 1px solid #cbd5e1; } .dense-row { display: flex; gap: 8px; padding: 4px; }</style>
+</head>
+<body><main><h1>Dense List</h1><div class="box">${rows}</div></main></body>
+</html>`);
         return;
       }
       if (reqPath === '/scroll-clip-test') {
@@ -431,6 +447,27 @@ describe('E2E Web / SPA & Electron Launchers (M1)', () => {
       expect(snapText).toContain('[occluded] @e8 button "Covered Button": Covered by Blocking Overlay');
     } finally {
       await mcpClient.callTool({ name: 'app_close', arguments: { terminateApp: true } });
+    }
+  }, 30_000);
+
+  it('bounds snapshot text nodes in 1000-row scroll lists while keeping fastCheckText working', async () => {
+    if (!browserBin) return;
+
+    const session = new SessionManager();
+    try {
+      await session.launch({
+        targetKind: 'web',
+        url: `${baseUrl}dense-scroll-test`,
+        headless: true,
+        browserPath: browserBin,
+      });
+      const snap = await session.captureSnapshot({ includeLayoutAudit: false });
+      expect(snap.raw.stats.omittedTextNodes ?? 0).toBeGreaterThan(0);
+      expect(Buffer.byteLength(snap.formatted, 'utf8')).toBeLessThan(25_000);
+      expect(snap.formatted).toContain('offscreen/excess text nodes omitted');
+      expect(await session.fastCheckText('Row 999')).toBe(true);
+    } finally {
+      await session.close(true);
     }
   }, 30_000);
 });

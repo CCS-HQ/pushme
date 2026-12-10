@@ -72,6 +72,27 @@ const WORKER_PRELUDE = `
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+if (-not ('PushmeWin32' -as [type])) {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class PushmeWin32 {
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")]
+  public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+}
+"@
+}
+
+function Get-PushmeForeground {
+  $h = [PushmeWin32]::GetForegroundWindow()
+  return [pscustomobject]@{ handle = ('0x{0:X}' -f $h.ToInt64()) }
+}
 
 function Invoke-PushmeList($argsObj) {
   $cr = New-Object System.Windows.Automation.CacheRequest
@@ -139,17 +160,34 @@ function Invoke-PushmeList($argsObj) {
 function Resolve-PushmeWindow($argsObj) {
   $root = [System.Windows.Automation.AutomationElement]::RootElement
   if ($argsObj.handle) {
-    $hInt = [Convert]::ToInt32($argsObj.handle, 16)
+    $hInt = [Convert]::ToInt64($argsObj.handle, 16)
     return [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hInt)
   }
   $children = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+  $dlgCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Window
+  )
   for ($i = 0; $i -lt $children.Count; $i++) {
     $w = $children.Item($i)
     try {
       $c = $w.Current
-      if ($argsObj.pid -and $c.ProcessId -ne [int]$argsObj.pid) { continue }
-      if ($argsObj.titleIncludes -and ($c.Name -notlike "*$($argsObj.titleIncludes)*")) { continue }
-      return $w
+      $pidMatch = (-not $argsObj.pid) -or ($c.ProcessId -eq [int]$argsObj.pid)
+      $titleMatch = (-not $argsObj.titleIncludes) -or ($c.Name -like "*$($argsObj.titleIncludes)*")
+      $classMatch = (-not $argsObj.className) -or ($c.ClassName -eq $argsObj.className)
+      if ($pidMatch -and $titleMatch -and $classMatch) {
+        return $w
+      }
+      if ($pidMatch) {
+        $subWins = $w.FindAll([System.Windows.Automation.TreeScope]::Children, $dlgCond)
+        for ($j = 0; $j -lt $subWins.Count; $j++) {
+          $sw = $subWins.Item($j)
+          $sc = $sw.Current
+          $sTitle = (-not $argsObj.titleIncludes) -or ($sc.Name -like "*$($argsObj.titleIncludes)*")
+          $sClass = (-not $argsObj.className) -or ($sc.ClassName -eq $argsObj.className)
+          if ($sTitle -and $sClass) { return $sw }
+        }
+      }
     } catch {}
   }
   return $null
@@ -160,79 +198,154 @@ function Invoke-PushmeInspect($argsObj) {
   if ($null -eq $target) {
     throw "No matching OS window found for UIA inspection."
   }
-  $curW = $target.Current
-  $wRect = $curW.BoundingRectangle
-  $winInfo = [pscustomobject]@{
-    handle = ('0x{0:X}' -f $curW.NativeWindowHandle)
-    pid = $curW.ProcessId
-    title = [string]$curW.Name
-    className = [string]$curW.ClassName
-    controlType = ($curW.ControlType.ProgrammaticName -replace '^ControlType\\.', '')
-    bbox = [pscustomobject]@{
-      x = [int][Math]::Round($wRect.X)
-      y = [int][Math]::Round($wRect.Y)
-      width = [int][Math]::Round($wRect.Width)
-      height = [int][Math]::Round($wRect.Height)
-    }
-  }
-  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+
+  $cr = New-Object System.Windows.Automation.CacheRequest
+  $cr.TreeScope = [System.Windows.Automation.TreeScope]::Element -bor [System.Windows.Automation.TreeScope]::Children
+  $cr.TreeFilter = [System.Windows.Automation.Automation]::ControlViewCondition
+  $cr.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::AutomationIdProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::ClassNameProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::NativeWindowHandleProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::ProcessIdProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsValuePatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsTogglePatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsSelectionItemPatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsExpandCollapsePatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsScrollPatternAvailableProperty)
+
   $maxEl = if ($argsObj.maxElements) { [int]$argsObj.maxElements } else { 150 }
   $maxDepth = if ($argsObj.maxDepth) { [int]$argsObj.maxDepth } else { 8 }
   $script:els = @()
+  $containerTypes = @('Window','Pane','Group','ToolBar','Menu','MenuBar','Tab','TabItem','List','Tree','TreeItem','Table','DataGrid','Custom','TitleBar','Document','ComboBox','Header','StatusBar')
 
-  function Walk-Uia($el, $depth) {
-    if ($script:els.Count -ge $maxEl -or $depth -gt $maxDepth) { return }
-    $child = $walker.GetFirstChild($el)
-    while ($null -ne $child -and $script:els.Count -lt $maxEl) {
-      try {
-        $c = $child.Current
-        $ct = ($c.ControlType.ProgrammaticName -replace '^ControlType\\.', '')
-        $r = $c.BoundingRectangle
-        $pats = @()
-        foreach ($p in $child.GetSupportedPatterns()) {
-          $pn = ($p.ProgrammaticName -replace 'PatternIdentifiers\\.Pattern$', '')
-          if ($pn -in @('Invoke','Value','Toggle','SelectionItem','ExpandCollapse','Scroll')) {
-            $pats += $pn
+  $scope = $cr.Activate()
+  try {
+    $cachedRoot = $target.GetUpdatedCache($cr)
+    $curW = $cachedRoot.Cached
+    $wRect = $curW.BoundingRectangle
+    $wCt = if ($curW.ControlType) { $curW.ControlType.ProgrammaticName -replace '^ControlType\\.', '' } else { '' }
+    $winInfo = [pscustomobject]@{
+      handle = ('0x{0:X}' -f $curW.NativeWindowHandle)
+      pid = $curW.ProcessId
+      title = [string]$curW.Name
+      className = [string]$curW.ClassName
+      controlType = $wCt
+      bbox = [pscustomobject]@{
+        x = [int][Math]::Round($wRect.X)
+        y = [int][Math]::Round($wRect.Y)
+        width = [int][Math]::Round($wRect.Width)
+        height = [int][Math]::Round($wRect.Height)
+      }
+    }
+
+    function Walk-Uia($el, $depth) {
+      if ($script:els.Count -ge $maxEl -or $depth -gt $maxDepth) { return }
+      $kids = $el.CachedChildren
+      for ($i = 0; $i -lt $kids.Count -and $script:els.Count -lt $maxEl; $i++) {
+        $child = $kids.Item($i)
+        try {
+          $c = $child.Cached
+          $ct = if ($c.ControlType) { $c.ControlType.ProgrammaticName -replace '^ControlType\\.', '' } else { '' }
+          $r = $c.BoundingRectangle
+
+          $hasInvoke = ($child.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) -eq $true)
+          $hasValue = ($child.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsValuePatternAvailableProperty) -eq $true)
+          $hasToggle = ($child.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsTogglePatternAvailableProperty) -eq $true)
+          $hasSelect = ($child.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsSelectionItemPatternAvailableProperty) -eq $true)
+          $hasExpand = ($child.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsExpandCollapsePatternAvailableProperty) -eq $true)
+          $hasScroll = ($child.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsScrollPatternAvailableProperty) -eq $true)
+
+          $pats = @()
+          if ($hasInvoke) { $pats += 'Invoke' }
+          if ($hasValue) { $pats += 'Value' }
+          if ($hasToggle) { $pats += 'Toggle' }
+          if ($hasSelect) { $pats += 'SelectionItem' }
+          if ($hasExpand) { $pats += 'ExpandCollapse' }
+          if ($hasScroll) { $pats += 'Scroll' }
+
+          $val = $null
+          $isReadOnly = $null
+          if ($hasValue -and ($ct -in @('Edit','ComboBox','Document','Spinner','Slider','Text'))) {
+            try {
+              $vp = $child.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+              $val = [string]$vp.Current.Value
+              $isReadOnly = [bool]$vp.Current.IsReadOnly
+            } catch {}
           }
-        }
-        $val = $null
-        if ($pats -contains 'Value') {
-          try {
-            $vp = $child.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-            $val = [string]$vp.Current.Value
-          } catch {}
-        }
-        $keep = ($pats.Count -gt 0) -or ($c.Name -and $ct -in @('Button','Edit','ComboBox','CheckBox','RadioButton','MenuItem','ListItem','TreeItem','TabItem','Hyperlink','Text','Window','ToolBar','Menu'))
-        if ($keep -and -not [double]::IsInfinity($r.Width) -and $r.Width -gt 0 -and $r.Height -gt 0) {
-          $ref = '@os' + ($script:els.Count + 1)
-          $script:els += [pscustomobject]@{
-            ref = $ref
-            controlType = $ct
-            name = [string]$c.Name
-            automationId = [string]$c.AutomationId
-            className = [string]$c.ClassName
-            value = $val
-            enabled = [bool]$c.IsEnabled
-            offscreen = [bool]$c.IsOffscreen
-            patterns = @($pats)
-            depth = $depth
-            bbox = [pscustomobject]@{
-              x = [int][Math]::Round($r.X)
-              y = [int][Math]::Round($r.Y)
-              width = [int][Math]::Round($r.Width)
-              height = [int][Math]::Round($r.Height)
+          $isChecked = $null
+          if ($hasToggle) {
+            try {
+              $tp = $child.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+              $isChecked = ($tp.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On)
+            } catch {}
+          }
+          $isSelected = $null
+          if ($hasSelect) {
+            try {
+              $sp = $child.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+              $isSelected = [bool]$sp.Current.IsSelected
+            } catch {}
+          }
+          $isExpanded = $null
+          if ($hasExpand) {
+            try {
+              $ep = $child.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+              $es = $ep.Current.ExpandCollapseState
+              if ($es -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $isExpanded = $true }
+              elseif ($es -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed) { $isExpanded = $false }
+            } catch {}
+          }
+
+          $keep = ($pats.Count -gt 0) -or ($c.Name -and $ct -in @('Button','Edit','ComboBox','CheckBox','RadioButton','MenuItem','ListItem','TreeItem','TabItem','Hyperlink','Text','Window','ToolBar','Menu','Table','DataGrid','DataItem','Slider','Spinner'))
+          if ($keep -and -not [double]::IsInfinity($r.Width) -and $r.Width -gt 0 -and $r.Height -gt 0) {
+            $ref = '@os' + ($script:els.Count + 1)
+            $itemObj = [ordered]@{
+              ref = $ref
+              controlType = $ct
+              name = [string]$c.Name
+              automationId = [string]$c.AutomationId
+              className = [string]$c.ClassName
+              value = $val
+              enabled = [bool]$c.IsEnabled
+              offscreen = [bool]$c.IsOffscreen
+              patterns = @($pats)
+              depth = $depth
+              bbox = [pscustomobject]@{
+                x = [int][Math]::Round($r.X)
+                y = [int][Math]::Round($r.Y)
+                width = [int][Math]::Round($r.Width)
+                height = [int][Math]::Round($r.Height)
+              }
+            }
+            if ($null -ne $isChecked) { $itemObj['checked'] = $isChecked }
+            if ($null -ne $isSelected) { $itemObj['selected'] = $isSelected }
+            if ($null -ne $isExpanded) { $itemObj['expanded'] = $isExpanded }
+            if ($isReadOnly -eq $true) { $itemObj['readonly'] = $true }
+            if ($c.HasKeyboardFocus) { $itemObj['focused'] = $true }
+            $script:els += [pscustomobject]$itemObj
+          }
+
+          if ($depth -lt $maxDepth -and $script:els.Count -lt $maxEl -and $c.ClassName -ne 'Chrome_RenderWidgetHostHWND' -and ($containerTypes -contains $ct)) {
+            $sub = $child.GetUpdatedCache($cr)
+            if ($sub.CachedChildren.Count -gt 0) {
+              Walk-Uia $sub ($depth + 1)
             }
           }
-        }
-        if ($c.ClassName -ne 'Chrome_RenderWidgetHostHWND') {
-          Walk-Uia $child ($depth + 1)
-        }
-      } catch {}
-      $child = $walker.GetNextSibling($child)
+        } catch {}
+      }
     }
+
+    Walk-Uia $cachedRoot 0
+  } finally {
+    $scope.Dispose()
   }
 
-  Walk-Uia $target 0
   return [pscustomobject]@{
     window = $winInfo
     elements = @($script:els)
@@ -258,34 +371,282 @@ function Invoke-PushmeAct($argsObj) {
       }
     }
     $finalCond = if ($conds.Count -eq 1) { $conds[0] } else { New-Object System.Windows.Automation.AndCondition($conds) }
-    $target = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $finalCond)
+    $idx = if ($null -ne $argsObj.index) { [int]$argsObj.index } else { 0 }
+    if ($idx -gt 0) {
+      $all = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $finalCond)
+      if ($idx -lt $all.Count) { $target = $all.Item($idx) } else { $target = $null }
+    } else {
+      $target = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $finalCond)
+    }
     if ($null -eq $target) {
       throw "OS UIA control not found (name=$($argsObj.name), id=$($argsObj.automationId), type=$($argsObj.controlType))."
     }
   }
   $act = [string]$argsObj.action
-  $matchedName = "$($target.Current.ControlType.ProgrammaticName -replace '^ControlType\\.','') ""$($target.Current.Name)"""
+  $curT = $target.Current
+  $matchedName = "$($curT.ControlType.ProgrammaticName -replace '^ControlType\\.','') ""$($curT.Name)"""
+  $hwndInt = [int]$curT.NativeWindowHandle
+  $cls = [string]$curT.ClassName
+  $isWin32Button = ($hwndInt -ne 0) -and ($cls -match '^(Button|WindowsForms\\d+\\.BUTTON\\.)')
+  $isWin32Edit = ($hwndInt -ne 0) -and ($cls -match '^(Edit|RICHEDIT|WindowsForms\\d+\\.EDIT\\.)')
   $detail = ""
+  $postBmClick = {
+    param($el)
+    $hInt = [int]$el.Current.NativeWindowHandle
+    if ($hInt -eq 0) { return $false }
+    [PushmeWin32]::PostMessage([IntPtr]$hInt, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    return $true
+  }
   switch ($act) {
     'invoke' {
-      $p = $target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-      $p.Invoke()
-      $detail = "Invoked via UIA InvokePattern"
+      if ($isWin32Button) {
+        [PushmeWin32]::PostMessage([IntPtr]$hwndInt, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        $detail = "Invoked via focus-free Win32 BM_CLICK fast-path"
+      } else {
+        try {
+          $p = $target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+          $p.Invoke()
+          $detail = "Invoked via UIA InvokePattern"
+        } catch {
+          if (& $postBmClick $target) {
+            $detail = "Invoked via focus-free BM_CLICK fallback"
+          } else {
+            throw
+          }
+        }
+      }
+    }
+    'click' {
+      if ($isWin32Button) {
+        [PushmeWin32]::PostMessage([IntPtr]$hwndInt, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        $detail = "Clicked via focus-free Win32 BM_CLICK fast-path"
+      } else {
+        $pats = @($target.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName -replace 'PatternIdentifiers\\.Pattern$', '' })
+        if ($pats -contains 'Invoke') {
+          try {
+            $p = $target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+            $p.Invoke()
+            $detail = "Clicked via UIA InvokePattern (focus-free)"
+          } catch {
+            if (& $postBmClick $target) {
+              $detail = "Clicked via focus-free BM_CLICK fallback"
+            } else {
+              throw
+            }
+          }
+        } elseif ($pats -contains 'Toggle') {
+          $p = $target.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+          try {
+            $p.Toggle()
+            $detail = "Clicked via UIA TogglePattern (state=$($p.Current.ToggleState))"
+          } catch {
+            if (& $postBmClick $target) {
+              $detail = "Clicked via focus-free BM_CLICK Toggle fallback"
+            } else {
+              throw
+            }
+          }
+        } elseif ($pats -contains 'SelectionItem') {
+          $p = $target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+          $p.Select()
+          $detail = "Clicked via UIA SelectionItemPattern (focus-free)"
+        } elseif ($pats -contains 'ExpandCollapse') {
+          $p = $target.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+          if ($p.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) {
+            $p.Collapse()
+            $detail = "Collapsed via UIA ExpandCollapsePattern"
+          } else {
+            $p.Expand()
+            $detail = "Expanded via UIA ExpandCollapsePattern"
+          }
+        } elseif (& $postBmClick $target) {
+          $detail = "Clicked via focus-free BM_CLICK"
+        } else {
+          throw "Control does not support focus-free UIA click patterns (Invoke/Toggle/SelectionItem/ExpandCollapse)."
+        }
+      }
     }
     'set_value' {
-      $p = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-      $p.SetValue([string]$argsObj.value)
-      $detail = "Set value via UIA ValuePattern"
+      $newTxt = [string]$argsObj.value
+      $doneFast = $false
+      if ($isWin32Edit) {
+        $ro = $false
+        try { $ro = [bool]$target.GetCurrentPropertyValue([System.Windows.Automation.ValuePattern]::IsReadOnlyProperty) } catch {}
+        if ($ro) { throw "Target edit control is read-only." }
+        $outPtr = [IntPtr]::Zero
+        $okSend = [PushmeWin32]::SendMessageTimeout([IntPtr]$hwndInt, 0x000C, [IntPtr]::Zero, $newTxt, 2, 500, [ref]$outPtr)
+        if ($okSend -ne [IntPtr]::Zero) {
+          $doneFast = $true
+          $detail = "Set value via Win32 WM_SETTEXT (focus-free)"
+        }
+      }
+      if (-not $doneFast) {
+        $p = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+        $p.SetValue($newTxt)
+        $detail = "Set value via UIA ValuePattern (focus-free)"
+      }
+    }
+    'clear' {
+      $doneFast = $false
+      if ($isWin32Edit) {
+        $ro = $false
+        try { $ro = [bool]$target.GetCurrentPropertyValue([System.Windows.Automation.ValuePattern]::IsReadOnlyProperty) } catch {}
+        if ($ro) { throw "Target edit control is read-only." }
+        $outPtr = [IntPtr]::Zero
+        $okSend = [PushmeWin32]::SendMessageTimeout([IntPtr]$hwndInt, 0x000C, [IntPtr]::Zero, "", 2, 500, [ref]$outPtr)
+        if ($okSend -ne [IntPtr]::Zero) {
+          $doneFast = $true
+          $detail = "Cleared value via Win32 WM_SETTEXT (focus-free)"
+        }
+      }
+      if (-not $doneFast) {
+        $p = $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+        $p.SetValue("")
+        $detail = "Cleared value via UIA ValuePattern (focus-free)"
+      }
     }
     'toggle' {
-      $p = $target.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
-      $p.Toggle()
-      $detail = "Toggled (state=$($p.Current.ToggleState))"
+      if ($isWin32Button) {
+        [PushmeWin32]::PostMessage([IntPtr]$hwndInt, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        $detail = "Toggled via focus-free Win32 BM_CLICK fast-path"
+      } else {
+        $p = $target.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+        try {
+          $p.Toggle()
+          $detail = "Toggled (state=$($p.Current.ToggleState))"
+        } catch {
+          if (& $postBmClick $target) {
+            $detail = "Toggled via focus-free BM_CLICK fallback"
+          } else {
+            throw
+          }
+        }
+      }
+    }
+    'check' {
+      if ($isWin32Button) {
+        $chkOut = [IntPtr]::Zero
+        [PushmeWin32]::SendMessageTimeout([IntPtr]$hwndInt, 0x00F0, [IntPtr]::Zero, [IntPtr]::Zero, 2, 500, [ref]$chkOut) | Out-Null
+        $isOn = ($chkOut.ToInt64() -eq 1)
+        if (-not $isOn) {
+          [PushmeWin32]::PostMessage([IntPtr]$hwndInt, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+          $detail = "Checked via focus-free Win32 BM_CLICK fast-path"
+        } else {
+          $detail = "Checked via Win32 BM_GETCHECK (already On)"
+        }
+      } else {
+        $pats = @($target.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName -replace 'PatternIdentifiers\\.Pattern$', '' })
+        if ($pats -contains 'Toggle') {
+          $p = $target.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+          if ($p.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+            try {
+              $p.Toggle()
+              $detail = "Checked via UIA TogglePattern (state=$($p.Current.ToggleState))"
+            } catch {
+              if (& $postBmClick $target) {
+                $detail = "Checked via focus-free BM_CLICK fallback"
+              } else {
+                throw
+              }
+            }
+          } else {
+            $detail = "Checked via UIA TogglePattern (already On)"
+          }
+        } elseif ($pats -contains 'SelectionItem') {
+          $p = $target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+          if (-not $p.Current.IsSelected) { $p.Select() }
+          $detail = "Selected via UIA SelectionItemPattern"
+        } else {
+          throw "Control does not support Toggle or SelectionItem pattern."
+        }
+      }
+    }
+    'uncheck' {
+      if ($isWin32Button) {
+        $chkOut = [IntPtr]::Zero
+        [PushmeWin32]::SendMessageTimeout([IntPtr]$hwndInt, 0x00F0, [IntPtr]::Zero, [IntPtr]::Zero, 2, 500, [ref]$chkOut) | Out-Null
+        $isOn = ($chkOut.ToInt64() -eq 1)
+        if ($isOn) {
+          [PushmeWin32]::PostMessage([IntPtr]$hwndInt, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+          $detail = "Unchecked via focus-free Win32 BM_CLICK fast-path"
+        } else {
+          $detail = "Unchecked via Win32 BM_GETCHECK (already Off)"
+        }
+      } else {
+        $p = $target.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+        if ($p.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) {
+          try {
+            $p.Toggle()
+            $detail = "Unchecked via UIA TogglePattern (state=$($p.Current.ToggleState))"
+          } catch {
+            if (& $postBmClick $target) {
+              $detail = "Unchecked via focus-free BM_CLICK fallback"
+            } else {
+              throw
+            }
+          }
+        } else {
+          $detail = "Unchecked via UIA TogglePattern (already Off)"
+        }
+      }
     }
     'select' {
       $p = $target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
       $p.Select()
       $detail = "Selected via UIA SelectionItemPattern"
+    }
+    'select_option' {
+      $valStr = [string]$argsObj.value
+      $pats = @($target.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName -replace 'PatternIdentifiers\\.Pattern$', '' })
+      if ($pats -contains 'ExpandCollapse') {
+        $ep = $target.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+        $wasCollapsed = ($ep.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed)
+        if ($wasCollapsed) { $ep.Expand(); Start-Sleep -Milliseconds 30 }
+        $optCond = New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::NameProperty,
+          $valStr
+        )
+        $opt = $target.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $optCond)
+        if ($null -eq $opt) {
+          $opt = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $optCond)
+        }
+        if ($null -eq $opt) { throw "Option '$valStr' not found." }
+        $sp = $opt.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+        $sp.Select()
+        if ($wasCollapsed) { try { $ep.Collapse() } catch {} }
+        $detail = "Selected option '$valStr' via UIA SelectionItemPattern"
+      } elseif ($pats -contains 'SelectionItem') {
+        $sp = $target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+        $sp.Select()
+        $detail = "Selected via UIA SelectionItemPattern"
+      } else {
+        throw "Control does not support ExpandCollapse or SelectionItem pattern."
+      }
+    }
+    'scroll' {
+      $sp = $target.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+      $noAmt = [System.Windows.Automation.ScrollAmount]::NoAmount
+      $hAmt = $noAmt
+      $vAmt = $noAmt
+      switch ([string]$argsObj.direction) {
+        'up'    { $vAmt = [System.Windows.Automation.ScrollAmount]::SmallDecrement }
+        'down'  { $vAmt = [System.Windows.Automation.ScrollAmount]::SmallIncrement }
+        'left'  { $hAmt = [System.Windows.Automation.ScrollAmount]::SmallDecrement }
+        'right' { $hAmt = [System.Windows.Automation.ScrollAmount]::SmallIncrement }
+        default { $vAmt = [System.Windows.Automation.ScrollAmount]::SmallIncrement }
+      }
+      $sp.Scroll($hAmt, $vAmt)
+      $detail = "Scrolled via UIA ScrollPattern ($($argsObj.direction))"
+    }
+    'post_key' {
+      $hwnd = [IntPtr]$target.Current.NativeWindowHandle
+      if ($hwnd -eq [IntPtr]::Zero) { $hwnd = [IntPtr]$win.Current.NativeWindowHandle }
+      $vkMap = @{ 'Enter' = 0x0D; 'Escape' = 0x1B; 'Tab' = 0x09; 'Space' = 0x20; ' ' = 0x20 }
+      $k = [string]$argsObj.value
+      $vk = if ($vkMap.ContainsKey($k)) { $vkMap[$k] } elseif ($k.Length -eq 1) { [int][char]$k.ToUpper() } else { 0x0D }
+      [PushmeWin32]::PostMessage($hwnd, 0x0100, [IntPtr]$vk, [IntPtr]::Zero) | Out-Null
+      [PushmeWin32]::PostMessage($hwnd, 0x0101, [IntPtr]$vk, [IntPtr]::Zero) | Out-Null
+      $detail = "Posted key '$k' (WM_KEYDOWN/UP, focus-free)"
     }
     'focus' {
       $target.SetFocus()
@@ -326,6 +687,7 @@ while (($__line = $__reader.ReadLine()) -ne $null) {
       'list' { Invoke-PushmeList $__args }
       'inspect' { Invoke-PushmeInspect $__args }
       'act' { Invoke-PushmeAct $__args }
+      'foreground' { Get-PushmeForeground }
       default { throw "Unknown UIA op: $__op" }
     }
     $__out = [pscustomobject]@{ id = $__id; ok = $true; result = $__res } | ConvertTo-Json -Depth 7 -Compress
@@ -516,7 +878,7 @@ class PersistentUiaWorker {
     });
   }
 
-  async call<T>(op: 'list' | 'inspect' | 'act', args: Record<string, unknown>, timeoutMs?: number): Promise<T> {
+  async call<T>(op: 'list' | 'inspect' | 'act' | 'foreground', args: Record<string, unknown>, timeoutMs?: number): Promise<T> {
     const effectiveTimeoutMs = timeoutMs ?? (this.isWarm ? 15_000 : 30_000);
     const deadline = Date.now() + effectiveTimeoutMs;
     const child = this.ensureStarted();
@@ -629,14 +991,37 @@ export async function inspectOsWindow(options: {
   return { window: res.window, elements, formatted: lines.join('\n') };
 }
 
+export type OsActAction =
+  | 'invoke'
+  | 'click'
+  | 'set_value'
+  | 'clear'
+  | 'toggle'
+  | 'check'
+  | 'uncheck'
+  | 'select'
+  | 'select_option'
+  | 'scroll'
+  | 'post_key'
+  | 'focus'
+  | 'send_keys';
+
+export async function getForegroundWindowHandle(): Promise<string> {
+  const res = await uiaWorker.call<{ handle: string }>('foreground', {});
+  return res.handle;
+}
+
 export async function actOsControl(options: {
   handle?: string;
   pid?: number;
   titleIncludes?: string;
+  className?: string;
   name?: string;
   automationId?: string;
   controlType?: string;
-  action: 'invoke' | 'set_value' | 'toggle' | 'select' | 'focus' | 'send_keys';
+  index?: number;
+  action: OsActAction;
+  direction?: 'up' | 'down' | 'left' | 'right';
   value?: string;
 }): Promise<{ ok: boolean; matched?: string; detail: string }> {
   return await uiaWorker.call<{ ok: boolean; matched?: string; detail: string }>('act', options);

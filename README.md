@@ -9,7 +9,6 @@ Built-in **MCP Server (26 Tools)** · **Standalone CLI Runner** · **Cross-Platf
 
 English | [简体中文](./README_ZH.md)
 
-[![CI](https://github.com/CCS-HQ/pushme/actions/workflows/ci.yml/badge.svg)](https://github.com/CCS-HQ/pushme/actions/workflows/ci.yml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app/)
 [![MCP](https://img.shields.io/badge/MCP-26%20Tools-6E56CF)](https://modelcontextprotocol.io/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563)](#platform-support-matrix)
@@ -36,8 +35,8 @@ Traditional desktop automation either depends on brittle pixel screenshots and s
 | Connection Mode | Platforms | Target App Changes | Best For |
 | :--- | :--- | :--- | :--- |
 | **WebView2 CDP** (`--command` / `--exe` / `--port`) | Windows | **Zero intrusion** (auto-injected debug port) | Launching `.exe` binaries or `pnpm tauri dev` directly |
-| **`tauri-plugin-pushme` Bridge** (`--bridge`) | macOS · Linux · Windows | **2 lines** behind a test-only Cargo feature (no `capabilities` edits) | macOS WKWebView, Linux WebKitGTK & unified cross-platform CI |
-| **Windows Native UIA** (`os_*` tools) | Windows | Zero intrusion | `#32770` file pickers, native OS alerts, and system tray menus |
+| **`tauri-plugin-pushme` Bridge** (`--bridge`) | macOS · Linux · Windows | **2 lines** behind a test-only Cargo feature (no `capabilities` edits) | macOS WKWebView, Linux WebKitGTK & unified cross-platform UI testing |
+| **Native Desktop & Hybrid Surface** (`--app-type native` / `switch_surface` / `os_*`) | Windows (UIA) · macOS (`AXUIElement`) | **Zero intrusion** | Background focus-free WinForms/WPF/Qt/AppKit automation + `#32770` dialogs & hybrid WebView+Native flows |
 
 ---
 
@@ -49,8 +48,8 @@ flowchart LR
   B["CLI Runner<br/>analyze / explore / run / audit"] --> C
   C -->|"Windows zero-intrusion"| D["WebView2 CDP<br/>(--remote-debugging-port)"]
   C -->|"macOS / Linux / Windows"| E["tauri-plugin-pushme<br/>ws://127.0.0.1:19876"]
-  C -->|"Win32 native dialogs"| F["Windows UIA"]
-  D --> G["Tauri Desktop App"]
+  C -->|"Win32 UIA / macOS AX"| F["Native Desktop Surface"]
+  D --> G["Tauri / Electron / Web App"]
   E --> G
   F --> G
 ```
@@ -62,6 +61,7 @@ flowchart LR
 | Capability | Highlights |
 | :--- | :--- |
 | **Semantic Perception & Rich Widgets** | O(N) zero-reflow ARIA/DOM + Shadow DOM tree extraction (`diffOnly`, `preferTopLayer`, `mode="ux"`); event-driven adaptive waiting; built-in `drag_and_drop` (`@dnd-kit`), `scroll_until_visible` (virtual lists), Radix/shadcn select controls, and `editor_set` / `ui_editor_get` (CodeMirror 6 / Monaco) |
+| **Multi-Surface Architecture & Focus-Free Native UI** | Unified `SurfaceDriver` with explicit `SurfaceCapabilities` degradation across `WebSurfaceDriver`, `WindowsNativeDriver` (background MTA UIA patterns + focus-free `PostMessage`), and `MacosNativeDriver` (`pushme-macos-ax` AXUIElement helper), plus YAML `switch_surface` & per-step `surface` orchestration |
 | **Precision UI/UX Inspection & Visuals** | `ui_inspect` computes box models, typography, colors, WCAG 2.1 contrast, relative alignment, and hover/focus state diffs; `ui_ux_audit` runs a 10-dimension UX audit (0–100 score); `ui_viewport` tests responsive breakpoints and light/dark themes; `ui_screenshot` captures elements or viewports on demand |
 | **Sandbox & Zero-Intrusion IPC Mock** | `--sandbox` isolates `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`, with `backupPaths` pre-test backup & post-test restore; `ipc_mock` intercepts any Tauri `invoke()` call to stub return values, errors, or latency |
 | **Static App Intelligence (`analyze`)** | Scans `tauri.conf.json`, Rust `#[tauri::command]` handlers, frontend routes/navigation & modal graphs (`navigationGraph`), bidirectional `locales/*.json` dictionaries (`i18nAliases`), and UI → Rust `invoke()` call edges |
@@ -261,7 +261,13 @@ pushme run ./examples/web-smoke.yaml \
   --project /path/to/web-app \
   --report ./reports/smoke.html
 
-# 5. Multi-view health audit + CI baseline regression gate
+# 5. Attach to a native desktop window (Win32 UIA / macOS AX) without stealing focus
+pushme run ./examples/hybrid-native-smoke.yaml \
+  --app-type native \
+  --window-title "Settings" \
+  --report ./reports/native-smoke.html
+
+# 6. Multi-view health audit + baseline regression gate
 pushme audit \
   --name "My App" \
   --views "Claude Code,MCP,Skills,Settings" \
@@ -271,7 +277,7 @@ pushme audit \
   --html ./reports/audit-diff.html
 ```
 
-See the **[CI Integration Guide](./docs/ci-integration.md)** for ready-to-use GitHub Actions workflows.
+See also: [`examples/hybrid-native-smoke.yaml`](./examples/hybrid-native-smoke.yaml) for hybrid Web + Native YAML switching, and **[CI Integration Guide](./docs/ci-integration.md)** for runner templates.
 
 ### Semantic Flow YAML Example
 

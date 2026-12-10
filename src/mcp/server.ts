@@ -5,6 +5,11 @@ import { exploreApp } from '../ai/explorer.js';
 import { analyzeProject } from '../analyzer/index.js';
 import { exportFlowToFile, parseFlowYaml, replayFlow } from '../flow/flow-engine.js';
 import { actOsControl, inspectOsWindow, listOsWindows } from '../os/windows-uia.js';
+import {
+  actMacosControl,
+  inspectMacosWindow,
+  listMacosWindows,
+} from '../drivers/macos-native-driver.js';
 import { formatStyleInspection, formatUxAuditReport } from '../probe/snapshot-formatter.js';
 import { renderFlowSuiteHtml, writeHtmlReport } from '../report/html-report.js';
 import { SessionManager } from '../session/session-manager.js';
@@ -51,7 +56,7 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         'Launch a Web/SPA URL (headless Chromium/Edge), Electron app, or Windows Tauri desktop app (.exe or dev command) with CDP debugging and optional isolated test data sandbox.',
       inputSchema: {
         targetKind: z
-          .enum(['auto', 'tauri', 'electron', 'web', 'cdp'])
+          .enum(['auto', 'tauri', 'electron', 'web', 'cdp', 'native'])
           .optional()
           .default('auto')
           .describe('Target runtime kind (auto-detected if omitted)'),
@@ -109,6 +114,8 @@ export function createPushmeMcpServer(session = new SessionManager()): {
           .describe('Use an isolated temporary browser/WebView2 user data folder'),
         userDataDir: z.string().optional().describe('Custom user data folder path'),
         urlIncludes: z.string().optional().describe('Only attach to a window whose URL includes this substring'),
+        titleIncludes: z.string().optional().describe('Only attach to a native/web window whose title includes this substring'),
+        className: z.string().optional().describe('Native window class name filter (for targetKind=native)'),
         startupTimeoutMs: z.number().int().min(1000).max(600000).optional().default(60000),
       },
     },
@@ -116,9 +123,10 @@ export function createPushmeMcpServer(session = new SessionManager()): {
       try {
         const res = await session.launch(args);
         const winList = res.windows.map((w) => `  - ${w.id} | "${w.title}" | ${w.url}`).join('\n');
+        const endpointLabel = res.cdpPort ? `cdp=http://127.0.0.1:${res.cdpPort}` : 'surface=native';
         return okText(
           [
-            `Launched ${res.targetKind} target (pid=${res.pid}, cdp=http://127.0.0.1:${res.cdpPort}${
+            `Launched ${res.targetKind} target (pid=${res.pid}, ${endpointLabel}${
               res.sandboxRoot ? `, sandbox=${res.sandboxRoot}` : ''
             })`,
             `Attached window: "${res.window.title}" (${res.window.id})`,
@@ -138,17 +146,44 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     'app_connect',
     {
       description:
-        'Attach to an already-running Windows Tauri app whose WebView2 has --remote-debugging-port enabled.',
+        'Attach to an already-running WebView2/Chromium CDP window or a native desktop window (Windows UIA / macOS AX).',
       inputSchema: {
+        targetKind: z
+          .enum(['cdp', 'native'])
+          .optional()
+          .default('cdp')
+          .describe('Attach via CDP ("cdp") or native OS accessibility ("native")'),
         port: z.number().int().min(1).max(65535).optional().default(9222).describe('WebView2 CDP port (default 9222)'),
         host: z.string().optional().default('127.0.0.1'),
         targetId: z.string().optional().describe('Specific CDP window target id to attach to'),
         urlIncludes: z.string().optional().describe('Match window URL substring'),
+        handle: z.string().optional().describe('Native window handle (targetKind=native)'),
+        pid: z.number().int().optional().describe('Native process id (targetKind=native)'),
+        titleIncludes: z.string().optional().describe('Native window title substring (targetKind=native)'),
+        className: z.string().optional().describe('Native window class name (targetKind=native)'),
         timeoutMs: z.number().int().min(500).max(60000).optional().default(10000),
       },
     },
     async (args) => {
       try {
+        if (args.targetKind === 'native') {
+          const res = await session.connectNative({
+            handle: args.handle,
+            pid: args.pid,
+            titleIncludes: args.titleIncludes,
+            className: args.className,
+            timeoutMs: args.timeoutMs,
+          });
+          const winList = res.windows.map((w) => `  - ${w.id} | pid=${w.pid ?? '?'} | "${w.title}"`).join('\n');
+          return okText(
+            [
+              `Connected to native ${process.platform} surface "${res.window.title}" (${res.window.id})`,
+              `Matching native windows (${res.windows.length}):\n${winList}`,
+              '',
+              res.initialSnapshotText,
+            ].join('\n')
+          );
+        }
         const res = await session.connect(args);
         const winList = res.windows.map((w) => `  - ${w.id} | "${w.title}" | ${w.url}`).join('\n');
         return okText(
@@ -232,18 +267,21 @@ export function createPushmeMcpServer(session = new SessionManager()): {
   server.registerTool(
     'window_list',
     {
-      description: 'List all open Tauri WebView windows.',
+      description: 'List all open WebView and native desktop surfaces.',
       inputSchema: {},
     },
     async () => {
       try {
-        const windows = await session.listWindows();
-        if (windows.length === 0) return okText('No WebView windows found.');
+        const surfaces = await session.listSurfaces();
+        if (surfaces.length === 0) return okText('No WebView or native surfaces found.');
         const activeId = session.status.activeWindow?.id;
-        const lines = windows.map(
-          (w) => `${w.id === activeId ? '* ' : '  '}${w.id} | "${w.title}" | ${w.url}`
+        const lines = surfaces.map(
+          (s) =>
+            `${s.id === activeId ? '* ' : '  '}[${s.kind}] ${s.id} | "${s.title}" | ${
+              s.url ?? `pid=${s.pid ?? '?'}`
+            }`
         );
-        return okText(`Windows (${windows.length}):\n${lines.join('\n')}`);
+        return okText(`Surfaces (${surfaces.length}):\n${lines.join('\n')}`);
       } catch (err) {
         return errText(err);
       }
@@ -254,15 +292,26 @@ export function createPushmeMcpServer(session = new SessionManager()): {
   server.registerTool(
     'window_switch',
     {
-      description: 'Switch active automation focus to another Tauri WebView window and return its semantic UI tree.',
+      description:
+        'Switch active automation focus to another WebView window or native desktop surface and return its semantic UI tree.',
       inputSchema: {
+        surface: z.enum(['web', 'native']).optional().describe('Target surface kind ("web" or "native")'),
         targetId: z.string().optional().describe('Exact window id/label from window_list'),
         titleIncludes: z.string().optional().describe('Case-insensitive substring of window title'),
         urlIncludes: z.string().optional().describe('Case-insensitive substring of window URL'),
+        handle: z.string().optional().describe('Native window handle (for native surface)'),
+        pid: z.number().int().optional().describe('Native process id (for native surface)'),
+        className: z.string().optional().describe('Native window class name (for native surface)'),
       },
     },
     async (args) => {
       try {
+        if (args.surface || args.handle || args.pid !== undefined || args.className) {
+          const res = await session.switchSurface(args);
+          return okText(
+            `Switched to ${res.surface.kind} surface "${res.surface.title}" (${res.surface.id})\n\n${res.snapshotText}`
+          );
+        }
         const res = await session.switchWindow(args);
         return okText(
           `Switched to window "${res.window.title}" (${res.window.id})\n\n${res.snapshotText}`
@@ -762,12 +811,12 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     }
   );
 
-  // 20. os_window_list (Windows UIA)
+  // 20. os_window_list (Windows UIA / macOS AX)
   server.registerTool(
     'os_window_list',
     {
       description:
-        'List visible Windows desktop windows and native OS dialogs (#32770 file dialogs, message boxes, tray popups) via Windows UI Automation.',
+        'List visible desktop windows and native OS dialogs via Windows UI Automation or macOS Accessibility.',
       inputSchema: {
         pid: z.number().int().optional(),
         titleIncludes: z.string().optional(),
@@ -776,8 +825,11 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     },
     async (args) => {
       try {
-        const wins = await listOsWindows(args);
-        if (wins.length === 0) return okText('No matching visible Windows UIA windows found.');
+        const wins =
+          process.platform === 'darwin'
+            ? await listMacosWindows(args)
+            : await listOsWindows(args);
+        if (wins.length === 0) return okText('No matching visible OS windows found.');
         const lines = wins.map(
           (w) =>
             `- ${w.handle} | pid=${w.pid} | "${w.title}" | class=${w.className} | ${w.bbox.width}x${w.bbox.height}`
@@ -789,12 +841,12 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     }
   );
 
-  // 21. os_ui_snapshot (Windows UIA)
+  // 21. os_ui_snapshot (Windows UIA / macOS AX)
   server.registerTool(
     'os_ui_snapshot',
     {
       description:
-        'Capture a zero-screenshot Windows UI Automation control tree (@os1..@osN) for native OS dialogs or window chrome.',
+        'Capture a zero-screenshot native accessibility control tree (@os1..@osN) via Windows UIA or macOS AXUIElement.',
       inputSchema: {
         handle: z.string().optional(),
         pid: z.number().int().optional(),
@@ -805,7 +857,10 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     },
     async (args) => {
       try {
-        const res = await inspectOsWindow(args);
+        const res =
+          process.platform === 'darwin'
+            ? await inspectMacosWindow(args)
+            : await inspectOsWindow(args);
         return okText(res.formatted);
       } catch (err) {
         return errText(err);
@@ -813,12 +868,12 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     }
   );
 
-  // 22. os_ui_act (Windows UIA)
+  // 22. os_ui_act (Windows UIA / macOS AX)
   server.registerTool(
     'os_ui_act',
     {
       description:
-        'Interact with a native Windows OS dialog/tray control via UI Automation patterns (invoke, set_value, toggle, select, focus, send_keys).',
+        'Interact with a native desktop control via Windows UIA or macOS AXUIElement patterns (invoke, set_value, toggle, select, focus, send_keys).',
       inputSchema: {
         handle: z.string().optional(),
         pid: z.number().int().optional(),
@@ -832,7 +887,10 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     },
     async (args) => {
       try {
-        const res = await actOsControl(args);
+        const res =
+          process.platform === 'darwin'
+            ? await actMacosControl(args)
+            : await actOsControl(args);
         return okText(`OK (${args.action}): ${res.matched ?? 'window'} — ${res.detail}`);
       } catch (err) {
         return errText(err);

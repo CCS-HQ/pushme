@@ -1059,6 +1059,7 @@ export const PROBE_SCRIPT = `(() => {
   function snapshot(options = {}) {
     ensureIpcHook();
     const maxElements = options.maxElements || 250;
+    const maxTextNodes = options.maxTextNodes ?? 200;
     const includeLayoutAudit = options.includeLayoutAudit !== false;
 
     const labelForMap = new Map();
@@ -1104,6 +1105,8 @@ export const PROBE_SCRIPT = `(() => {
     const roleNameCounter = new Map();
     const interactiveElsForHitTest = [];
     let totalNodes = 0;
+    let emittedTextNodes = 0;
+    let omittedTextNodes = 0;
     let activeElementRef = undefined;
     const activeEl = document.activeElement;
     const vw = window.innerWidth;
@@ -1250,7 +1253,24 @@ export const PROBE_SCRIPT = `(() => {
       return f;
     }
 
-    function walk(el, depth, clipRect) {
+    function shouldEmitTextNode(el, preRect, curClip, inScrollContainer) {
+      if (inScrollContainer) {
+        const rect = preRect || el.getBoundingClientRect();
+        const vis = getVisibleRect(rect, curClip);
+        if (!(vis.width > 1 && vis.height > 1)) {
+          omittedTextNodes++;
+          return false;
+        }
+      }
+      if (emittedTextNodes >= maxTextNodes) {
+        omittedTextNodes++;
+        return false;
+      }
+      emittedTextNodes++;
+      return true;
+    }
+
+    function walk(el, depth, clipRect, inScrollContainer = false) {
       if (!el || el.nodeType !== 1 || depth > 40) return [];
       const tag = el.tagName;
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'META' || tag === 'LINK' || tag === 'SVG') {
@@ -1283,11 +1303,12 @@ export const PROBE_SCRIPT = `(() => {
         });
       }
 
-      if (
+      const isScrollableContainer =
         (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowX === 'auto' || cs.overflowX === 'scroll') &&
-        (el.scrollHeight > el.clientHeight + 20 || el.scrollWidth > el.clientWidth + 20) &&
-        scrollables.length < 10
-      ) {
+        (el.scrollHeight > el.clientHeight + 20 || el.scrollWidth > el.clientWidth + 20);
+      const childInScroll = inScrollContainer || isScrollableContainer;
+
+      if (isScrollableContainer && scrollables.length < 10) {
         scrollables.push({
           label: el.getAttribute('aria-label') || getTestId(el) || getImplicitRole(el) + '(' + tag.toLowerCase() + ')',
           scrollTop: Math.round(el.scrollTop),
@@ -1300,6 +1321,20 @@ export const PROBE_SCRIPT = `(() => {
 
       const role = getImplicitRole(el);
 
+      if (
+        inScrollContainer &&
+        elements.length >= maxElements &&
+        !DIALOG_ROLES.has(role) &&
+        !ALERT_ROLES.has(role)
+      ) {
+        const rect = preRect || el.getBoundingClientRect();
+        const vis = getVisibleRect(rect, curClip);
+        if (!(vis.width > 1 && vis.height > 1)) {
+          omittedTextNodes++;
+          return [];
+        }
+      }
+
       if (isInteractiveElement(el, cs, preRect)) {
         const item = registerInteractive(el, cs, preRect, curClip);
         if (!item) return [];
@@ -1308,7 +1343,7 @@ export const PROBE_SCRIPT = `(() => {
         if (keepChildren) {
           const childElements = el.shadowRoot ? el.shadowRoot.children : el.children;
           for (let i = 0; i < childElements.length; i++) {
-            const res = walk(childElements[i], depth + 1, childClip);
+            const res = walk(childElements[i], depth + 1, childClip, childInScroll);
             if (res.length > 0) nestedChildren.push(...res);
           }
         }
@@ -1328,7 +1363,7 @@ export const PROBE_SCRIPT = `(() => {
       const childElements = el.shadowRoot ? el.shadowRoot.children : el.children;
       let childNodes = [];
       for (let i = 0; i < childElements.length; i++) {
-        const res = walk(childElements[i], depth + 1, childClip);
+        const res = walk(childElements[i], depth + 1, childClip, childInScroll);
         if (res.length > 0) childNodes.push(...res);
       }
 
@@ -1391,6 +1426,9 @@ export const PROBE_SCRIPT = `(() => {
           }
         }
         if (cellTexts.length === 0 && childNodes.length === 0) return [];
+        if (childNodes.length === 0 && !shouldEmitTextNode(el, preRect, curClip, inScrollContainer)) {
+          return [];
+        }
         return [{
           kind: 'row',
           role: 'row',
@@ -1420,6 +1458,9 @@ export const PROBE_SCRIPT = `(() => {
 
       const ownText = getDirectOwnText(el);
       if (ownText && childNodes.length === 0) {
+        if (!shouldEmitTextNode(el, preRect, curClip, inScrollContainer)) {
+          return [];
+        }
         return [{
           kind: 'text',
           role: tag.toLowerCase(),
@@ -1427,13 +1468,16 @@ export const PROBE_SCRIPT = `(() => {
         }];
       }
       if (ownText && childNodes.length > 0) {
+        if (!shouldEmitTextNode(el, preRect, curClip, inScrollContainer)) {
+          return childNodes;
+        }
         return [{ kind: 'text', role: tag.toLowerCase(), text: ownText }, ...childNodes];
       }
 
       return childNodes;
     }
 
-    const tree = walk(rootEl, 0, rootClip);
+    const tree = walk(rootEl, 0, rootClip, false);
 
     // Run occlusion hit-testing AFTER walk so Blink serves from cached layout without flush
     if (includeLayoutAudit) {
@@ -1500,6 +1544,7 @@ export const PROBE_SCRIPT = `(() => {
         totalInteractive: elements.length,
         visibleInteractive: elements.filter((e) => e.states.inViewport).length,
         totalNodes,
+        ...(omittedTextNodes > 0 ? { omittedTextNodes } : {}),
       },
     };
   }

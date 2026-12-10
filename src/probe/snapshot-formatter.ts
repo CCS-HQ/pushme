@@ -121,6 +121,11 @@ export function formatSemanticSnapshot(
     for (const node of snap.tree) {
       renderNode(node, 1, lines, elementMap);
     }
+    if ((snap.stats.omittedTextNodes ?? 0) > 0) {
+      lines.push(
+        `  ... (${snap.stats.omittedTextNodes} offscreen/excess text nodes omitted; scroll or use ui_query to inspect)`
+      );
+    }
   }
 
   if (snap.scrollables.length > 0) {

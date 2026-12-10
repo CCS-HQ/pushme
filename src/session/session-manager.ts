@@ -11,6 +11,15 @@ import {
   type LaunchOptions,
 } from '../cdp/launcher.js';
 import type { PageTransport } from '../cdp/transport.js';
+import {
+  createPlatformNativeDriver,
+  NATIVE_SURFACE_CAPABILITIES,
+  resolveNativeElement,
+  WEB_SURFACE_CAPABILITIES,
+  type MacosNativeDriver,
+  type SurfaceSelector,
+  type WindowsNativeDriver,
+} from '../drivers/index.js';
 import { PROBE_SCRIPT } from '../probe/probe-script.js';
 import {
   computeSnapshotDiff,
@@ -31,6 +40,8 @@ import type {
   SemanticElement,
   SemanticLocator,
   SnapshotDiff,
+  SurfaceCapabilities,
+  SurfaceInfo,
   UxAuditReport,
   ViewportConfig,
 } from '../types.js';
@@ -81,6 +92,8 @@ export class SessionManager {
   private cdpPort: number | null = null;
   private activeTarget: CdpTarget | null = null;
   private transport: PageTransport | null = null;
+  private nativeDriver: (WindowsNativeDriver | MacosNativeDriver) | null = null;
+  private activeSurfaceKind: 'web' | 'native' = 'web';
   private consoleLogs: ConsoleLogEntry[] = [];
   private lastSnapshot: RawUiSnapshot | null = null;
   private recordedSteps: RecordedStep[] = [];
@@ -90,7 +103,17 @@ export class SessionManager {
   private probeReady = false;
 
   get isConnected(): boolean {
+    if (this.activeSurfaceKind === 'native') {
+      return Boolean(this.nativeDriver?.connected);
+    }
     return Boolean(this.transport?.connected);
+  }
+
+  get capabilities(): SurfaceCapabilities {
+    if (this.activeSurfaceKind === 'native') {
+      return this.nativeDriver?.capabilities ?? NATIVE_SURFACE_CAPABILITIES;
+    }
+    return WEB_SURFACE_CAPABILITIES;
   }
 
   get loadedAppMap(): AppMap | null {
@@ -112,8 +135,11 @@ export class SessionManager {
 
   get status(): {
     connected: boolean;
-    targetKind?: 'tauri' | 'electron' | 'web';
-    transportKind?: 'cdp' | 'bridge';
+    activeSurfaceKind: 'web' | 'native';
+    nativeConnected: boolean;
+    capabilities: SurfaceCapabilities;
+    targetKind?: 'tauri' | 'electron' | 'web' | 'native';
+    transportKind?: 'cdp' | 'bridge' | 'native-win' | 'native-macos';
     cdpEndpoint?: string;
     bridgeEndpoint?: string;
     activeWindow?: { id: string; title: string; url: string };
@@ -122,28 +148,37 @@ export class SessionManager {
     activeMockCount: number;
     loadedAppMap: boolean;
   } {
+    const activeNative = this.activeSurfaceKind === 'native' ? this.nativeDriver?.activeSurface : null;
     return {
       connected: this.isConnected,
-      targetKind: this.launchedApp?.targetKind,
-      transportKind: this.transport?.kind,
+      activeSurfaceKind: this.activeSurfaceKind,
+      nativeConnected: Boolean(this.nativeDriver?.connected),
+      capabilities: this.capabilities,
+      targetKind: this.activeSurfaceKind === 'native' && !this.launchedApp ? 'native' : this.launchedApp?.targetKind,
+      transportKind:
+        this.activeSurfaceKind === 'native'
+          ? this.nativeDriver?.driverKind
+          : this.transport?.kind,
       cdpEndpoint:
         this.transport?.kind === 'cdp' && this.cdpPort
           ? `http://${this.cdpHost}:${this.cdpPort}`
           : undefined,
       bridgeEndpoint:
         this.transport?.kind === 'bridge' ? (this.transport as BridgeClient).wsUrl : undefined,
-      activeWindow: this.activeTarget
+      activeWindow: activeNative
+        ? { id: activeNative.id, title: activeNative.title, url: `native://${activeNative.className ?? 'window'}/${activeNative.id}` }
+        : this.activeTarget
         ? { id: this.activeTarget.id, title: this.activeTarget.title, url: this.activeTarget.url }
         : undefined,
-      launchedPid: this.launchedApp?.pid,
+      launchedPid: this.launchedApp?.pid ?? activeNative?.pid,
       recordedStepCount: this.recordedSteps.length,
       activeMockCount: this.activeMocks.length,
       loadedAppMap: Boolean(this.appMap),
     };
   }
 
-  async launch(options: LaunchOptions & { urlIncludes?: string }): Promise<{
-    targetKind: 'tauri' | 'electron' | 'web';
+  async launch(options: LaunchOptions & { urlIncludes?: string; titleIncludes?: string; className?: string }): Promise<{
+    targetKind: 'tauri' | 'electron' | 'web' | 'native';
     pid: number;
     cdpPort: number;
     sandboxRoot?: string;
@@ -153,10 +188,42 @@ export class SessionManager {
   }> {
     await this.close(true);
 
+    if (options.targetKind === 'native') {
+      const driver = createPlatformNativeDriver();
+      const launched = await driver.launch({
+        exePath: options.exePath,
+        command: options.command,
+        args: options.args,
+        cwd: options.cwd,
+        env: options.env,
+        titleIncludes: options.titleIncludes,
+        className: options.className,
+        startupTimeoutMs: options.startupTimeoutMs,
+      });
+      this.nativeDriver = driver;
+      this.activeSurfaceKind = 'native';
+      const snap = await this.captureSnapshot({ includeLayoutAudit: true });
+      const toTarget = (s: SurfaceInfo): CdpTarget => ({
+        id: s.id,
+        type: 'native',
+        title: s.title,
+        url: `native://${s.className ?? 'window'}/${s.id}`,
+      });
+      return {
+        targetKind: 'native',
+        pid: launched.pid,
+        cdpPort: 0,
+        window: toTarget(launched.surface),
+        windows: launched.surfaces.map(toTarget),
+        initialSnapshotText: snap.formatted,
+      };
+    }
+
     const handle = await launchTarget(options);
     this.launchedApp = handle;
     this.cdpHost = handle.host;
     this.cdpPort = handle.cdpPort;
+    this.activeSurfaceKind = 'web';
 
     const targets =
       handle.targets.length > 0
@@ -177,6 +244,25 @@ export class SessionManager {
       sandboxRoot: handle.sandboxRoot,
       window: targets[0],
       windows: targets,
+      initialSnapshotText: snap.formatted,
+    };
+  }
+
+  async connectNative(selector: SurfaceSelector = {}): Promise<{
+    window: SurfaceInfo;
+    windows: SurfaceInfo[];
+    initialSnapshotText: string;
+  }> {
+    const driver = this.nativeDriver ?? createPlatformNativeDriver();
+    this.nativeDriver = driver;
+    const surface = await driver.connect(selector);
+    this.activeSurfaceKind = 'native';
+    this.lastSnapshot = null;
+    const snap = await this.captureSnapshot({ includeLayoutAudit: true });
+    const windows = await driver.listSurfaces().catch(() => [surface]);
+    return {
+      window: surface,
+      windows,
       initialSnapshotText: snap.formatted,
     };
   }
@@ -285,7 +371,36 @@ export class SessionManager {
     };
   }
 
+  async listSurfaces(): Promise<SurfaceInfo[]> {
+    const surfaces: SurfaceInfo[] = [];
+    if (this.transport?.kind === 'bridge') {
+      const wins = await (this.transport as BridgeClient).listWindows();
+      for (const w of wins) {
+        surfaces.push({ id: w.label, kind: 'web', title: w.title, url: w.url });
+      }
+    } else if (this.cdpPort) {
+      const wins = await listCdpTargets(this.cdpPort, this.cdpHost).catch(() => []);
+      for (const w of wins) {
+        surfaces.push({ id: w.id, kind: 'web', title: w.title, url: w.url });
+      }
+    }
+    if (this.nativeDriver) {
+      const nativeWins = await this.nativeDriver.listSurfaces().catch(() => []);
+      surfaces.push(...nativeWins);
+    }
+    return surfaces;
+  }
+
   async listWindows(): Promise<CdpTarget[]> {
+    if (this.activeSurfaceKind === 'native' && !this.transport && this.nativeDriver) {
+      const wins = await this.nativeDriver.listSurfaces();
+      return wins.map((w) => ({
+        id: w.id,
+        type: 'native',
+        title: w.title,
+        url: `native://${w.className ?? 'window'}/${w.id}`,
+      }));
+    }
     if (this.transport?.kind === 'bridge') {
       const wins = await (this.transport as BridgeClient).listWindows();
       return wins.map((w) => ({ id: w.label, type: 'page', title: w.title, url: w.url }));
@@ -296,43 +411,78 @@ export class SessionManager {
     return await listCdpTargets(this.cdpPort, this.cdpHost);
   }
 
-  async switchWindow(selector: { targetId?: string; titleIncludes?: string; urlIncludes?: string }): Promise<{
-    window: CdpTarget;
+  async switchSurface(selector: SurfaceSelector): Promise<{
+    surface: SurfaceInfo;
     snapshotText: string;
   }> {
-    const targets = await this.listWindows();
-    const chosen = targets.find((t) => {
-      if (selector.targetId && t.id === selector.targetId) return true;
-      if (selector.titleIncludes && t.title.toLowerCase().includes(selector.titleIncludes.toLowerCase())) {
-        return true;
-      }
-      if (selector.urlIncludes && t.url.toLowerCase().includes(selector.urlIncludes.toLowerCase())) {
-        return true;
-      }
-      return false;
-    });
+    const wantsNative =
+      selector.surface === 'native' ||
+      Boolean(selector.handle || selector.className) ||
+      (selector.surface !== 'web' && !this.transport && (this.activeSurfaceKind === 'native' || Boolean(selector.pid)));
 
-    if (!chosen) {
-      throw new Error(
-        `No matching window found. Available windows:\n${targets
-          .map((t) => `- ${t.id} | "${t.title}" | ${t.url}`)
-          .join('\n')}`
-      );
+    if (wantsNative) {
+      const res = await this.connectNative(selector);
+      return { surface: res.window, snapshotText: res.initialSnapshotText };
     }
 
-    if (this.transport?.kind === 'bridge') {
-      const bridge = this.transport as BridgeClient;
-      await bridge.focusWindow(chosen.id, { activate: false });
-      await bridge.evaluate(PROBE_SCRIPT, false);
-      this.probeReady = true;
-      this.activeTarget = chosen;
-    } else {
-      await this.attachToTarget(chosen);
+    if (!this.transport || !this.transport.connected) {
+      throw new Error('No active Web/WebView session to switch to.');
+    }
+    this.activeSurfaceKind = 'web';
+
+    if (selector.targetId || selector.titleIncludes || selector.urlIncludes) {
+      const targets = await this.listWindows();
+      const chosen = targets.find((t) => {
+        if (selector.targetId && t.id === selector.targetId) return true;
+        if (selector.titleIncludes && t.title.toLowerCase().includes(selector.titleIncludes.toLowerCase())) {
+          return true;
+        }
+        if (selector.urlIncludes && t.url.toLowerCase().includes(selector.urlIncludes.toLowerCase())) {
+          return true;
+        }
+        return false;
+      });
+      if (!chosen) {
+        throw new Error(
+          `No matching Web window found. Available windows:\n${targets
+            .map((t) => `- ${t.id} | "${t.title}" | ${t.url}`)
+            .join('\n')}`
+        );
+      }
+      if (this.transport.kind === 'bridge') {
+        const bridge = this.transport as BridgeClient;
+        await bridge.focusWindow(chosen.id, { activate: false });
+        await bridge.evaluate(PROBE_SCRIPT, false);
+        this.probeReady = true;
+        this.activeTarget = chosen;
+      } else if (chosen.id !== this.activeTarget?.id) {
+        await this.attachToTarget(chosen);
+      }
     }
 
     this.lastSnapshot = null;
     const snap = await this.captureSnapshot({ includeLayoutAudit: true });
-    return { window: chosen, snapshotText: snap.formatted };
+    const win = this.activeTarget ?? { id: 'main', type: 'page', title: snap.raw.title, url: snap.raw.url };
+    return {
+      surface: { id: win.id, kind: 'web', title: win.title, url: win.url },
+      snapshotText: snap.formatted,
+    };
+  }
+
+  async switchWindow(selector: SurfaceSelector): Promise<{
+    window: CdpTarget;
+    snapshotText: string;
+  }> {
+    const res = await this.switchSurface(selector);
+    return {
+      window: {
+        id: res.surface.id,
+        type: res.surface.kind === 'native' ? 'native' : 'page',
+        title: res.surface.title,
+        url: res.surface.url ?? `native://${res.surface.className ?? 'window'}/${res.surface.id}`,
+      },
+      snapshotText: res.snapshotText,
+    };
   }
 
   private async attachToTarget(target: CdpTarget): Promise<void> {
@@ -495,6 +645,7 @@ export class SessionManager {
       scope?: string;
       preferTopLayer?: boolean;
       maxElements?: number;
+      maxTextNodes?: number;
       includeLayoutAudit?: boolean;
       diffOnly?: boolean;
       mode?: 'compact' | 'ux';
@@ -505,15 +656,23 @@ export class SessionManager {
     formatted: string;
     diffText: string;
   }> {
-    const raw = await this.evalProbe<RawUiSnapshot>(
-      `window.__PUSHME__.snapshot(${JSON.stringify({
-        scope: options.scope,
-        preferTopLayer: options.preferTopLayer,
-        maxElements: options.maxElements,
-        includeLayoutAudit: options.includeLayoutAudit ?? true,
-      })})`,
-      false
-    );
+    const raw =
+      this.activeSurfaceKind === 'native' && this.nativeDriver
+        ? await this.nativeDriver.snapshot({
+            maxElements: options.maxElements,
+            maxTextNodes: options.maxTextNodes,
+            includeLayoutAudit: options.includeLayoutAudit ?? true,
+          })
+        : await this.evalProbe<RawUiSnapshot>(
+            `window.__PUSHME__.snapshot(${JSON.stringify({
+              scope: options.scope,
+              preferTopLayer: options.preferTopLayer,
+              maxElements: options.maxElements,
+              maxTextNodes: options.maxTextNodes,
+              includeLayoutAudit: options.includeLayoutAudit ?? true,
+            })})`,
+            false
+          );
 
     const diff = computeSnapshotDiff(this.lastSnapshot, raw);
     const diffText = formatSnapshotDiff(diff);
@@ -534,6 +693,9 @@ export class SessionManager {
     css?: string;
     limit?: number;
   }): Promise<{ total: number; matches: SemanticElement[]; error?: string }> {
+    if (this.activeSurfaceKind === 'native' && this.nativeDriver) {
+      return await this.nativeDriver.queryElements(query);
+    }
     return await this.evalProbe(
       `window.__PUSHME__.queryElements(${JSON.stringify(query)})`,
       false
@@ -561,6 +723,14 @@ export class SessionManager {
     layoutIssues: RawUiSnapshot['layoutIssues'];
     processLogs?: { stdout: string[]; stderr: string[] };
   }> {
+    if (this.activeSurfaceKind === 'native') {
+      return {
+        ipcTraces: [],
+        consoleLogs: [],
+        layoutIssues: this.lastSnapshot?.layoutIssues ?? [],
+        processLogs: this.launchedApp?.getLogs(),
+      };
+    }
     const limit = options.limit ?? 40;
     const ipcTraces = await this.evalProbe<IpcTraceEntry[]>(
       `window.__PUSHME__.getIpcTraces(0, ${limit})`,
@@ -584,10 +754,23 @@ export class SessionManager {
   }
 
   async fastCheckText(text: string): Promise<boolean> {
+    if (this.activeSurfaceKind === 'native' && this.nativeDriver) {
+      const snap = await this.captureSnapshot({ includeLayoutAudit: false });
+      const needle = text.toLowerCase();
+      if (snap.formatted.toLowerCase().includes(needle)) return true;
+      return snap.raw.elements.some(
+        (e) =>
+          e.name.toLowerCase().includes(needle) ||
+          (e.value ?? '').toLowerCase().includes(needle)
+      );
+    }
     return await this.evalProbe<boolean>(`window.__PUSHME__.fastCheckText(${JSON.stringify(text)})`, false);
   }
 
   async getRoute(): Promise<string> {
+    if (this.activeSurfaceKind === 'native') {
+      return this.lastSnapshot?.route ?? '/native';
+    }
     return await this.evalProbe<string>('window.__PUSHME__.getRoute()', false);
   }
 
@@ -598,6 +781,18 @@ export class SessionManager {
     checkHover?: boolean;
     checkFocus?: boolean;
   }): Promise<ElementStyleInspection> {
+    if (this.activeSurfaceKind === 'native' && this.nativeDriver) {
+      return await this.nativeDriver.inspectElement({
+        ref: options.ref,
+        locator: this.enrichLocatorWithI18n(options.locator),
+        compareWith: options.compareWith
+          ? {
+              ref: options.compareWith.ref,
+              locator: this.enrichLocatorWithI18n(options.compareWith.locator),
+            }
+          : undefined,
+      });
+    }
     const targetPayload = {
       ref: options.ref,
       locator: this.enrichLocatorWithI18n(options.locator),
@@ -676,6 +871,9 @@ export class SessionManager {
   }
 
   async auditUx(options: { scope?: string; preferTopLayer?: boolean } = {}): Promise<UxAuditReport> {
+    if (this.activeSurfaceKind === 'native' && this.nativeDriver) {
+      return await this.nativeDriver.auditUx();
+    }
     return await this.evalProbe<UxAuditReport>(
       `window.__PUSHME__.auditUx(${JSON.stringify({
         scope: options.scope,
@@ -796,6 +994,43 @@ export class SessionManager {
   }
 
   async act(req: ActionRequest): Promise<ActionExecutionResult> {
+    if (this.activeSurfaceKind === 'native' && this.nativeDriver) {
+      const prevSnapshot =
+        this.lastSnapshot ?? (await this.captureSnapshot({ includeLayoutAudit: false })).raw;
+      const enrichedLocator = this.enrichLocatorWithI18n(req.locator);
+      const res = await this.nativeDriver.act(req, enrichedLocator);
+      const diff = computeSnapshotDiff(prevSnapshot, res.snapshot);
+      const diffText = formatSnapshotDiff(diff, res.newIpc, []);
+      this.lastSnapshot = res.snapshot;
+      if (res.ok && this.recordingEnabled) {
+        const matched = resolveNativeElement(prevSnapshot, { ref: req.ref, locator: enrichedLocator });
+        this.recordedSteps.push({
+          index: this.recordedSteps.length + 1,
+          timestamp: Date.now(),
+          routeBefore: prevSnapshot.route,
+          routeAfter: res.snapshot.route,
+          action: req.action,
+          targetDescription: res.target,
+          locator: matched?.locator ?? req.locator,
+          value: req.value,
+          key: req.key,
+          direction: req.direction,
+        });
+      }
+      return {
+        ok: res.ok,
+        action: req.action,
+        target: res.target,
+        warning: res.warning,
+        error: res.error,
+        diff,
+        diffText,
+        newIpc: res.newIpc,
+        newErrors: [],
+        snapshot: res.snapshot,
+      };
+    }
+
     const t = await this.ensureProbe();
     const prevSnapshot =
       this.lastSnapshot ?? (await this.captureSnapshot({ includeLayoutAudit: false })).raw;
@@ -1132,6 +1367,34 @@ export class SessionManager {
     snapshotText: string;
   }> {
     const timeoutMs = cond.timeoutMs ?? 8000;
+    if (this.activeSurfaceKind === 'native' && this.nativeDriver) {
+      const start = Date.now();
+      const deadline = start + timeoutMs;
+      const initialRoute = this.lastSnapshot?.route ?? '';
+      let lastFormatted = '';
+      while (Date.now() < deadline) {
+        const snap = await this.captureSnapshot({ includeLayoutAudit: false });
+        lastFormatted = snap.formatted;
+        let ok = false;
+        if (cond.type === 'text_appear' && cond.text) {
+          ok = snap.formatted.toLowerCase().includes(cond.text.toLowerCase());
+        } else if (cond.type === 'text_disappear' && cond.text) {
+          ok = !snap.formatted.toLowerCase().includes(cond.text.toLowerCase());
+        } else if (cond.type === 'element_visible') {
+          ok = Boolean(resolveNativeElement(snap.raw, { ref: cond.ref, locator: this.enrichLocatorWithI18n(cond.locator) }));
+        } else if (cond.type === 'element_hidden') {
+          ok = !resolveNativeElement(snap.raw, { ref: cond.ref, locator: this.enrichLocatorWithI18n(cond.locator) });
+        } else if (cond.type === 'route_change') {
+          ok = snap.raw.route !== initialRoute && (!cond.expected || snap.raw.route.includes(cond.expected));
+        }
+        if (ok) {
+          return { satisfied: true, elapsedMs: Date.now() - start, snapshotText: snap.formatted };
+        }
+        await new Promise((r) => setTimeout(r, cond.pollIntervalMs ?? 60));
+      }
+      return { satisfied: false, elapsedMs: Date.now() - start, snapshotText: lastFormatted };
+    }
+
     const initialRoute = this.lastSnapshot?.route ?? '';
     const sinceIpcId = await this.evalProbe<number>('window.__PUSHME__.getLastIpcId()', false);
     const enrichedLoc = this.enrichLocatorWithI18n(cond.locator);
@@ -1181,6 +1444,11 @@ export class SessionManager {
 
   async close(terminateApp = true): Promise<void> {
     await this.disconnectTransportOnly();
+    if (this.nativeDriver) {
+      await this.nativeDriver.close().catch(() => {});
+      this.nativeDriver = null;
+    }
+    this.activeSurfaceKind = 'web';
     this.consoleLogs = [];
     this.lastSnapshot = null;
     this.cdpPort = null;

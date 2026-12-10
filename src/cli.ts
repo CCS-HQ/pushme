@@ -59,10 +59,17 @@ async function waitForHydration(session: SessionManager, timeoutMs = 25_000): Pr
 
 function parseAppTypeFlag(raw: string | undefined): TargetKind | undefined {
   if (!raw) return undefined;
-  if (raw === 'auto' || raw === 'tauri' || raw === 'electron' || raw === 'web' || raw === 'cdp') {
+  if (
+    raw === 'auto' ||
+    raw === 'tauri' ||
+    raw === 'electron' ||
+    raw === 'web' ||
+    raw === 'cdp' ||
+    raw === 'native'
+  ) {
     return raw;
   }
-  throw new Error(`Invalid --app-type "${raw}". Expected auto, web, electron, tauri, or cdp.`);
+  throw new Error(`Invalid --app-type "${raw}". Expected auto, web, electron, tauri, cdp, or native.`);
 }
 
 async function openTargetSession(session: SessionManager, flags: Map<string, string[]>): Promise<boolean> {
@@ -93,6 +100,8 @@ async function openTargetSession(session: SessionManager, flags: Map<string, str
   const cwd = getFlag(flags, 'cwd');
   const portStr = getFlag(flags, 'port');
   const urlIncludes = getFlag(flags, 'url-includes');
+  const windowTitle = getFlag(flags, 'window-title');
+  const pidStr = getFlag(flags, 'pid');
   const browserPath = getFlag(flags, 'browser-path');
   const headlessRaw = getFlag(flags, 'headless');
   const headless = headlessRaw === 'false' ? false : true;
@@ -129,10 +138,13 @@ async function openTargetSession(session: SessionManager, flags: Map<string, str
       cwd,
       sandbox,
       urlIncludes,
+      titleIncludes: windowTitle,
       startupTimeoutMs: timeoutMs,
       isolateProfile: isolate,
     });
-    await waitForHydration(session);
+    if (session.status.activeSurfaceKind === 'web') {
+      await waitForHydration(session);
+    }
     return true;
   }
 
@@ -145,8 +157,17 @@ async function openTargetSession(session: SessionManager, flags: Map<string, str
     return false;
   }
 
+  if (appType === 'native' || windowTitle || pidStr) {
+    await session.connectNative({
+      titleIncludes: windowTitle,
+      pid: pidStr ? Number(pidStr) : undefined,
+      timeoutMs,
+    });
+    return false;
+  }
+
   throw new Error(
-    'Specify --url <http://...>, --exe <path>, --command "<cmd>" [--cwd <dir>], --port <cdpPort>, or --bridge <ws://127.0.0.1:19876>.'
+    'Specify --url <http://...>, --exe <path>, --command "<cmd>" [--cwd <dir>], --port <cdpPort>, --bridge <ws://127.0.0.1:19876>, or --app-type native --window-title <title>.'
   );
 }
 
@@ -415,8 +436,9 @@ Usage:
   pushme run <flow.yaml|dir> [target opts]          Replay YAML flow (proactive auto-healing built-in)
     --url <http://localhost:3000> [--headless]      Launch Web/SPA target in headless Chromium/Edge
     --command "pnpm dev" --cwd <dir>                Launch via dev command (Tauri / Electron)
-    --exe <path/to/app.exe>                         Launch packaged Tauri or Electron binary
-    --app-type <auto|web|electron|tauri|cdp>        Override target kind auto-detection
+    --exe <path/to/app.exe>                         Launch packaged Tauri, Electron, or Native binary
+    --app-type <auto|web|electron|tauri|cdp|native> Override target kind auto-detection
+    --window-title <substr> --pid <pid>             Attach/match native desktop window (Win32 UIA / macOS AX)
     --browser-path <path>                           Custom Chrome/Edge/Chromium path for Web mode
     --port <9222>                                   Attach to running CDP port
     --bridge <ws://127.0.0.1:19876>                 Attach to cross-platform tauri-plugin-pushme

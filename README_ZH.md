@@ -9,7 +9,6 @@
 
 [English](./README.md) | 简体中文
 
-[![CI](https://github.com/CCS-HQ/pushme/actions/workflows/ci.yml/badge.svg)](https://github.com/CCS-HQ/pushme/actions/workflows/ci.yml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app/)
 [![MCP](https://img.shields.io/badge/MCP-26%20Tools-6E56CF)](https://modelcontextprotocol.io/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563)](#平台支持矩阵)
@@ -37,7 +36,7 @@
 | :--- | :--- | :--- | :--- |
 | **WebView2 CDP** (`--command` / `--exe` / `--port`) | Windows | **零侵入**（自动注入调试端口） | 直接拉起 `.exe` 或 `pnpm tauri dev` 进行全自动测试 |
 | **`tauri-plugin-pushme` Bridge** (`--bridge`) | macOS · Linux · Windows | 仅 test feature **2 行代码**（无需改 `capabilities`） | macOS WKWebView / Linux WebKitGTK 与跨平台统一测试 |
-| **Windows 原生 UIA** (`os_*` 工具) | Windows | 零侵入 | 处理 `#32770` 系统文件选择框、原生弹窗与托盘菜单 |
+| **Native 原生桌面 & 混合双端**（`--app-type native` / `switch_surface` / `os_*`） | Windows (UIA) · macOS (`AXUIElement`) | **零侵入** | 后台无抢焦点操控 WinForms/WPF/Qt/AppKit、系统文件弹窗及 WebView+Native 混合 Flow |
 
 ---
 
@@ -49,8 +48,8 @@ flowchart LR
   B["CLI Runner<br/>analyze / explore / run / audit"] --> C
   C -->|"Windows 零侵入"| D["WebView2 CDP<br/>(--remote-debugging-port)"]
   C -->|"macOS / Linux / Windows"| E["tauri-plugin-pushme<br/>ws://127.0.0.1:19876"]
-  C -->|"Win32 原生对话框"| F["Windows UIA"]
-  D --> G["Tauri Desktop App"]
+  C -->|"Win32 UIA / macOS AX"| F["Native 原生桌面 Surface"]
+  D --> G["Tauri / Electron / Web App"]
   E --> G
   F --> G
 ```
@@ -62,6 +61,7 @@ flowchart LR
 | 能力模块 | 关键特性 |
 | :--- | :--- |
 | **纯语义感知与复杂组件** | O(N) 零回流提取精简 ARIA/DOM + Shadow DOM 交互树（支持 `diffOnly` / `preferTopLayer` / `mode="ux"`）；事件驱动自适应等待；内置 `drag_and_drop`（`@dnd-kit`）、`scroll_until_visible`（虚拟列表）、Radix/shadcn 自定义下拉与 `editor_set` / `ui_editor_get`（CodeMirror 6 / Monaco） |
+| **多 Surface 统一驱动与无抢焦点 Native UI** | 统一 `SurfaceDriver` 抽象与 `SurfaceCapabilities` 显式能力降级，覆盖 `WebSurfaceDriver`、`WindowsNativeDriver`（后台 MTA UIA Pattern + 无焦点 `PostMessage`）与 `MacosNativeDriver`（`pushme-macos-ax` AXUIElement 助手），支持 YAML `switch_surface` 与单步 `surface` 混合编排 |
 | **精准 UI/UX 审查与按需截图** | `ui_inspect` 测量盒模型/排版/颜色/WCAG 2.1 对比度/相对对齐与 Hover·Focus 状态 Diff；`ui_ux_audit` 10 维自动体检并输出 0-100 UX 评分；`ui_viewport` 切换响应式视口与深浅色主题；`ui_screenshot` 按需截取元素/视口图 |
 | **测试沙盒与零侵入 IPC Mock** | `--sandbox` 隔离 `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`，支持 `backupPaths` 测试前备份与结束后自动还原；`ipc_mock` 双层拦截任意 Tauri `invoke()`，模拟返回值、错误与延迟 |
 | **静态应用认知 (`analyze`)** | 扫描 `tauri.conf.json`、Rust `#[tauri::command]`、前端路由/状态导航与弹窗图（`navigationGraph`）、`locales/*.json` 多语言双向词典（`i18nAliases`）与 UI → Rust `invoke()` 调用边 |
@@ -261,7 +261,13 @@ pushme run ./examples/web-smoke.yaml \
   --project /path/to/web-app \
   --report ./reports/smoke.html
 
-# 5. 多视图健康体检 + 基线对比 CI 门禁
+# 5. 无抢焦点附着原生桌面窗口（Win32 UIA / macOS AX）运行测试
+pushme run ./examples/hybrid-native-smoke.yaml \
+  --app-type native \
+  --window-title "Settings" \
+  --report ./reports/native-smoke.html
+
+# 6. 多视图健康体检 + 基线对比回归门禁
 pushme audit \
   --name "My App" \
   --views "Claude Code,MCP,Skills,设置" \
@@ -271,7 +277,7 @@ pushme audit \
   --html ./reports/audit-diff.html
 ```
 
-更多 GitHub Actions CI 工作流模板请查看 **[CI 集成指南](./docs/ci-integration.md)**。
+混合 WebView + Native 示例见 [`examples/hybrid-native-smoke.yaml`](./examples/hybrid-native-smoke.yaml)。
 
 ### 语义 Flow YAML 示例
 

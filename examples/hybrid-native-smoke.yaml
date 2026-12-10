@@ -1,0 +1,43 @@
+name: Hybrid Web + Native Desktop Surface Smoke Flow
+description: Demonstrates PushMe M2 single-flow switching between a Web/WebView surface and a background Native Desktop (Win32 UIA / macOS AX) surface without stealing foreground focus.
+steps:
+  - name: Assert Web surface loaded
+    action: assert_text
+    surface: web
+    expected: PushMe
+
+  - name: Switch to Native Desktop surface
+    action: switch_surface
+    surface: native
+    titleIncludes: Native Settings
+
+  - name: Fill native text field in background (ValuePattern)
+    action: fill
+    surface: native
+    locator:
+      role: textbox
+      testId: txtEndpoint
+    value: https://api.example.com
+
+  - name: Toggle native checkbox without foreground focus
+    action: check
+    surface: native
+    locator:
+      role: checkbox
+      name: Enable Background Sync
+
+  - name: Click native Apply button (InvokePattern)
+    action: click
+    surface: native
+    locator:
+      role: button
+      name: Apply Settings
+
+  - name: Verify native status text updated
+    action: assert_text
+    surface: native
+    expected: Saved https://api.example.com
+
+  - name: Switch back to Web surface
+    action: switch_surface
+    surface: web

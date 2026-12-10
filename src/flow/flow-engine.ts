@@ -214,6 +214,10 @@ export async function replayFlow(
         goal: interpolateString(rawStep.goal, vars),
         expected: interpolateString(rawStep.expected, vars),
         command: interpolateString(rawStep.command, vars),
+        titleIncludes: interpolateString(rawStep.titleIncludes, vars),
+        urlIncludes: interpolateString(rawStep.urlIncludes, vars),
+        handle: interpolateString(rawStep.handle, vars),
+        className: interpolateString(rawStep.className, vars),
         locator: interpolateLocator(rawStep.locator, vars),
         targetLocator: interpolateLocator(rawStep.targetLocator, vars),
       };
@@ -222,7 +226,36 @@ export async function replayFlow(
       const label = step.name || `${step.action} #${i + 1}`;
 
       try {
-        if (step.action === 'mock_ipc') {
+        if (step.action !== 'switch_surface' && step.surface && step.surface !== session.status.activeSurfaceKind) {
+          await session.switchSurface({
+            surface: step.surface,
+            titleIncludes: step.titleIncludes,
+            urlIncludes: step.urlIncludes,
+            handle: step.handle,
+            pid: step.pid,
+            className: step.className,
+          });
+        }
+
+        if (step.action === 'switch_surface') {
+          const switched = await session.switchSurface({
+            surface: step.surface ?? 'web',
+            titleIncludes: step.titleIncludes,
+            urlIncludes: step.urlIncludes,
+            handle: step.handle,
+            pid: step.pid,
+            className: step.className,
+          });
+          outcomes.push({
+            stepIndex: i + 1,
+            name: label,
+            action: step.action,
+            ok: true,
+            durationMs: Date.now() - stepStart,
+            detail: `surface=${switched.surface.kind} title="${switched.surface.title}"`,
+            snapshotText: captureStepSnapshots ? switched.snapshotText : undefined,
+          });
+        } else if (step.action === 'mock_ipc') {
           const rule = step.mock ?? {
             command: step.command ?? '',
             response: step.expected ?? step.value,

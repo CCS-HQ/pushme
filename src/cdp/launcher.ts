@@ -277,6 +277,9 @@ async function pathExists(p: string): Promise<boolean> {
 export async function resolveTargetKind(
   options: LaunchOptions
 ): Promise<'tauri' | 'electron' | 'web' | 'cdp'> {
+  if (options.targetKind === 'native') {
+    throw new Error('Native targets use SurfaceDriver rather than CDP resolveTargetKind.');
+  }
   if (options.targetKind && options.targetKind !== 'auto') {
     return options.targetKind;
   }
