@@ -1,4 +1,4 @@
-import { formatAppMapMarkdown } from '../analyzer/tauri-analyzer.js';
+import { formatAppMapMarkdown } from '../analyzer/index.js';
 import type { SessionManager } from '../session/session-manager.js';
 import type {
   ActionRequest,

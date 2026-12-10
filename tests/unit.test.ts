@@ -4,10 +4,15 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { WebSocketServer } from 'ws';
 import { findLocalSemanticCandidate } from '../src/ai/auto-healer.js';
+import { analyzeProject, detectProjectType } from '../src/analyzer/index.js';
 import { analyzeTauriProject } from '../src/analyzer/tauri-analyzer.js';
 import { compareAuditReports, formatBaselineDiffMarkdown } from '../src/audit/baseline-diff.js';
 import { BridgeClient } from '../src/bridge/bridge-client.js';
-import { findFreePort } from '../src/cdp/launcher.js';
+import {
+  filterAndSortCdpTargets,
+  findFreePort,
+  resolveTargetKind,
+} from '../src/cdp/launcher.js';
 import { parseFlowYaml, recordedStepsToFlow, serializeFlowYaml } from '../src/flow/flow-engine.js';
 import {
   PROBE_SCRIPT,
@@ -119,10 +124,12 @@ describe('snapshot-formatter', () => {
     expect(diff.newAlerts).toEqual(['代理已开启']);
 
     const diffText = formatSnapshotDiff(diff, [
-      { id: 1, cmd: 'set_proxy_enabled', status: 'ok', mocked: true, durationMs: 8, timestamp: 1500 },
+      { id: 1, cmd: 'set_proxy_enabled', transport: 'tauri', status: 'ok', mocked: true, durationMs: 8, timestamp: 1500 },
+      { id: 2, cmd: 'GET /api/tasks', transport: 'fetch', method: 'GET', statusCode: 200, status: 'ok', durationMs: 12, timestamp: 1505 },
     ]);
     expect(diffText).toContain('! alerts: "代理已开启"');
-    expect(diffText).toContain('ipc (1): set_proxy_enabled [ok mocked 8ms]');
+    expect(diffText).toContain('set_proxy_enabled [ok mocked 8ms]');
+    expect(diffText).toContain('GET /api/tasks [ok fetch 200 12ms]');
   });
 });
 
@@ -205,9 +212,10 @@ export function SettingsDialog() {
       });
 
       expect(appMap.appName).toBe('SampleTauriApp');
-      expect(appMap.tauriVersion).toBe('v2');
+      expect(appMap.projectType).toBe('tauri');
+      expect(appMap.framework).toBe('tauri-v2');
       expect(appMap.windows).toHaveLength(1);
-      expect(appMap.rustCommands.map((c) => c.name)).toEqual(['list_providers', 'save_settings']);
+      expect(appMap.commands.map((c) => c.name)).toEqual(['list_providers', 'save_settings']);
       expect(appMap.routes.map((r) => r.path)).toEqual(['/', '/settings']);
       expect(appMap.testIds.map((t) => t.id)).toEqual(['save-settings-btn']);
       expect(appMap.invokeEdges.map((e) => e.command)).toEqual(['save_settings']);
@@ -221,6 +229,114 @@ export function SettingsDialog() {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('auto-detects and analyzes Web monorepo and Electron projects via analyzeProject()', async () => {
+    const webDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pushme-web-analyzer-'));
+    const electronDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pushme-electron-analyzer-'));
+    try {
+      // Web monorepo (Next.js / TanStack + apps/web/src + locales)
+      await fs.mkdir(path.join(webDir, 'apps', 'web', 'src', 'routes'), { recursive: true });
+      await fs.mkdir(path.join(webDir, 'apps', 'web', 'public', 'locales'), { recursive: true });
+      await fs.writeFile(
+        path.join(webDir, 'package.json'),
+        JSON.stringify({ name: 'sample-web-monorepo', dependencies: { react: '^19.0.0', '@tanstack/react-router': '^1.0.0' } }),
+        'utf8'
+      );
+      await fs.writeFile(
+        path.join(webDir, 'apps', 'web', 'src', 'routes', 'projects.tsx'),
+        `
+export const Route = createFileRoute('/projects')({ component: ProjectsPage });
+export function ProjectsPage() {
+  const load = () => fetch('/api/projects');
+  return <button data-testid="new-project-btn" onClick={load}>New Project</button>;
+}
+`,
+        'utf8'
+      );
+      await fs.writeFile(
+        path.join(webDir, 'apps', 'web', 'public', 'locales', 'en.json'),
+        JSON.stringify({ projects: 'Projects' }),
+        'utf8'
+      );
+      await fs.writeFile(
+        path.join(webDir, 'apps', 'web', 'public', 'locales', 'zh.json'),
+        JSON.stringify({ projects: '项目' }),
+        'utf8'
+      );
+
+      expect(await detectProjectType(webDir)).toBe('web');
+      const webRes = await analyzeProject(webDir);
+      expect(webRes.appMap.projectType).toBe('web');
+      expect(webRes.appMap.framework).toBe('tanstack-router');
+      expect(webRes.appMap.routes.some((r) => r.path === '/projects')).toBe(true);
+      expect(webRes.appMap.commands.some((c) => c.kind === 'http' && c.name === 'FETCH /api/projects')).toBe(true);
+      expect(webRes.appMap.i18nAliases['项目']).toContain('Projects');
+
+      // Electron project
+      await fs.mkdir(path.join(electronDir, 'src', 'main'), { recursive: true });
+      await fs.mkdir(path.join(electronDir, 'src', 'renderer'), { recursive: true });
+      await fs.writeFile(
+        path.join(electronDir, 'package.json'),
+        JSON.stringify({ name: 'sample-electron', devDependencies: { electron: '^33.0.0' } }),
+        'utf8'
+      );
+      await fs.writeFile(
+        path.join(electronDir, 'src', 'main', 'index.ts'),
+        `
+const win = new BrowserWindow({ width: 1024, height: 768, title: 'Electron Demo' });
+ipcMain.handle('app:get-version', async () => '1.0.0');
+`,
+        'utf8'
+      );
+      await fs.writeFile(
+        path.join(electronDir, 'src', 'renderer', 'App.tsx'),
+        `
+export function App() {
+  const load = () => ipcRenderer.invoke('app:get-version');
+  return <button data-testid="version-btn" onClick={load}>Version</button>;
+}
+`,
+        'utf8'
+      );
+
+      expect(await detectProjectType(electronDir)).toBe('electron');
+      const elRes = await analyzeProject(electronDir);
+      expect(elRes.appMap.projectType).toBe('electron');
+      expect(elRes.appMap.windows[0]?.title).toBe('Electron Demo');
+      expect(elRes.appMap.commands.some((c) => c.kind === 'electron' && c.name === 'app:get-version')).toBe(true);
+      expect(elRes.appMap.invokeEdges.some((e) => e.command === 'app:get-version')).toBe(true);
+    } finally {
+      await fs.rm(webDir, { recursive: true, force: true });
+      await fs.rm(electronDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('multi-target launcher helpers', () => {
+  it('resolves targetKind accurately for web, tauri, electron, and cdp', async () => {
+    expect(await resolveTargetKind({ url: 'http://localhost:3000' })).toBe('web');
+    expect(await resolveTargetKind({ cdpPort: 9222 })).toBe('cdp');
+    expect(await resolveTargetKind({ command: 'npx electron .' })).toBe('electron');
+
+    const tauriDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pushme-kind-tauri-'));
+    try {
+      await fs.mkdir(path.join(tauriDir, 'src-tauri'), { recursive: true });
+      await fs.writeFile(path.join(tauriDir, 'src-tauri', 'tauri.conf.json'), '{}', 'utf8');
+      expect(await resolveTargetKind({ command: 'pnpm tauri dev', cwd: tauriDir })).toBe('tauri');
+    } finally {
+      await fs.rm(tauriDir, { recursive: true, force: true });
+    }
+  });
+
+  it('filters out devtools/extension CDP targets and sorts real pages before about:blank', () => {
+    const filtered = filterAndSortCdpTargets([
+      { id: '1', type: 'page', title: 'DevTools', url: 'devtools://devtools/bundled/inspector.html', webSocketDebuggerUrl: 'ws://1' },
+      { id: '2', type: 'page', title: 'Ext', url: 'chrome-extension://abc/bg.html', webSocketDebuggerUrl: 'ws://2' },
+      { id: '3', type: 'page', title: 'Blank', url: 'about:blank', webSocketDebuggerUrl: 'ws://3' },
+      { id: '4', type: 'page', title: 'App', url: 'http://127.0.0.1:3000/', webSocketDebuggerUrl: 'ws://4' },
+    ]);
+    expect(filtered.map((t) => t.id)).toEqual(['4', '3']);
   });
 });
 
@@ -259,6 +375,23 @@ describe('sandbox-manager', () => {
     await expect(fs.access(sandbox.rootDir!)).rejects.toThrow();
     await fs.rm(hostDir, { recursive: true, force: true });
   });
+
+  it('preserves USERPROFILE while isolating HOME/APPDATA/LOCALAPPDATA when preserveUserProfile is true', async () => {
+    const sandbox = await createSandbox({
+      isolateUserDirs: true,
+      preserveUserProfile: true,
+      sandboxEnvDirs: { APP_TEST_HOME: 'home' },
+    });
+    try {
+      expect(sandbox.envOverrides.HOME).toContain('home');
+      expect(sandbox.envOverrides.APPDATA).toContain('appdata');
+      expect(sandbox.envOverrides.LOCALAPPDATA).toContain('localappdata');
+      expect(sandbox.envOverrides.APP_TEST_HOME).toContain('home');
+      expect(sandbox.envOverrides.USERPROFILE).toBeUndefined();
+    } finally {
+      await sandbox.restore();
+    }
+  });
 });
 
 describe('audit baseline-diff and CI gates', () => {
@@ -269,6 +402,7 @@ describe('audit baseline-diff and CI gates', () => {
     startupIpcCalls: Array.from({ length: 10 }, (_, i) => ({
       id: i + 1,
       cmd: 'get_providers',
+      transport: 'tauri' as const,
       status: 'ok' as const,
       timestamp: 1000,
     })),
@@ -284,7 +418,7 @@ describe('audit baseline-diff and CI gates', () => {
         interactiveCount: 20,
         unlabeledInteractive: [],
         layoutIssues: [],
-        ipcCalls: [{ id: 20, cmd: 'get_mcp', status: 'ok', timestamp: 2000 }],
+        ipcCalls: [{ id: 20, cmd: 'get_mcp', transport: 'tauri' as const, status: 'ok', timestamp: 2000 }],
         ipcErrors: [],
         slowIpcCalls: [],
         duplicateIpcBursts: [],
@@ -300,7 +434,7 @@ describe('audit baseline-diff and CI gates', () => {
     const base = makeAudit();
     const improved = makeAudit({
       auditedAt: '2026-12-01T01:00:00Z',
-      startupIpcCalls: [{ id: 1, cmd: 'get_providers', status: 'ok', timestamp: 1000 }],
+      startupIpcCalls: [{ id: 1, cmd: 'get_providers', transport: 'tauri' as const, status: 'ok', timestamp: 1000 }],
       startupDuplicateIpcBursts: [],
     });
 
@@ -317,13 +451,14 @@ describe('audit baseline-diff and CI gates', () => {
       startupIpcCalls: Array.from({ length: 20 }, (_, i) => ({
         id: i + 1,
         cmd: 'get_providers',
+        transport: 'tauri' as const,
         status: 'ok' as const,
         timestamp: 1000,
       })),
       views: [
         {
           ...base.views[0],
-          ipcErrors: [{ id: 21, cmd: 'list_plugins', status: 'error', error: 'boom', timestamp: 2000 }],
+          ipcErrors: [{ id: 21, cmd: 'list_plugins', transport: 'tauri' as const, status: 'error', error: 'boom', timestamp: 2000 }],
           duplicateIpcBursts: [{ cmd: 'get_config_dir', count: 22 }],
         },
       ],
@@ -378,9 +513,10 @@ describe('proactive local auto-healer', () => {
       {
         projectRoot: '.',
         scannedAt: '',
-        tauriVersion: 'v2',
+        projectType: 'tauri',
+        framework: 'tauri-v2',
         windows: [],
-        rustCommands: [],
+        commands: [],
         routes: [],
         pagesAndComponents: [],
         invokeEdges: [],
@@ -490,7 +626,7 @@ describe('flow-engine serialization and html-report', () => {
             ok: true,
             durationMs: 42,
             diffText: '! alerts: "Saved"',
-            ipcTraces: [{ id: 1, cmd: 'save_item', status: 'ok', durationMs: 5, timestamp: 1 }],
+            ipcTraces: [{ id: 1, cmd: 'save_item', transport: 'tauri', status: 'ok', durationMs: 5, timestamp: 1 }],
           },
         ],
       },

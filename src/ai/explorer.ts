@@ -1,5 +1,5 @@
 import YAML from 'yaml';
-import { formatAppMapMarkdown } from '../analyzer/tauri-analyzer.js';
+import { formatAppMapMarkdown } from '../analyzer/index.js';
 import { formatSemanticSnapshot } from '../probe/snapshot-formatter.js';
 import type { SessionManager } from '../session/session-manager.js';
 import type {
@@ -38,7 +38,7 @@ function extractHeadings(snapshotText: string): string[] {
   return headings;
 }
 
-export async function exploreTauriApp(
+export async function exploreApp(
   session: SessionManager,
   options: {
     projectRoot?: string;
@@ -180,11 +180,14 @@ export async function exploreTauriApp(
           currentSnap = escRes.snapshot;
         }
         if (currentSnap.activeTopLayer) {
-          const cancelRes = await session
-            .act({ action: 'click', locator: { role: 'button', name: '取消' }, settleMs: 250, quietMs: 40 })
-            .catch(() => null);
-          if (cancelRes) {
-            currentSnap = cancelRes.snapshot;
+          for (const cancelLabel of ['取消', 'Cancel', 'Close']) {
+            const cancelRes = await session
+              .act({ action: 'click', locator: { role: 'button', name: cancelLabel }, settleMs: 250, quietMs: 40 })
+              .catch(() => null);
+            if (cancelRes?.ok) {
+              currentSnap = cancelRes.snapshot;
+              if (!currentSnap.activeTopLayer) break;
+            }
           }
         }
       }
@@ -216,6 +219,8 @@ export async function exploreTauriApp(
     generatedSmokeYaml: YAML.stringify(smokeFlow, { indent: 2 }),
   };
 }
+
+export const exploreTauriApp = exploreApp;
 
 function parseOfflineGoalAction(
   goalText: string,

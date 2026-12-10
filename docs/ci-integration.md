@@ -167,4 +167,22 @@ Commit `tests/e2e/baseline-audit.json` to your repository. In CI, pass:
 --max-ipc-increase-pct 15
 ```
 
-PushMe fails with exit code `1` if startup IPC calls increase beyond the threshold, new duplicate IPC bursts appear, or new console/IPC/layout errors are introduced.
+PushMe fails with exit code `1` if startup IPC/HTTP calls increase beyond the threshold, new duplicate request bursts appear, or new console/IPC/layout errors are introduced.
+
+---
+
+## 4. Web / SPA & Electron Mode (Headless CDP)
+
+For pure Web/SPA apps or Electron desktop apps, pass `--url` with `--headless` (or `--app-type electron --exe <path>`):
+
+```bash
+pushme audit \
+  --name "Web App" \
+  --url http://127.0.0.1:3000 \
+  --headless \
+  --app-type web \
+  --views "Dashboard,Settings" \
+  --baseline ./tests/e2e/baseline-audit.json \
+  --fail-on-regression \
+  --html ./reports/web-audit.html
+```

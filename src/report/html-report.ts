@@ -103,16 +103,17 @@ export function renderFlowSuiteHtml(
           const ipcRows =
             o.ipcTraces && o.ipcTraces.length > 0
               ? `<div>
-                  <div class="sec-label">Tauri IPC Traces (${o.ipcTraces.length})</div>
+                  <div class="sec-label">Runtime IPC / Network Traces (${o.ipcTraces.length})</div>
                   <table>
-                    <thead><tr><th>#</th><th>Command</th><th>Status</th><th>Latency</th><th>Error</th></tr></thead>
+                    <thead><tr><th>#</th><th>Transport</th><th>Command / Endpoint</th><th>Status</th><th>Latency</th><th>Error</th></tr></thead>
                     <tbody>
                       ${o.ipcTraces
                         .map(
                           (t) => `<tr>
                             <td>${t.id}</td>
+                            <td>${esc(t.transport ?? 'tauri')}</td>
                             <td>${esc(t.cmd)}</td>
-                            <td><span class="badge ${t.status === 'ok' ? 'ok' : 'fail'}">${esc(t.status)}</span></td>
+                            <td><span class="badge ${t.status === 'ok' ? 'ok' : 'fail'}">${esc(t.status)}${t.statusCode ? ` (${t.statusCode})` : ''}</span></td>
                             <td>${t.durationMs ?? '-'}ms</td>
                             <td>${esc(t.error ?? '')}</td>
                           </tr>`
@@ -199,7 +200,7 @@ export function renderFlowSuiteHtml(
       <div class="kpi ${failedFlows === 0 ? 'ok' : 'fail'}"><div class="label">Flows</div><div class="val">${passedFlows}/${totalFlows}</div></div>
       <div class="kpi"><div class="label">Steps Passed</div><div class="val">${passedSteps}/${totalSteps}</div></div>
       <div class="kpi"><div class="label">Total Duration</div><div class="val">${totalDuration}ms</div></div>
-      <div class="kpi ${totalIpcErrors > 0 ? 'fail' : ''}"><div class="label">Tauri IPC (Errors)</div><div class="val">${totalIpc} (${totalIpcErrors})</div></div>
+      <div class="kpi ${totalIpcErrors > 0 ? 'fail' : ''}"><div class="label">IPC / Network (Errors)</div><div class="val">${totalIpc} (${totalIpcErrors})</div></div>
     </section>
     ${flowCards}
   </div>

@@ -1,6 +1,25 @@
 import { formatSemanticSnapshot } from '../probe/snapshot-formatter.js';
 import type { SessionManager } from '../session/session-manager.js';
-import type { AppAuditReport, AuditViewReport, IpcTraceEntry } from '../types.js';
+import type { AppAuditReport, AuditViewReport, IpcTraceEntry, SemanticLocator } from '../types.js';
+
+const NAV_ROLES = new Set(['button', 'link', 'tab', 'menuitem']);
+
+async function resolveViewLocator(session: SessionManager, viewName: string): Promise<SemanticLocator> {
+  const q = await session.queryElements({ text: viewName, limit: 25 }).catch(() => null);
+  if (q && q.matches.length > 0) {
+    const targetLower = viewName.trim().toLowerCase();
+    const sorted = [...q.matches].sort((a, b) => {
+      const aExact = a.name.trim().toLowerCase() === targetLower ? 0 : 1;
+      const bExact = b.name.trim().toLowerCase() === targetLower ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+      const aNav = NAV_ROLES.has(a.role) ? 0 : 1;
+      const bNav = NAV_ROLES.has(b.role) ? 0 : 1;
+      return aNav - bNav;
+    });
+    return sorted[0].locator;
+  }
+  return { name: viewName };
+}
 
 function detectDuplicateBursts(traces: IpcTraceEntry[], threshold = 3): Array<{ cmd: string; count: number }> {
   const counts = new Map<string, number>();
@@ -62,9 +81,10 @@ export async function runAppAudit(
     for (const viewName of options.views) {
       const vStart = Date.now();
       try {
+        const viewLocator = await resolveViewLocator(session, viewName);
         const actRes = await session.act({
           action: 'click',
-          locator: { role: 'button', name: viewName },
+          locator: viewLocator,
           settleMs,
           quietMs: 60,
           includeLayoutAudit: true,
@@ -156,21 +176,21 @@ export async function runAppAudit(
 
 export function formatAuditMarkdown(report: AppAuditReport): string {
   const lines: string[] = [];
-  lines.push(`# Tauri 语义自动化体检报告 — ${report.target}`);
+  lines.push(`# PushMe 语义自动化体检报告 — ${report.target}`);
   lines.push(`- 体检时间: \`${report.auditedAt}\``);
   lines.push(`- 覆盖视图数: ${report.views.length} · 总耗时: ${report.durationMs}ms`);
   lines.push('');
 
-  lines.push('## 一、启动期与后端日志观察');
-  lines.push(`- 启动阶段捕获 Tauri IPC 总数: **${report.startupIpcCalls.length}**`);
+  lines.push('## 一、启动期与运行日志观察');
+  lines.push(`- 启动阶段捕获 IPC / HTTP 请求总数: **${report.startupIpcCalls.length}**`);
   if (report.startupDuplicateIpcBursts.length > 0) {
-    lines.push('- 启动期高频重复 IPC 调用（>=3次）:');
+    lines.push('- 启动期高频重复请求（>=3次）:');
     for (const b of report.startupDuplicateIpcBursts) {
       lines.push(`  - \`${b.cmd}\`: **${b.count} 次**`);
     }
   }
   if (report.processStdoutWarnings.length > 0) {
-    lines.push('- Rust 后端运行期 WARN/ERROR 日志:');
+    lines.push('- 后端/进程运行期 WARN/ERROR 日志:');
     for (const w of report.processStdoutWarnings) {
       lines.push(`  - \`${w}\``);
     }
@@ -183,7 +203,7 @@ export function formatAuditMarkdown(report: AppAuditReport): string {
   }
 
   lines.push('\n## 二、逐视图体检总览');
-  lines.push('| 视图 | 交互控件 | 无标签控件 | 布局异常 | IPC 调用 / 错误 / 慢调用 | 重复 IPC | Console 错误/警告 |');
+  lines.push('| 视图 | 交互控件 | 无标签控件 | 布局异常 | IPC/HTTP 调用 · 错误 · 慢调用 | 重复请求 | Console 错误/警告 |');
   lines.push('| :--- | :---: | :---: | :---: | :---: | :---: | :---: |');
   for (const v of report.views) {
     const dupText = v.duplicateIpcBursts.map((b) => `${b.cmd}×${b.count}`).join(', ') || '-';

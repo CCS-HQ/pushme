@@ -4,7 +4,7 @@
  * runs adaptive event-driven waits, deep CSS/WCAG UI/UX audits,
  * Tauri v1/v2 IPC traces & mocks, and editor/scroll helpers.
  */
-export const PROBE_VERSION = '0.3.0';
+export const PROBE_VERSION = '0.4.1';
 
 export const PROBE_SCRIPT = `(() => {
   if (window.__PUSHME__ && window.__PUSHME__.version === ${JSON.stringify(PROBE_VERSION)}) {
@@ -77,10 +77,52 @@ export const PROBE_SCRIPT = `(() => {
     return truncateStr(chunks.join(' '), max);
   }
 
-  function matchMockRule(cmd, parsedArgs) {
+  function globMatch(pattern, text) {
+    if (!pattern || text == null) return false;
+    if (pattern === text) return true;
+    if (!pattern.includes('*')) return false;
+    const escaped = pattern.replace(/[.+?^{}()|[\\]\\\\$]/g, '\\\\$&').replace(/\\*/g, '.*');
+    try {
+      return new RegExp('^' + escaped + '$').test(text);
+    } catch {
+      return false;
+    }
+  }
+
+  function matchMockRule(cmd, parsedArgs, ctx) {
+    const transport = (ctx && ctx.transport) || 'tauri';
+    const method = ctx && ctx.method ? String(ctx.method).toUpperCase() : '';
+    const pathname = (ctx && ctx.pathname) || '';
+    const url = (ctx && ctx.url) || '';
+
     for (let i = 0; i < ipcMocks.length; i++) {
       const m = ipcMocks[i];
-      if (m.command !== cmd) continue;
+      if (m.transport && m.transport !== 'auto') {
+        if (m.transport === 'fetch') {
+          if (transport !== 'fetch' && transport !== 'xhr') continue;
+        } else if (m.transport !== transport) {
+          continue;
+        }
+      }
+      if (m.method && method && String(m.method).toUpperCase() !== method) {
+        continue;
+      }
+
+      let cmdMatched = m.command === cmd;
+      if (!cmdMatched && (transport === 'fetch' || transport === 'xhr')) {
+        const spaceIdx = m.command.indexOf(' ');
+        if (spaceIdx > 0) {
+          const ruleMethod = m.command.slice(0, spaceIdx).trim().toUpperCase();
+          const rulePath = m.command.slice(spaceIdx + 1).trim();
+          if (ruleMethod === method && (globMatch(rulePath, pathname) || globMatch(rulePath, url))) {
+            cmdMatched = true;
+          }
+        } else if (globMatch(m.command, pathname) || globMatch(m.command, url) || globMatch(m.command, cmd)) {
+          cmdMatched = true;
+        }
+      }
+      if (!cmdMatched) continue;
+
       if (m.matchArgs && typeof m.matchArgs === 'object') {
         if (!parsedArgs || typeof parsedArgs !== 'object') continue;
         let ok = true;
@@ -127,7 +169,7 @@ export const PROBE_SCRIPT = `(() => {
     return ipcMocks.map((m) => Object.assign({}, m));
   }
 
-  function hookInvokeOnObject(holder, propName) {
+  function hookInvokeOnObject(holder, propName, transport = 'tauri') {
     if (!holder || typeof holder[propName] !== 'function') return false;
     if (holder[propName].__pushmeHooked) return true;
 
@@ -139,6 +181,7 @@ export const PROBE_SCRIPT = `(() => {
       const entry = {
         id,
         cmd,
+        transport,
         argsPreview: safePreview(args[1], 140),
         status: 'pending',
         timestamp: Date.now(),
@@ -152,7 +195,7 @@ export const PROBE_SCRIPT = `(() => {
         notifyIpcListeners();
       };
 
-      const mock = matchMockRule(cmd, args[1]);
+      const mock = matchMockRule(cmd, args[1], { transport });
       if (mock) {
         entry.mocked = true;
         return new Promise((resolve, reject) => {
@@ -223,7 +266,79 @@ export const PROBE_SCRIPT = `(() => {
     }
   }
 
-  function hookTauriV2FetchIpc() {
+  let tauriInternalsHooked = false;
+
+  function isIgnoredNetworkUrl(urlStr) {
+    if (!urlStr) return true;
+    const lower = String(urlStr).trim().toLowerCase();
+    if (
+      lower.startsWith('data:') ||
+      lower.startsWith('blob:') ||
+      lower.startsWith('chrome-extension:') ||
+      lower.startsWith('about:') ||
+      lower.startsWith('javascript:')
+    ) {
+      return true;
+    }
+    if (
+      lower.includes('/__pushme_eval_result') ||
+      lower.includes('/@vite/') ||
+      lower.includes('/__vite_ping') ||
+      lower.includes('/@react-refresh') ||
+      lower.includes('hot-update')
+    ) {
+      return true;
+    }
+    try {
+      const u = new URL(urlStr, window.location.href);
+      if (u.pathname === '/favicon.ico') return true;
+    } catch {}
+    return false;
+  }
+
+  function resolveHttpInfo(urlStr, method) {
+    const upperMethod = String(method || 'GET').toUpperCase();
+    try {
+      const u = new URL(urlStr, window.location.href);
+      const pathname = u.pathname || '/';
+      return { href: u.href, pathname, method: upperMethod, cmd: upperMethod + ' ' + pathname };
+    } catch {
+      const cleanPath = String(urlStr || '/').split(/[?#]/)[0] || '/';
+      return { href: String(urlStr || ''), pathname: cleanPath, method: upperMethod, cmd: upperMethod + ' ' + cleanPath };
+    }
+  }
+
+  function isSseHeaders(headersLike) {
+    if (!headersLike) return false;
+    try {
+      if (typeof headersLike.get === 'function') {
+        const v = headersLike.get('accept') || headersLike.get('Accept') || '';
+        return String(v).toLowerCase().includes('text/event-stream');
+      }
+      if (Array.isArray(headersLike)) {
+        return headersLike.some((pair) => Array.isArray(pair) && String(pair[0]).toLowerCase() === 'accept' && String(pair[1]).toLowerCase().includes('text/event-stream'));
+      }
+      if (typeof headersLike === 'object') {
+        for (const k of Object.keys(headersLike)) {
+          if (k.toLowerCase() === 'accept' && String(headersLike[k]).toLowerCase().includes('text/event-stream')) {
+            return true;
+          }
+        }
+      }
+    } catch {}
+    return false;
+  }
+
+  function tryParseJsonBody(body) {
+    if (typeof body !== 'string' || !body.trim()) return undefined;
+    try {
+      return JSON.parse(body);
+    } catch {
+      return undefined;
+    }
+  }
+
+  function hookFetchNetwork() {
     if (typeof window.fetch !== 'function' || window.fetch.__pushmeHooked) return;
     const origFetch = window.fetch.bind(window);
     const wrappedFetch = function (input, init) {
@@ -233,50 +348,135 @@ export const PROBE_SCRIPT = `(() => {
       } catch {}
 
       const ipcMatch = urlStr.match(/^https?:\\/\\/ipc\\.localhost\\/([^?#]+)/i);
-      if (!ipcMatch) {
+      if (ipcMatch) {
+        if (tauriInternalsHooked) {
+          return origFetch(input, init);
+        }
+        const cmd = decodeURIComponent(ipcMatch[1]);
+        const id = ipcSeq++;
+        const start = performance.now();
+        const parsedArgs = tryParseJsonBody(init && init.body);
+        const entry = {
+          id,
+          cmd,
+          transport: 'tauri',
+          ...(parsedArgs !== undefined ? { argsPreview: safePreview(parsedArgs, 140) } : {}),
+          status: 'pending',
+          timestamp: Date.now(),
+        };
+        ipcTraces.push(entry);
+        if (ipcTraces.length > MAX_IPC_TRACES) ipcTraces.shift();
+        pendingIpcCount++;
+
+        const finishTrace = () => {
+          pendingIpcCount = Math.max(0, pendingIpcCount - 1);
+          notifyIpcListeners();
+        };
+
+        const mock = matchMockRule(cmd, parsedArgs, { transport: 'tauri' });
+        if (mock) {
+          entry.mocked = true;
+          return new Promise((resolve) => {
+            const respond = () => {
+              entry.durationMs = Math.round(performance.now() - start);
+              const isErr = Boolean(mock.error);
+              entry.status = isErr ? 'error' : 'ok';
+              if (isErr) entry.error = truncateStr(mock.error, 200);
+              const payload = JSON.stringify(isErr ? mock.error : mock.response !== undefined ? mock.response : null);
+              const headers = new Headers(Object.assign({
+                'Content-Type': 'application/json',
+                'Tauri-Response': isErr ? 'error' : 'ok',
+              }, mock.headers || {}));
+              finishTrace();
+              resolve(new Response(payload, { status: mock.statusCode || (isErr ? 400 : 200), headers }));
+            };
+            if (mock.delayMs && mock.delayMs > 0) setTimeout(respond, mock.delayMs);
+            else respond();
+          });
+        }
+
+        return origFetch(input, init).then(
+          (res) => {
+            entry.durationMs = Math.round(performance.now() - start);
+            const tauriErr = res.headers && res.headers.get && res.headers.get('Tauri-Response');
+            if (!res.ok || tauriErr === 'error') {
+              entry.status = 'error';
+              entry.error = tauriErr === 'error' ? 'Tauri IPC error' : ('HTTP ' + res.status);
+              try {
+                res.clone().text().then((txt) => {
+                  if (txt) entry.error = truncateStr(txt, 200);
+                }).catch(() => {});
+              } catch {}
+            } else {
+              entry.status = 'ok';
+            }
+            finishTrace();
+            return res;
+          },
+          (err) => {
+            entry.status = 'error';
+            entry.durationMs = Math.round(performance.now() - start);
+            entry.error = truncateStr(err && err.message ? err.message : String(err), 200);
+            finishTrace();
+            throw err;
+          }
+        );
+      }
+
+      if (isIgnoredNetworkUrl(urlStr)) {
         return origFetch(input, init);
       }
 
-      const cmd = decodeURIComponent(ipcMatch[1]);
+      const rawMethod = (init && init.method) || (input && typeof input === 'object' && input.method) || 'GET';
+      const info = resolveHttpInfo(urlStr, rawMethod);
+      const parsedArgs = tryParseJsonBody(init && init.body);
+      const rawPreview = parsedArgs !== undefined
+        ? safePreview(parsedArgs, 140)
+        : (init && typeof init.body === 'string' ? truncateStr(init.body, 140) : undefined);
+      const isSse = isSseHeaders(init && init.headers) || isSseHeaders(input && typeof input === 'object' && input.headers);
+
       const id = ipcSeq++;
       const start = performance.now();
-      let parsedArgs = undefined;
-      try {
-        if (init && typeof init.body === 'string') parsedArgs = JSON.parse(init.body);
-      } catch {}
-
       const entry = {
         id,
-        cmd,
-        ...(parsedArgs !== undefined ? { argsPreview: safePreview(parsedArgs, 140) } : {}),
+        cmd: info.cmd,
+        transport: 'fetch',
+        method: info.method,
+        url: info.href,
+        ...(rawPreview ? { argsPreview: rawPreview } : {}),
         status: 'pending',
         timestamp: Date.now(),
       };
       ipcTraces.push(entry);
       if (ipcTraces.length > MAX_IPC_TRACES) ipcTraces.shift();
-      pendingIpcCount++;
+      if (!isSse) pendingIpcCount++;
 
       const finishTrace = () => {
-        pendingIpcCount = Math.max(0, pendingIpcCount - 1);
+        if (!isSse) pendingIpcCount = Math.max(0, pendingIpcCount - 1);
         notifyIpcListeners();
       };
 
-      const mock = matchMockRule(cmd, parsedArgs);
+      const mock = matchMockRule(info.cmd, parsedArgs, {
+        transport: 'fetch',
+        method: info.method,
+        pathname: info.pathname,
+        url: info.href,
+      });
       if (mock) {
         entry.mocked = true;
         return new Promise((resolve) => {
           const respond = () => {
             entry.durationMs = Math.round(performance.now() - start);
-            const isErr = Boolean(mock.error);
+            const isErr = Boolean(mock.error) || (typeof mock.statusCode === 'number' && mock.statusCode >= 400);
+            const statusCode = mock.statusCode || (mock.error ? 500 : 200);
+            entry.statusCode = statusCode;
             entry.status = isErr ? 'error' : 'ok';
-            if (isErr) entry.error = truncateStr(mock.error, 200);
-            const payload = JSON.stringify(isErr ? mock.error : mock.response !== undefined ? mock.response : null);
-            const headers = new Headers({
-              'Content-Type': 'application/json',
-              'Tauri-Response': isErr ? 'error' : 'ok',
-            });
+            if (isErr) entry.error = truncateStr(mock.error || ('HTTP ' + statusCode), 200);
+            const rawResp = mock.error && mock.response === undefined ? { error: mock.error } : (mock.response !== undefined ? mock.response : null);
+            const payload = typeof rawResp === 'string' ? rawResp : JSON.stringify(rawResp);
+            const headers = new Headers(Object.assign({ 'Content-Type': 'application/json' }, mock.headers || {}));
             finishTrace();
-            resolve(new Response(payload, { status: isErr ? 400 : 200, headers }));
+            resolve(new Response(payload, { status: statusCode, headers }));
           };
           if (mock.delayMs && mock.delayMs > 0) setTimeout(respond, mock.delayMs);
           else respond();
@@ -286,12 +486,13 @@ export const PROBE_SCRIPT = `(() => {
       return origFetch(input, init).then(
         (res) => {
           entry.durationMs = Math.round(performance.now() - start);
-          const tauriErr = res.headers && res.headers.get && res.headers.get('Tauri-Response');
-          if (!res.ok || tauriErr === 'error') {
+          entry.statusCode = res.status;
+          if (!res.ok) {
             entry.status = 'error';
+            entry.error = 'HTTP ' + res.status;
             try {
               res.clone().text().then((txt) => {
-                entry.error = truncateStr(txt, 200);
+                if (txt) entry.error = truncateStr(txt, 200);
               }).catch(() => {});
             } catch {}
           } else {
@@ -315,13 +516,165 @@ export const PROBE_SCRIPT = `(() => {
     } catch {}
   }
 
+  function hookXhrNetwork() {
+    if (typeof XMLHttpRequest !== 'function') return;
+    const proto = XMLHttpRequest.prototype;
+    if (!proto || proto.__pushmeHooked) return;
+
+    const origOpen = proto.open;
+    const origSetHeader = proto.setRequestHeader;
+    const origSend = proto.send;
+
+    proto.open = function (method, url) {
+      this.__pushmeXhr = {
+        method: String(method || 'GET').toUpperCase(),
+        url: typeof url === 'string' ? url : String(url || ''),
+        headers: {},
+      };
+      return origOpen.apply(this, arguments);
+    };
+
+    proto.setRequestHeader = function (name, value) {
+      if (this.__pushmeXhr) {
+        this.__pushmeXhr.headers[String(name).toLowerCase()] = String(value);
+      }
+      return origSetHeader.apply(this, arguments);
+    };
+
+    proto.send = function (body) {
+      const meta = this.__pushmeXhr;
+      if (!meta || isIgnoredNetworkUrl(meta.url) || /^https?:\\/\\/ipc\\.localhost\\//i.test(meta.url)) {
+        return origSend.apply(this, arguments);
+      }
+
+      const xhr = this;
+      const info = resolveHttpInfo(meta.url, meta.method);
+      const parsedArgs = tryParseJsonBody(body);
+      const rawPreview = parsedArgs !== undefined
+        ? safePreview(parsedArgs, 140)
+        : (typeof body === 'string' ? truncateStr(body, 140) : undefined);
+      const isSse = isSseHeaders(meta.headers);
+
+      const id = ipcSeq++;
+      const start = performance.now();
+      const entry = {
+        id,
+        cmd: info.cmd,
+        transport: 'xhr',
+        method: info.method,
+        url: info.href,
+        ...(rawPreview ? { argsPreview: rawPreview } : {}),
+        status: 'pending',
+        timestamp: Date.now(),
+      };
+      ipcTraces.push(entry);
+      if (ipcTraces.length > MAX_IPC_TRACES) ipcTraces.shift();
+      if (!isSse) pendingIpcCount++;
+
+      let finished = false;
+      const finishTrace = () => {
+        if (finished) return;
+        finished = true;
+        if (!isSse) pendingIpcCount = Math.max(0, pendingIpcCount - 1);
+        notifyIpcListeners();
+      };
+
+      const mock = matchMockRule(info.cmd, parsedArgs, {
+        transport: 'xhr',
+        method: info.method,
+        pathname: info.pathname,
+        url: info.href,
+      });
+      if (mock) {
+        entry.mocked = true;
+        const respond = () => {
+          entry.durationMs = Math.round(performance.now() - start);
+          const isErr = Boolean(mock.error) || (typeof mock.statusCode === 'number' && mock.statusCode >= 400);
+          const statusCode = mock.statusCode || (mock.error ? 500 : 200);
+          entry.statusCode = statusCode;
+          entry.status = isErr ? 'error' : 'ok';
+          if (isErr) entry.error = truncateStr(mock.error || ('HTTP ' + statusCode), 200);
+          const rawResp = mock.error && mock.response === undefined ? { error: mock.error } : (mock.response !== undefined ? mock.response : null);
+          const payload = typeof rawResp === 'string' ? rawResp : JSON.stringify(rawResp);
+          const respValue = xhr.responseType === 'json' && typeof rawResp !== 'string' ? rawResp : payload;
+          const respHeaders = Object.assign({ 'content-type': 'application/json' }, mock.headers || {});
+          const rawHeaderText = Object.entries(respHeaders).map(([k, v]) => k + ': ' + v).join('\\r\\n');
+
+          try {
+            Object.defineProperty(xhr, 'readyState', { configurable: true, get: () => 4 });
+            Object.defineProperty(xhr, 'status', { configurable: true, get: () => statusCode });
+            Object.defineProperty(xhr, 'statusText', { configurable: true, get: () => (isErr ? 'Error' : 'OK') });
+            Object.defineProperty(xhr, 'responseText', { configurable: true, get: () => payload });
+            Object.defineProperty(xhr, 'response', { configurable: true, get: () => respValue });
+            Object.defineProperty(xhr, 'responseURL', { configurable: true, get: () => info.href });
+            xhr.getAllResponseHeaders = () => rawHeaderText;
+            xhr.getResponseHeader = (name) => respHeaders[String(name).toLowerCase()] ?? null;
+          } catch {}
+
+          finishTrace();
+          try {
+            xhr.dispatchEvent(new Event('readystatechange'));
+            xhr.dispatchEvent(new ProgressEvent('load', { loaded: payload.length, total: payload.length, lengthComputable: true }));
+            xhr.dispatchEvent(new ProgressEvent('loadend', { loaded: payload.length, total: payload.length, lengthComputable: true }));
+          } catch {}
+        };
+        setTimeout(respond, mock.delayMs && mock.delayMs > 0 ? mock.delayMs : 0);
+        return;
+      }
+
+      xhr.addEventListener('loadend', () => {
+        entry.durationMs = Math.round(performance.now() - start);
+        entry.statusCode = xhr.status;
+        if (xhr.status === 0 || xhr.status >= 400) {
+          entry.status = 'error';
+          let errText = '';
+          try { errText = typeof xhr.responseText === 'string' ? xhr.responseText : ''; } catch {}
+          entry.error = truncateStr(errText || ('HTTP ' + xhr.status), 200);
+        } else {
+          entry.status = 'ok';
+        }
+        finishTrace();
+      }, { once: true });
+
+      try {
+        return origSend.apply(this, arguments);
+      } catch (err) {
+        entry.status = 'error';
+        entry.durationMs = Math.round(performance.now() - start);
+        entry.error = truncateStr(err && err.message ? err.message : String(err), 200);
+        finishTrace();
+        throw err;
+      }
+    };
+    proto.__pushmeHooked = true;
+  }
+
+  function hookTauriIpc() {
+    const hookedInternals = hookInvokeOnObject(window.__TAURI_INTERNALS__, 'invoke', 'tauri');
+    hookInvokeOnObject(window.__TAURI__ && window.__TAURI__.core, 'invoke', 'tauri');
+    hookInvokeOnObject(window.__TAURI__, 'invoke', 'tauri');
+    if (hookedInternals) tauriInternalsHooked = true;
+    return hookedInternals;
+  }
+
+  function hookElectronIpc() {
+    hookInvokeOnObject(window.__PUSHME_ELECTRON_IPC__, 'invoke', 'electron');
+    hookInvokeOnObject(window.ipcRenderer, 'invoke', 'electron');
+    try {
+      if (typeof window.require === 'function') {
+        const electronMod = window.require('electron');
+        if (electronMod && electronMod.ipcRenderer) {
+          hookInvokeOnObject(electronMod.ipcRenderer, 'invoke', 'electron');
+        }
+      }
+    } catch {}
+  }
+
   function ensureIpcHook() {
-    const hookedInternals = hookInvokeOnObject(window.__TAURI_INTERNALS__, 'invoke');
-    hookInvokeOnObject(window.__TAURI__ && window.__TAURI__.core, 'invoke');
-    hookInvokeOnObject(window.__TAURI__, 'invoke');
-    if (!hookedInternals) {
-      hookTauriV2FetchIpc();
-    }
+    hookTauriIpc();
+    hookElectronIpc();
+    hookFetchNetwork();
+    hookXhrNetwork();
   }
 
   ensureIpcHook();
@@ -587,18 +940,72 @@ export const PROBE_SCRIPT = `(() => {
     return undefined;
   }
 
-  function checkOcclusion(el, rect, doHitTest) {
+  const CLIP_OVERFLOW_VALUES = new Set(['hidden', 'clip', 'auto', 'scroll']);
+
+  function intersectClip(clip, rect, clipX, clipY) {
+    return {
+      left: clipX ? Math.max(clip.left, rect.left) : clip.left,
+      top: clipY ? Math.max(clip.top, rect.top) : clip.top,
+      right: clipX ? Math.min(clip.right, rect.right) : clip.right,
+      bottom: clipY ? Math.min(clip.bottom, rect.bottom) : clip.bottom,
+    };
+  }
+
+  function getVisibleRect(rect, clip) {
+    const left = Math.max(rect.left, clip.left);
+    const top = Math.max(rect.top, clip.top);
+    const right = Math.min(rect.right, clip.right);
+    const bottom = Math.min(rect.bottom, clip.bottom);
+    return {
+      left,
+      top,
+      right,
+      bottom,
+      width: Math.max(0, right - left),
+      height: Math.max(0, bottom - top),
+    };
+  }
+
+  function computeAncestorClipRect(el) {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh) {
+    let clip = { left: 0, top: 0, right: vw, bottom: vh };
+    if (!el) return clip;
+    try {
+      const selfCs = window.getComputedStyle(el);
+      if (selfCs.position === 'fixed') return clip;
+    } catch {}
+    let anc = el.parentElement;
+    for (let i = 0; i < 20 && anc && anc !== document.body && anc !== document.documentElement; i++) {
+      const acs = window.getComputedStyle(anc);
+      if (acs.display !== 'contents') {
+        const clipX = CLIP_OVERFLOW_VALUES.has(acs.overflowX);
+        const clipY = CLIP_OVERFLOW_VALUES.has(acs.overflowY);
+        if (clipX || clipY) {
+          const ar = anc.getBoundingClientRect();
+          clip = intersectClip(clip, ar, clipX, clipY);
+        }
+      }
+      if (acs.position === 'fixed') break;
+      anc = anc.parentElement;
+    }
+    return clip;
+  }
+
+  function checkOcclusion(el, rect, doHitTest, clipRect) {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const clip = clipRect || computeAncestorClipRect(el);
+    const vis = getVisibleRect(rect, clip);
+    if (vis.width <= 1 || vis.height <= 1) {
       return { inViewport: false, occludedBy: undefined };
     }
-    if (!doHitTest || rect.width < 2 || rect.height < 2) {
+    if (!doHitTest || vis.width < 2 || vis.height < 2) {
       return { inViewport: true, occludedBy: undefined };
     }
 
-    const cx = Math.min(Math.max(rect.left + rect.width / 2, 1), vw - 1);
-    const cy = Math.min(Math.max(rect.top + rect.height / 2, 1), vh - 1);
+    const cx = Math.min(Math.max(vis.left + vis.width / 2, 1), vw - 1);
+    const cy = Math.min(Math.max(vis.top + vis.height / 2, 1), vh - 1);
     const hit = document.elementFromPoint(cx, cy);
     if (!hit) return { inViewport: true, occludedBy: undefined };
     if (hit === el || el.contains(hit) || hit.contains(el)) {
@@ -701,8 +1108,9 @@ export const PROBE_SCRIPT = `(() => {
     const activeEl = document.activeElement;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    const rootClip = { left: 0, top: 0, right: vw, bottom: vh };
 
-    function registerInteractive(el, cs, preRect) {
+    function registerInteractive(el, cs, preRect, clipRect) {
       if (elements.length >= maxElements) return null;
       const role = getImplicitRole(el);
       const effectiveRole = role === 'generic' ? 'button' : role;
@@ -711,7 +1119,9 @@ export const PROBE_SCRIPT = `(() => {
       const rect = preRect || el.getBoundingClientRect();
       if (rect.width <= 0.5 && rect.height <= 0.5 && cs.display !== 'contents') return null;
 
-      const inViewport = !(rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh);
+      const clip = clipRect || rootClip;
+      const vis = getVisibleRect(rect, clip);
+      const inViewport = vis.width > 1 && vis.height > 1;
       const testId = getTestId(el);
       const value = getElementValue(el);
       const truncated =
@@ -791,8 +1201,8 @@ export const PROBE_SCRIPT = `(() => {
       elements.push(item);
 
       if (includeLayoutAudit) {
-        if (inViewport && rect.width >= 2 && rect.height >= 2) {
-          interactiveElsForHitTest.push({ el, item, rect, disabled });
+        if (inViewport && vis.width >= 2 && vis.height >= 2) {
+          interactiveElsForHitTest.push({ el, item, rect, clip, disabled });
         }
         if (truncated) {
           layoutIssues.push({
@@ -840,7 +1250,7 @@ export const PROBE_SCRIPT = `(() => {
       return f;
     }
 
-    function walk(el, depth) {
+    function walk(el, depth, clipRect) {
       if (!el || el.nodeType !== 1 || depth > 40) return [];
       const tag = el.tagName;
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'META' || tag === 'LINK' || tag === 'SVG') {
@@ -852,6 +1262,17 @@ export const PROBE_SCRIPT = `(() => {
       if (!visRes) return [];
       const preRect = visRes === true ? null : visRes;
       totalNodes++;
+
+      const curClip = cs.position === 'fixed' ? rootClip : clipRect;
+      let childClip = curClip;
+      if (el !== document.body && el !== document.documentElement && cs.display !== 'contents') {
+        const clipX = CLIP_OVERFLOW_VALUES.has(cs.overflowX);
+        const clipY = CLIP_OVERFLOW_VALUES.has(cs.overflowY);
+        if (clipX || clipY) {
+          const clipBox = preRect || el.getBoundingClientRect();
+          childClip = intersectClip(curClip, clipBox, clipX, clipY);
+        }
+      }
 
       if (includeLayoutAudit && tag === 'IMG' && el.complete && el.naturalWidth === 0) {
         layoutIssues.push({
@@ -880,14 +1301,14 @@ export const PROBE_SCRIPT = `(() => {
       const role = getImplicitRole(el);
 
       if (isInteractiveElement(el, cs, preRect)) {
-        const item = registerInteractive(el, cs, preRect);
+        const item = registerInteractive(el, cs, preRect, curClip);
         if (!item) return [];
         const keepChildren = !NATIVE_INTERACTIVE_TAGS.has(tag) && hasInteractiveDescendant(el);
         let nestedChildren = [];
         if (keepChildren) {
           const childElements = el.shadowRoot ? el.shadowRoot.children : el.children;
           for (let i = 0; i < childElements.length; i++) {
-            const res = walk(childElements[i], depth + 1);
+            const res = walk(childElements[i], depth + 1, childClip);
             if (res.length > 0) nestedChildren.push(...res);
           }
         }
@@ -907,7 +1328,7 @@ export const PROBE_SCRIPT = `(() => {
       const childElements = el.shadowRoot ? el.shadowRoot.children : el.children;
       let childNodes = [];
       for (let i = 0; i < childElements.length; i++) {
-        const res = walk(childElements[i], depth + 1);
+        const res = walk(childElements[i], depth + 1, childClip);
         if (res.length > 0) childNodes.push(...res);
       }
 
@@ -1012,12 +1433,12 @@ export const PROBE_SCRIPT = `(() => {
       return childNodes;
     }
 
-    const tree = walk(rootEl, 0);
+    const tree = walk(rootEl, 0, rootClip);
 
     // Run occlusion hit-testing AFTER walk so Blink serves from cached layout without flush
     if (includeLayoutAudit) {
       for (const rec of interactiveElsForHitTest) {
-        const occ = checkOcclusion(rec.el, rec.rect, true);
+        const occ = checkOcclusion(rec.el, rec.rect, true, rec.clip);
         if (occ.occludedBy) {
           rec.item.states.occludedBy = occ.occludedBy;
           if (!rec.disabled) {

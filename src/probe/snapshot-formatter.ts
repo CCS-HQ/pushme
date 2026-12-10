@@ -349,9 +349,11 @@ export function formatSnapshotDiff(
       .slice(-8)
       .map(
         (t) =>
-          `${t.cmd} [${t.status}${t.mocked ? ' mocked' : ''}${t.durationMs !== undefined ? ` ${t.durationMs}ms` : ''}${
-            t.error ? `: ${t.error}` : ''
-          }]`
+          `${t.cmd} [${t.status}${t.mocked ? ' mocked' : ''}${
+            t.transport && t.transport !== 'tauri' ? ` ${t.transport}` : ''
+          }${t.statusCode !== undefined ? ` ${t.statusCode}` : ''}${
+            t.durationMs !== undefined ? ` ${t.durationMs}ms` : ''
+          }${t.error ? `: ${t.error}` : ''}]`
       )
       .join(', ');
     lines.push(`ipc (${newIpc.length}): ${ipcSummary}`);

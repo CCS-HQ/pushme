@@ -298,7 +298,11 @@ export class CdpClient implements PageTransport {
     this.ipcMocks = [...mocks];
     if (!this._connected) return;
 
-    if (this.ipcMocks.length === 0) {
+    const hasTauriMocks = this.ipcMocks.some(
+      (m) => !m.transport || m.transport === 'auto' || m.transport === 'tauri'
+    );
+
+    if (!hasTauriMocks) {
       if (this.fetchInterceptionEnabled) {
         await this.send('Fetch.disable').catch(() => {});
         this.fetchInterceptionEnabled = false;

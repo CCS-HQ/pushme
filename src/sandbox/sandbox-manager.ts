@@ -61,7 +61,9 @@ export async function createSandbox(config: SandboxConfig = {}): Promise<Sandbox
         fs.mkdir(localAppDataDir, { recursive: true }),
       ]);
       envOverrides.HOME = homeDir;
-      envOverrides.USERPROFILE = homeDir;
+      if (!config.preserveUserProfile) {
+        envOverrides.USERPROFILE = homeDir;
+      }
       envOverrides.APPDATA = appDataDir;
       envOverrides.LOCALAPPDATA = localAppDataDir;
       envOverrides.XDG_CONFIG_HOME = appDataDir;

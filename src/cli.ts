@@ -2,8 +2,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { exploreTauriApp } from './ai/explorer.js';
-import { analyzeTauriProject } from './analyzer/tauri-analyzer.js';
+import { exploreApp } from './ai/explorer.js';
+import { analyzeProject } from './analyzer/index.js';
 import { formatAuditMarkdown, runAppAudit } from './audit/app-auditor.js';
 import { compareAuditReports, formatBaselineDiffMarkdown } from './audit/baseline-diff.js';
 import { parseFlowYaml, replayFlow, type ReplayReport } from './flow/flow-engine.js';
@@ -11,7 +11,7 @@ import { createPushmeMcpServer } from './mcp/server.js';
 import { renderAuditHtml, renderFlowSuiteHtml, writeHtmlReport } from './report/html-report.js';
 import { SessionManager } from './session/session-manager.js';
 import { PUSHME_VERSION } from './version.js';
-import type { AppAuditReport, AuditBaselineDiff, SandboxConfig } from './types.js';
+import type { AppAuditReport, AuditBaselineDiff, SandboxConfig, TargetKind } from './types.js';
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Map<string, string[]> } {
   const positional: string[] = [];
@@ -57,10 +57,24 @@ async function waitForHydration(session: SessionManager, timeoutMs = 25_000): Pr
     .catch(() => null);
 }
 
+function parseAppTypeFlag(raw: string | undefined): TargetKind | undefined {
+  if (!raw) return undefined;
+  if (raw === 'auto' || raw === 'tauri' || raw === 'electron' || raw === 'web' || raw === 'cdp') {
+    return raw;
+  }
+  throw new Error(`Invalid --app-type "${raw}". Expected auto, web, electron, tauri, or cdp.`);
+}
+
 async function openTargetSession(session: SessionManager, flags: Map<string, string[]>): Promise<boolean> {
+  const appType = parseAppTypeFlag(getFlag(flags, 'app-type'));
+  const analyzeKind =
+    appType === 'tauri' || appType === 'electron' || appType === 'web' || appType === 'auto'
+      ? appType
+      : undefined;
+
   const projectRoot = getFlag(flags, 'project');
   if (projectRoot) {
-    await session.analyzeAndLoadContext(projectRoot);
+    await session.analyzeAndLoadContext(projectRoot, analyzeKind);
   }
 
   const bridgeUrl = getFlag(flags, 'bridge');
@@ -73,26 +87,43 @@ async function openTargetSession(session: SessionManager, flags: Map<string, str
     return false;
   }
 
+  const url = getFlag(flags, 'url');
   const exePath = getFlag(flags, 'exe');
   const command = getFlag(flags, 'command');
   const cwd = getFlag(flags, 'cwd');
   const portStr = getFlag(flags, 'port');
   const urlIncludes = getFlag(flags, 'url-includes');
+  const browserPath = getFlag(flags, 'browser-path');
+  const headlessRaw = getFlag(flags, 'headless');
+  const headless = headlessRaw === 'false' ? false : true;
   const timeoutMs = Number(getFlag(flags, 'timeout') ?? 120000);
   const isolate = getFlag(flags, 'no-isolate') !== 'true';
 
   const useSandbox = getFlag(flags, 'sandbox') === 'true';
   const backupPaths = flags.get('backup') ?? [];
+  const sandboxEnvDirs: Record<string, string> = {};
+  for (const pair of flags.get('sandbox-env') ?? []) {
+    const idx = pair.indexOf('=');
+    if (idx > 0) {
+      sandboxEnvDirs[pair.slice(0, idx)] = pair.slice(idx + 1);
+    }
+  }
+  const hasSandboxEnvDirs = Object.keys(sandboxEnvDirs).length > 0;
   const sandbox: SandboxConfig | undefined =
-    useSandbox || backupPaths.length > 0
+    useSandbox || backupPaths.length > 0 || hasSandboxEnvDirs
       ? {
           isolateUserDirs: useSandbox,
+          sandboxEnvDirs: hasSandboxEnvDirs ? sandboxEnvDirs : undefined,
           backupPaths: backupPaths.length > 0 ? backupPaths : undefined,
         }
       : undefined;
 
-  if (exePath || command) {
+  if (exePath || command || url) {
     await session.launch({
+      targetKind: appType ?? (url && !exePath && !command ? 'web' : 'auto'),
+      url,
+      headless,
+      browserPath,
       exePath,
       command,
       cwd,
@@ -115,7 +146,7 @@ async function openTargetSession(session: SessionManager, flags: Map<string, str
   }
 
   throw new Error(
-    'Specify --exe <path>, --command "<cmd>" [--cwd <dir>], --port <cdpPort>, or --bridge <ws://127.0.0.1:19876>.'
+    'Specify --url <http://...>, --exe <path>, --command "<cmd>" [--cwd <dir>], --port <cdpPort>, or --bridge <ws://127.0.0.1:19876>.'
   );
 }
 
@@ -156,7 +187,12 @@ async function runAnalyzeMode(argv: string[]): Promise<void> {
   const root = positional[0] ?? process.cwd();
   const save = getFlag(flags, 'save') === 'true';
   const outPath = getFlag(flags, 'out');
-  const res = await analyzeTauriProject(root, { saveToFile: save });
+  const appTypeRaw = parseAppTypeFlag(getFlag(flags, 'app-type'));
+  const appType =
+    appTypeRaw === 'tauri' || appTypeRaw === 'electron' || appTypeRaw === 'web' || appTypeRaw === 'auto'
+      ? appTypeRaw
+      : undefined;
+  const res = await analyzeProject(root, { saveToFile: save, appType });
   if (outPath) {
     const abs = path.resolve(outPath);
     await fs.mkdir(path.dirname(abs), { recursive: true });
@@ -248,7 +284,11 @@ async function runAuditMode(argv: string[]): Promise<void> {
     .map((s) => s.trim())
     .filter(Boolean);
   const targetName =
-    getFlag(flags, 'name') ?? getFlag(flags, 'cwd') ?? getFlag(flags, 'exe') ?? 'Tauri App';
+    getFlag(flags, 'name') ??
+    getFlag(flags, 'url') ??
+    getFlag(flags, 'cwd') ??
+    getFlag(flags, 'exe') ??
+    'Target App';
   const settleMs = Number(getFlag(flags, 'settle-ms') ?? 900);
   const htmlPath = getFlag(flags, 'html');
   const mdPath = getFlag(flags, 'md');
@@ -329,7 +369,7 @@ async function runExploreMode(argv: string[]): Promise<void> {
 
   try {
     launchedByUs = await openTargetSession(session, flags);
-    const rep = await exploreTauriApp(session, {
+    const rep = await exploreApp(session, {
       projectRoot,
       maxViews,
       settleMs,
@@ -363,24 +403,28 @@ async function runExploreMode(argv: string[]): Promise<void> {
 }
 
 function printHelp(): void {
-  console.log(`PushMe — Zero-Screenshot AI Automation Testing for Tauri (Windows CDP + Cross-Platform Bridge + UIA)
+  console.log(`PushMe — Zero-Screenshot Semantic AI Testing & UI/UX Audit Platform (Web / Electron / Tauri / Windows UIA)
 
 Usage:
   pushme [mcp]                                      Start MCP Server on stdio (26 tools)
   pushme --version                                  Print PushMe version
-  pushme analyze <tauri-project-dir> [--out file]   Scan Tauri repo (commands, routes, i18n, nav graph)
+  pushme analyze <project-dir> [--out file]         Scan Web / Electron / Tauri repo (routes, commands/APIs, i18n, nav graph)
+    --app-type <auto|web|electron|tauri>
   pushme explore [target opts]                      Autonomously explore app & generate smoke YAML
     --project <dir> --max-views <12> --out-flow <smoke.yaml>
   pushme run <flow.yaml|dir> [target opts]          Replay YAML flow (proactive auto-healing built-in)
-    --command "pnpm dev" --cwd <dir>                Launch via dev command
-    --exe <path/to/app.exe>                         Launch packaged Tauri binary
-    --port <9222>                                   Attach to running WebView2 CDP port
+    --url <http://localhost:3000> [--headless]      Launch Web/SPA target in headless Chromium/Edge
+    --command "pnpm dev" --cwd <dir>                Launch via dev command (Tauri / Electron)
+    --exe <path/to/app.exe>                         Launch packaged Tauri or Electron binary
+    --app-type <auto|web|electron|tauri|cdp>        Override target kind auto-detection
+    --browser-path <path>                           Custom Chrome/Edge/Chromium path for Web mode
+    --port <9222>                                   Attach to running CDP port
     --bridge <ws://127.0.0.1:19876>                 Attach to cross-platform tauri-plugin-pushme
     --project <dir>                                 Load AppMap + i18n dictionary for proactive healing
-    --sandbox --backup <hostPath>                   Isolate user dirs & backup/restore host data
+    --sandbox --sandbox-env KEY=DIR --backup <p>  Isolate user dirs, map env subdirs & backup/restore host data
     --report <report.html> --json <report.json>     Write zero-screenshot trace reports
     --var KEY=VALUE                                 Pass variable for \${KEY} interpolation
-  pushme audit --views "A,B,C" [target opts]        Multi-view semantic/IPC/layout audit
+  pushme audit --views "A,B,C" [target opts]        Multi-view semantic/IPC/HTTP/layout audit
     --baseline <prev.json> --fail-on-regression     Compare against baseline & enforce CI gate
     --html <audit.html> --md <audit.md> --json <audit.json>
 `);

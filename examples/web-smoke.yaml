@@ -1,0 +1,31 @@
+name: web-spa-smoke
+description: Zero-screenshot smoke, HTTP fetch/XHR mock, and UX audit flow for Web/SPA applications
+steps:
+  - name: Mock backend items endpoint
+    action: mock_ipc
+    mock:
+      command: GET /api/items
+      transport: fetch
+      response:
+        items:
+          - id: 1
+            name: Mocked Item
+  - name: Reload or trigger fetch via Refresh button
+    action: click
+    locator:
+      role: button
+      name: Refresh
+    settleMs: 300
+  - name: Verify mocked HTTP call observed
+    action: assert_ipc
+    command: GET /api/items
+  - name: Verify mocked item rendered
+    action: assert_text
+    expected: Mocked Item
+  - name: Clear HTTP mocks
+    action: clear_ipc_mocks
+  - name: Check UX quality baseline
+    action: assert_ux
+    maxUxIssues: 5
+  - name: Verify zero console and HTTP errors
+    action: assert_no_errors

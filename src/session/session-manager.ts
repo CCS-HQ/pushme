@@ -1,10 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { analyzeTauriProject } from '../analyzer/tauri-analyzer.js';
+import { analyzeProject } from '../analyzer/index.js';
 import { BridgeClient } from '../bridge/bridge-client.js';
 import { CdpClient } from '../cdp/cdp-client.js';
 import {
-  launchTauriApp,
+  launchTarget,
   listCdpTargets,
   waitForCdpTargets,
   type LaunchedAppHandle,
@@ -101,14 +101,18 @@ export class SessionManager {
     this.appMap = map;
   }
 
-  async analyzeAndLoadContext(projectRoot: string): Promise<AppMap> {
-    const { appMap } = await analyzeTauriProject(projectRoot, { saveToFile: false });
+  async analyzeAndLoadContext(
+    projectRoot: string,
+    appType?: 'auto' | 'tauri' | 'electron' | 'web'
+  ): Promise<AppMap> {
+    const { appMap } = await analyzeProject(projectRoot, { saveToFile: false, appType });
     this.appMap = appMap;
     return appMap;
   }
 
   get status(): {
     connected: boolean;
+    targetKind?: 'tauri' | 'electron' | 'web';
     transportKind?: 'cdp' | 'bridge';
     cdpEndpoint?: string;
     bridgeEndpoint?: string;
@@ -120,6 +124,7 @@ export class SessionManager {
   } {
     return {
       connected: this.isConnected,
+      targetKind: this.launchedApp?.targetKind,
       transportKind: this.transport?.kind,
       cdpEndpoint:
         this.transport?.kind === 'cdp' && this.cdpPort
@@ -138,6 +143,7 @@ export class SessionManager {
   }
 
   async launch(options: LaunchOptions & { urlIncludes?: string }): Promise<{
+    targetKind: 'tauri' | 'electron' | 'web';
     pid: number;
     cdpPort: number;
     sandboxRoot?: string;
@@ -147,7 +153,7 @@ export class SessionManager {
   }> {
     await this.close(true);
 
-    const handle = await launchTauriApp(options);
+    const handle = await launchTarget(options);
     this.launchedApp = handle;
     this.cdpHost = handle.host;
     this.cdpPort = handle.cdpPort;
@@ -165,6 +171,7 @@ export class SessionManager {
     const snap = await this.captureSnapshot({ includeLayoutAudit: true });
 
     return {
+      targetKind: handle.targetKind,
       pid: handle.pid,
       cdpPort: handle.cdpPort,
       sandboxRoot: handle.sandboxRoot,

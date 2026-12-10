@@ -1,8 +1,8 @@
 import fs from 'node:fs/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { exploreTauriApp } from '../ai/explorer.js';
-import { analyzeTauriProject } from '../analyzer/tauri-analyzer.js';
+import { exploreApp } from '../ai/explorer.js';
+import { analyzeProject } from '../analyzer/index.js';
 import { exportFlowToFile, parseFlowYaml, replayFlow } from '../flow/flow-engine.js';
 import { actOsControl, inspectOsWindow, listOsWindows } from '../os/windows-uia.js';
 import { formatStyleInspection, formatUxAuditReport } from '../probe/snapshot-formatter.js';
@@ -48,13 +48,25 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     'app_launch',
     {
       description:
-        'Launch a Windows Tauri desktop app (.exe or dev command like "pnpm tauri dev") with WebView2 CDP debugging and optional isolated test data sandbox (isolated HOME/APPDATA or host path backup/restore).',
+        'Launch a Web/SPA URL (headless Chromium/Edge), Electron app, or Windows Tauri desktop app (.exe or dev command) with CDP debugging and optional isolated test data sandbox.',
       inputSchema: {
-        exePath: z.string().optional().describe('Absolute path to the Tauri .exe binary'),
+        targetKind: z
+          .enum(['auto', 'tauri', 'electron', 'web', 'cdp'])
+          .optional()
+          .default('auto')
+          .describe('Target runtime kind (auto-detected if omitted)'),
+        url: z.string().optional().describe('Target URL for Web/SPA mode (e.g. "http://localhost:3000")'),
+        headless: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe('Run Web mode browser in headless mode (default: true)'),
+        browserPath: z.string().optional().describe('Optional Chrome/Edge/Chromium executable path for Web mode'),
+        exePath: z.string().optional().describe('Absolute path to the Tauri or Electron .exe binary'),
         command: z
           .string()
           .optional()
-          .describe('Shell command to start the app, e.g. "pnpm tauri dev" (alternative to exePath)'),
+          .describe('Shell command to start the app, e.g. "pnpm tauri dev" or "npx electron ." (alternative to exePath/url)'),
         args: z.array(z.string()).optional().describe('CLI arguments when using exePath'),
         cwd: z.string().optional().describe('Working directory for the process'),
         env: z.record(z.string(), z.string()).optional().describe('Additional environment variables'),
@@ -63,7 +75,11 @@ export function createPushmeMcpServer(session = new SessionManager()): {
             isolateUserDirs: z
               .boolean()
               .optional()
-              .describe('Isolate HOME/USERPROFILE/APPDATA/LOCALAPPDATA into a clean temp sandbox'),
+              .describe('Isolate HOME/APPDATA/LOCALAPPDATA (and USERPROFILE unless preserveUserProfile is true) into a clean temp sandbox'),
+            preserveUserProfile: z
+              .boolean()
+              .optional()
+              .describe('Preserve host USERPROFILE (defaults to true for Windows Tauri WebView2 compatibility)'),
             sandboxEnvDirs: z
               .record(z.string(), z.string())
               .optional()
@@ -90,8 +106,8 @@ export function createPushmeMcpServer(session = new SessionManager()): {
           .boolean()
           .optional()
           .default(true)
-          .describe('Use an isolated temporary WEBVIEW2_USER_DATA_FOLDER'),
-        userDataDir: z.string().optional().describe('Custom WEBVIEW2_USER_DATA_FOLDER path'),
+          .describe('Use an isolated temporary browser/WebView2 user data folder'),
+        userDataDir: z.string().optional().describe('Custom user data folder path'),
         urlIncludes: z.string().optional().describe('Only attach to a window whose URL includes this substring'),
         startupTimeoutMs: z.number().int().min(1000).max(600000).optional().default(60000),
       },
@@ -102,7 +118,7 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         const winList = res.windows.map((w) => `  - ${w.id} | "${w.title}" | ${w.url}`).join('\n');
         return okText(
           [
-            `Launched Tauri app (pid=${res.pid}, cdp=http://127.0.0.1:${res.cdpPort}${
+            `Launched ${res.targetKind} target (pid=${res.pid}, cdp=http://127.0.0.1:${res.cdpPort}${
               res.sandboxRoot ? `, sandbox=${res.sandboxRoot}` : ''
             })`,
             `Attached window: "${res.window.title}" (${res.window.id})`,
@@ -475,13 +491,15 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         });
         const sections: string[] = [];
 
-        sections.push(`## Tauri IPC Traces (${diag.ipcTraces.length})`);
+        sections.push(`## Runtime IPC / Network Traces (${diag.ipcTraces.length})`);
         if (diag.ipcTraces.length === 0) {
           sections.push('(none captured)');
         } else {
           for (const t of diag.ipcTraces) {
             sections.push(
-              `- #${t.id} ${t.cmd} [${t.status}${t.mocked ? ' mocked' : ''}${
+              `- #${t.id} ${t.cmd} [${t.transport ? `${t.transport} ` : ''}${t.status}${
+                t.statusCode !== undefined ? ` ${t.statusCode}` : ''
+              }${t.mocked ? ' mocked' : ''}${
                 t.durationMs !== undefined ? ` ${t.durationMs}ms` : ''
               }]${t.argsPreview ? ` args=${t.argsPreview}` : ''}${t.error ? ` ERROR=${t.error}` : ''}`
             );
@@ -523,26 +541,36 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     }
   );
 
-  // 14. ipc_mock (Zero-intrusive Tauri IPC Mock)
+  // 14. ipc_mock (Zero-intrusive Tauri / Electron IPC & Web fetch/XHR Mock)
   server.registerTool(
     'ipc_mock',
     {
       description:
-        'Zero-intrusively mock any Tauri invoke() command (via CDP Fetch interception on http://ipc.localhost/* and in-page hook) without editing Rust source. Useful for mocking plugin:dialog|open, simulating Rust backend errors, or testing boundary payloads.',
+        'Zero-intrusively mock any Tauri invoke(), Electron ipcRenderer.invoke(), or Web fetch/XHR endpoint (supports exact paths, "METHOD /path", and * wildcards) without editing target source code.',
       inputSchema: {
-        command: z.string().describe('Tauri command name, e.g. "get_providers" or "plugin:dialog|open"'),
-        response: z.unknown().optional().describe('JSON value returned on success'),
-        error: z.string().optional().describe('Simulate a Rust command error string'),
+        command: z
+          .string()
+          .describe('IPC command/channel or HTTP endpoint pattern, e.g. "get_providers", "GET /api/tasks", or "/api/projects/*"'),
+        transport: z
+          .enum(['auto', 'tauri', 'electron', 'fetch'])
+          .optional()
+          .default('auto')
+          .describe('Target transport layer ("fetch" covers both fetch and XHR)'),
+        method: z.string().optional().describe('Optional HTTP method filter (e.g. GET, POST) for fetch/XHR mocks'),
+        statusCode: z.number().int().min(100).max(599).optional().describe('Optional HTTP status code for mocked fetch/XHR responses'),
+        headers: z.record(z.string(), z.string()).optional().describe('Optional HTTP response headers for mocked fetch/XHR responses'),
+        response: z.unknown().optional().describe('JSON value or text returned on success'),
+        error: z.string().optional().describe('Simulate an IPC or HTTP error response'),
         delayMs: z.number().int().min(0).max(30000).optional().describe('Artificial latency in ms'),
         once: z.boolean().optional().default(false).describe('Remove mock rule after one invocation'),
-        matchArgs: z.record(z.string(), z.unknown()).optional().describe('Optional subset of invoke args to match'),
+        matchArgs: z.record(z.string(), z.unknown()).optional().describe('Optional subset of invoke/body args to match'),
       },
     },
     async (args) => {
       try {
         const res = await session.mockIpc(args);
         return okText(
-          `Mocked Tauri IPC "${args.command}" (${args.error ? `error=${JSON.stringify(args.error)}` : 'ok'}, once=${args.once}). Active mocks: ${res.activeCount}`
+          `Mocked ${args.transport} "${args.command}" (${args.error ? `error=${JSON.stringify(args.error)}` : 'ok'}, once=${args.once}). Active mocks: ${res.activeCount}`
         );
       } catch (err) {
         return errText(err);
@@ -574,15 +602,23 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     'app_analyze',
     {
       description:
-        'Statically scan a Tauri repository (tauri.conf.json, Rust #[tauri::command]s, frontend routes, UI navigation/modal graph, bidirectional i18n locale aliases, data-testid anchors, and invoke() edges) and load the App Map into session context for i18n-aware localization & proactive healing.',
+        'Statically scan a Web, Electron, or Tauri repository (routes, Rust/Electron IPC/HTTP endpoints, UI navigation/modal graph, bidirectional i18n locale aliases, and data-testid anchors) and load the App Map into session context.',
       inputSchema: {
-        projectRoot: z.string().describe('Absolute path to the target Tauri repository root'),
+        projectRoot: z.string().describe('Absolute path to the target project repository root'),
+        appType: z
+          .enum(['auto', 'tauri', 'electron', 'web'])
+          .optional()
+          .default('auto')
+          .describe('Optional project type override'),
         saveToFile: z.boolean().optional().default(false),
       },
     },
     async (args) => {
       try {
-        const res = await analyzeTauriProject(args.projectRoot, { saveToFile: args.saveToFile });
+        const res = await analyzeProject(args.projectRoot, {
+          saveToFile: args.saveToFile,
+          appType: args.appType,
+        });
         session.loadAppMap(res.appMap);
         const footer = res.savedPath ? `\n\nSaved full JSON App Map to: ${res.savedPath}` : '';
         return okText(res.markdownSummary + footer);
@@ -597,9 +633,9 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     'app_explore',
     {
       description:
-        'Autonomously analyze and safely explore the connected Tauri app without manual view lists: discovers navigable views, records triggered IPCs, checks layout/errors, and synthesizes a ready-to-run YAML smoke test.',
+        'Autonomously analyze and safely explore the connected Web, Electron, or Tauri app without manual view lists: discovers navigable views, records triggered IPC/HTTP calls, checks layout/errors, and synthesizes a ready-to-run YAML smoke test.',
       inputSchema: {
-        projectRoot: z.string().optional().describe('Optional Tauri source root for i18n + command context'),
+        projectRoot: z.string().optional().describe('Optional source root for i18n + command context'),
         maxViews: z.number().int().min(1).max(30).optional().default(12),
         settleMs: z.number().int().min(100).max(5000).optional().default(700),
         allowDestructive: z.boolean().optional().default(false),
@@ -607,7 +643,7 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     },
     async (args) => {
       try {
-        const rep = await exploreTauriApp(session, args);
+        const rep = await exploreApp(session, args);
         const lines = [
           `Explored ${rep.discoveredViews.length} view(s) in ${rep.durationMs}ms:`,
           ...rep.discoveredViews.map(

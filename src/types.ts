@@ -234,9 +234,19 @@ export interface ScreenshotOptions {
   savePath?: string;
 }
 
+export type TargetKind = 'auto' | 'tauri' | 'electron' | 'web' | 'cdp';
+
+export type RuntimeTransportKind = 'tauri' | 'electron' | 'fetch' | 'xhr';
+
+export type ProjectType = 'tauri' | 'electron' | 'web' | 'unknown';
+
 export interface IpcTraceEntry {
   id: number;
   cmd: string;
+  transport: RuntimeTransportKind;
+  method?: string;
+  url?: string;
+  statusCode?: number;
   argsPreview?: string;
   status: 'ok' | 'error' | 'pending';
   mocked?: boolean;
@@ -247,6 +257,10 @@ export interface IpcTraceEntry {
 
 export interface IpcMockRule {
   command: string;
+  transport?: 'auto' | 'tauri' | 'electron' | 'fetch';
+  method?: string;
+  statusCode?: number;
+  headers?: Record<string, string>;
   response?: unknown;
   error?: string;
   delayMs?: number;
@@ -255,8 +269,10 @@ export interface IpcMockRule {
 }
 
 export interface SandboxConfig {
-  /** Create a clean isolated temp root and override HOME / USERPROFILE / APPDATA / LOCALAPPDATA */
+  /** Create a clean isolated temp root and override HOME / APPDATA / LOCALAPPDATA (and USERPROFILE unless preserveUserProfile is true) */
   isolateUserDirs?: boolean;
+  /** Keep host USERPROFILE unchanged (required on Windows EdgeWebView2 158+ so --remote-debugging-port is not suppressed) */
+  preserveUserProfile?: boolean;
   /** Additional env vars whose values resolve relative to the sandbox root */
   sandboxEnvDirs?: Record<string, string>;
   /** Copy fixture files/dirs into sandbox root before launch: { srcPath: relativeDestInSandbox } */
@@ -423,13 +439,14 @@ export interface FlowDefinition {
   steps: FlowStep[];
 }
 
-export interface TauriCommandInfo {
+export interface ProjectCommandInfo {
   name: string;
+  kind: 'tauri' | 'electron' | 'http';
   file: string;
   line: number;
-  params: string;
+  params?: string;
   returnType?: string;
-  isAsync: boolean;
+  isAsync?: boolean;
 }
 
 export interface FrontendRouteInfo {
@@ -462,7 +479,8 @@ export interface AppMap {
   projectRoot: string;
   scannedAt: string;
   appName?: string;
-  tauriVersion: 'v1' | 'v2' | 'unknown';
+  projectType: ProjectType;
+  framework?: string;
   windows: Array<{
     label: string;
     title?: string;
@@ -470,7 +488,7 @@ export interface AppMap {
     width?: number;
     height?: number;
   }>;
-  rustCommands: TauriCommandInfo[];
+  commands: ProjectCommandInfo[];
   routes: FrontendRouteInfo[];
   pagesAndComponents: Array<{
     file: string;

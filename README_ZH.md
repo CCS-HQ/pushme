@@ -236,25 +236,34 @@ claude mcp add pushme-tauri -- node /path/to/pushme/dist/cli.js
 > 以下示例假设已在本地仓库执行 `pnpm link --global`（也可直接将 `pushme` 替换为 `node /path/to/pushme/dist/cli.js`）。
 
 ```bash
-# 1. 静态分析 Tauri 项目（生成命令清单、导航/弹窗拓扑与 i18n 双向词典）
-pushme analyze /path/to/tauri-app --out ./reports/app-map.json
+# 1. 静态分析 Web / Electron / Tauri 项目（生成路由、命令/API 清单、导航图与 i18n 双向词典）
+pushme analyze /path/to/app --app-type auto --out ./reports/app-map.json
 
-# 2. 自主探索并生成冒烟 YAML（Windows CDP 示例）
+# 2. 无头浏览器自主探索 Web / SPA 并生成冒烟 YAML
 pushme explore \
-  --project /path/to/tauri-app \
-  --command "pnpm tauri dev" --cwd /path/to/tauri-app \
+  --url http://localhost:3000 \
+  --headless \
+  --project /path/to/web-app \
+  --out-flow ./reports/smoke.yaml
+
+# 3. 自主探索桌面端应用（Windows Tauri CDP / Electron）
+pushme explore \
+  --project /path/to/desktop-app \
+  --command "pnpm tauri dev" --cwd /path/to/desktop-app \
+  --app-type tauri \
   --url-includes localhost:3000 \
   --out-flow ./reports/smoke.yaml
 
-# 3. 沙盒隔离 + 主动自愈回放 YAML 并输出 HTML 报告（支持 --bridge 连接 macOS/Linux）
-pushme run ./examples/cc-switch-smoke.yaml \
-  --project /path/to/tauri-app \
-  --bridge ws://127.0.0.1:19876 \
+# 4. 回放 YAML（主动自愈 + 网络/IPC 追踪 + HTML 报告）
+pushme run ./examples/web-smoke.yaml \
+  --url http://localhost:3000 \
+  --headless \
+  --project /path/to/web-app \
   --report ./reports/smoke.html
 
-# 4. 多视图健康体检 + 基线对比 CI 门禁
+# 5. 多视图健康体检 + 基线对比 CI 门禁
 pushme audit \
-  --name "My Tauri App" \
+  --name "My App" \
   --views "Claude Code,MCP,Skills,设置" \
   --bridge ws://127.0.0.1:19876 \
   --baseline ./reports/baseline-audit.json \

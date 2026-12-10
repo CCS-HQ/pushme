@@ -236,25 +236,34 @@ Standard environment variables `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMIN
 > Examples below assume `pnpm link --global` (or replace `pushme` with `node /path/to/pushme/dist/cli.js`).
 
 ```bash
-# 1. Statically analyze a Tauri repo (commands, routes/modals, i18n dictionary)
-pushme analyze /path/to/tauri-app --out ./reports/app-map.json
+# 1. Statically analyze a Web, Electron, or Tauri repo (routes, commands/APIs, i18n dictionary)
+pushme analyze /path/to/app --app-type auto --out ./reports/app-map.json
 
-# 2. Autonomously explore views and generate smoke YAML (Windows CDP example)
+# 2. Autonomously explore a headless Web/SPA app & generate smoke YAML
 pushme explore \
-  --project /path/to/tauri-app \
-  --command "pnpm tauri dev" --cwd /path/to/tauri-app \
+  --url http://localhost:3000 \
+  --headless \
+  --project /path/to/web-app \
+  --out-flow ./reports/smoke.yaml
+
+# 3. Autonomously explore a desktop app (Windows Tauri CDP or Electron)
+pushme explore \
+  --project /path/to/desktop-app \
+  --command "pnpm tauri dev" --cwd /path/to/desktop-app \
+  --app-type tauri \
   --url-includes localhost:3000 \
   --out-flow ./reports/smoke.yaml
 
-# 3. Replay YAML in sandbox mode with auto-healing & HTML trace report
-pushme run ./examples/cc-switch-smoke.yaml \
-  --project /path/to/tauri-app \
-  --bridge ws://127.0.0.1:19876 \
+# 4. Replay YAML in sandbox mode with auto-healing & HTML trace report
+pushme run ./examples/web-smoke.yaml \
+  --url http://localhost:3000 \
+  --headless \
+  --project /path/to/web-app \
   --report ./reports/smoke.html
 
-# 4. Multi-view health audit + CI baseline regression gate
+# 5. Multi-view health audit + CI baseline regression gate
 pushme audit \
-  --name "My Tauri App" \
+  --name "My App" \
   --views "Claude Code,MCP,Skills,Settings" \
   --bridge ws://127.0.0.1:19876 \
   --baseline ./reports/baseline-audit.json \
