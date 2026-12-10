@@ -12,7 +12,8 @@ import { findChromiumBinary, findFreePort } from '../src/cdp/launcher.js';
 import { buildNativeSnapshot } from '../src/drivers/native-common.js';
 import { LiveHubClient, normalizeIngestWsUrl } from '../src/live/live-client.js';
 import { PushmeLiveServer } from '../src/live/live-server.js';
-import { normalizeBoxToOrigin } from '../src/live/replay-export.js';
+import { renderLiveViewerHtml } from '../src/live/live-ui.js';
+import { normalizeBoxToOrigin, renderLiveReplayHtml } from '../src/live/replay-export.js';
 import type { LiveViewerServerMessage } from '../src/live/types.js';
 import { PROBE_SCRIPT } from '../src/probe/probe-script.js';
 import { formatSemanticSnapshot } from '../src/probe/snapshot-formatter.js';
@@ -709,4 +710,92 @@ describe('live-viewer (Default MCP Mode & Enhanced Replay)', () => {
       await client.close().catch(() => {});
     }
   }, 15_000);
+
+  it('generates syntactically valid inline JavaScript in both live and replay HTML', () => {
+    const extractScript = (html: string) => {
+      const m = html.match(/<script>([\s\S]*?)<\/script>/);
+      expect(m).toBeTruthy();
+      return m![1];
+    };
+
+    const liveHtml = renderLiveViewerHtml({ mode: 'live', enableExport: true });
+    expect(() => new Function(extractScript(liveHtml))).not.toThrow();
+
+    const replayHtml = renderLiveReplayHtml({
+      mode: 'replay',
+      agents: [],
+      cursors: {},
+      surfaces: {},
+      timeline: [],
+    });
+    expect(() => new Function(extractScript(replayHtml))).not.toThrow();
+  });
+
+  it.runIf(Boolean(findChromiumBinary()))(
+    'renders spatial wireframes, linked @eN tree, and Swarm cursor cleanly in a real headless browser',
+    async () => {
+      const liveServer = new PushmeLiveServer({ port: 0, agentId: 'ui-test', agentLabel: 'UI Test' });
+      const targetSession = new SessionManager();
+      const browserVerifier = new SessionManager();
+      let detach = () => {};
+
+      try {
+        const started = await liveServer.start();
+        ({ detach } = liveServer.attachSession(targetSession));
+
+        const snap = makeMockSnapshot('/settings', 'hello');
+        targetSession.emitLiveEvent({
+          type: 'snapshot:captured',
+          snapshot: snap,
+          formatted: formatSemanticSnapshot(snap),
+          surface: { surfaceId: 'main', kind: 'web', title: 'Demo App', url: snap.url },
+          agent: targetSession.getLiveAgentMeta('agent'),
+          seq: 1,
+          timestamp: Date.now(),
+        });
+        targetSession.emitLiveEvent({
+          type: 'action:start',
+          action: 'click',
+          ref: '@e2',
+          target: 'button "Save"',
+          bbox: snap.elements[1].bbox,
+          center: { x: 95, y: 170 },
+          agent: targetSession.getLiveAgentMeta('actuator'),
+          surface: { surfaceId: 'main', kind: 'web', title: 'Demo App', url: snap.url },
+          timestamp: Date.now(),
+        });
+
+        await browserVerifier.launch({
+          targetKind: 'web',
+          url: started.url,
+          headless: true,
+        });
+
+        const waitRes = await browserVerifier.waitFor({
+          type: 'element_visible',
+          locator: { css: '.wf-el[data-ref="@e1"]' },
+          timeoutMs: 5000,
+        });
+        expect(waitRes.satisfied).toBe(true);
+
+        const boxes = await browserVerifier.queryElements({ css: '.wf-el' });
+        expect(boxes.total).toBe(2);
+
+        const treeRows = await browserVerifier.queryElements({ css: '.tree-line[data-ref]' });
+        expect(treeRows.total).toBe(2);
+
+        const diag = await browserVerifier.getDiagnostics({ includeLogs: false });
+        const jsErrors = diag.consoleLogs.filter(
+          (l) => l.level === 'error' || l.level === 'exception'
+        );
+        expect(jsErrors).toEqual([]);
+      } finally {
+        detach();
+        await browserVerifier.close(true).catch(() => {});
+        await targetSession.close(false).catch(() => {});
+        await liveServer.close();
+      }
+    },
+    30_000
+  );
 });

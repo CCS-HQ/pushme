@@ -1802,7 +1802,7 @@ html, body {
     if (trimmed.startsWith('{')) {
       parsed = JSON.parse(trimmed);
     } else {
-      const m = trimmed.match(/const INITIAL_STATE\s*=\s*(\{[\s\S]*?\});\s*\r?\n/);
+      const m = trimmed.match(/const INITIAL_STATE\\s*=\\s*(\\{[\\s\\S]*?\\});\\s*\\r?\\n/);
       if (m) {
         parsed = JSON.parse(m[1]);
       }
