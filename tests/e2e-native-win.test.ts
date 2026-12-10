@@ -204,6 +204,17 @@ $form.Show()
       expect(types.has('small_target')).toBe(true);
       expect(audit.summary.unlabeledInteractive).toBeGreaterThanOrEqual(1);
       expect(audit.summary.lowContrastCount).toBe(0);
+
+      // Explicit capability degradation errors on native surface
+      await expect(session.setViewport({ width: 800, height: 600 })).rejects.toThrow(
+        /capabilities\.viewportEmulation=false/
+      );
+      await expect(session.captureScreenshot()).rejects.toThrow(/capabilities\.screenshot=false/);
+      await expect(session.mockIpc({ command: 'get_cfg', response: {} })).rejects.toThrow(
+        /capabilities\.networkMock=false/
+      );
+      await expect(session.clearIpcMocks()).rejects.toThrow(/capabilities\.networkMock=false/);
+      await expect(session.getEditorContent()).rejects.toThrow(/native/i);
     } finally {
       await session.close(false);
     }
@@ -276,6 +287,134 @@ steps:
       expect(session.status.capabilities.wcagContrast).toBe(true);
     } finally {
       await session.close(true);
+    }
+  }, 35000);
+
+  it('fills and submits a real Windows #32770 file dialog inside a Hybrid Web+Native flow', async () => {
+    const browser = await findChromiumBinary();
+    expect(browser).toBeTruthy();
+
+    const sampleFilePath = path.join(tmpDir, 'hybrid-32770-sample.txt');
+    await fs.writeFile(sampleFilePath, 'pushme-32770-ok', 'utf8');
+
+    const dlgTitle = `PushMe32770E2E_${Date.now()}`;
+    const dlgPsPath = path.join(tmpDir, 'open-32770.ps1');
+    await fs.writeFile(
+      dlgPsPath,
+      `
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = "${dlgTitle}"
+$dlg.AutoUpgradeEnabled = $false
+$dlg.CheckFileExists = $true
+$res = $dlg.ShowDialog()
+if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
+  Write-Output $dlg.FileName
+}
+`,
+      'utf8'
+    );
+
+    let dialogPid = 0;
+    const dlgServer = http.createServer((req, res) => {
+      if (req.url === '/api/open-dialog') {
+        const dlgChild = spawn(
+          'powershell.exe',
+          ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', dlgPsPath],
+          { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: false }
+        );
+        dialogPid = dlgChild.pid ?? 0;
+        let out = '';
+        dlgChild.stdout.setEncoding('utf8');
+        dlgChild.stdout.on('data', (chunk: string) => {
+          out += chunk;
+        });
+        dlgChild.once('close', () => {
+          dialogPid = 0;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ picked: out.trim() }));
+        });
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Hybrid #32770 Host</title></head>
+<body>
+  <main>
+    <h1>Import Workspace File</h1>
+    <button id="importBtn" onclick="fetch('/api/open-dialog').then(r=>r.json()).then(d=>{document.getElementById('result').textContent='Picked: '+d.picked})">Import File</button>
+    <div id="result">Waiting</div>
+  </main>
+</body>
+</html>`);
+    });
+
+    await new Promise<void>((resolve) => dlgServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = dlgServer.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind #32770 server');
+    const dlgHostUrl = `http://127.0.0.1:${addr.port}/`;
+
+    const session = new SessionManager();
+    try {
+      await session.launch({
+        targetKind: 'web',
+        url: dlgHostUrl,
+        headless: true,
+        browserPath: browser!,
+      });
+
+      const flowYaml = `
+name: Hybrid Web + Real #32770 OpenFileDialog Flow
+steps:
+  - name: Trigger native #32770 OpenFileDialog from Web button
+    action: click
+    surface: web
+    locator:
+      role: button
+      name: Import File
+    settleMs: 40
+  - name: Switch surface to #32770 OpenFileDialog
+    action: switch_surface
+    surface: native
+    className: "#32770"
+    titleIncludes: "${dlgTitle}"
+  - name: Type file path into File name Edit (AutomationId 1148)
+    action: fill
+    locator:
+      role: textbox
+      testId: "1148"
+    value: ${JSON.stringify(sampleFilePath)}
+    settleMs: 30
+  - name: Click Open button (AutomationId 1)
+    action: click
+    locator:
+      role: button
+      testId: "1"
+    settleMs: 30
+  - name: Switch back to Web surface
+    action: switch_surface
+    surface: web
+  - name: Wait for Web UI to receive selected file path
+    action: wait
+    expected: "Picked:"
+    timeoutMs: 8000
+  - name: Assert exact imported filename rendered
+    action: assert_text
+    expected: ${JSON.stringify(`Picked: ${sampleFilePath}`)}
+`;
+      const flow = parseFlowYaml(flowYaml);
+      const report = await replayFlow(session, flow);
+      expect(report.passed, JSON.stringify(report.outcomes, null, 2)).toBe(true);
+      expect(report.completedSteps).toBe(7);
+      expect(report.totalSteps).toBe(7);
+    } finally {
+      if (dialogPid > 0) {
+        await killPidTree(dialogPid);
+      }
+      await session.close(true);
+      await new Promise<void>((resolve) => dlgServer.close(() => resolve()));
     }
   }, 35000);
 });

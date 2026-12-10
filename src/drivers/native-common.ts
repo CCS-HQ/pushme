@@ -435,9 +435,17 @@ export function resolveNativeElement(
   const loc = target.locator;
   if (!loc) return null;
 
+  const roleFilter = loc.role?.trim().toLowerCase();
+
   if (loc.testId) {
     const byTestId = snapshot.elements.filter((e) => e.testId === loc.testId);
-    if (byTestId.length > 0) return byTestId[loc.index ?? 0] ?? byTestId[0];
+    if (byTestId.length > 0) {
+      const roleMatched = roleFilter
+        ? byTestId.filter((e) => e.role.toLowerCase() === roleFilter)
+        : byTestId;
+      const pool = roleMatched.length > 0 ? roleMatched : byTestId;
+      return pool[loc.index ?? 0] ?? pool[0];
+    }
   }
 
   const nameCandidates: string[] = [];
@@ -449,7 +457,6 @@ export function resolveNativeElement(
     }
   }
 
-  const roleFilter = loc.role?.trim().toLowerCase();
   const roleFiltered = roleFilter
     ? snapshot.elements.filter((e) => e.role.toLowerCase() === roleFilter)
     : snapshot.elements;

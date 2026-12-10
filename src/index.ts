@@ -22,4 +22,5 @@ export * from './audit/baseline-diff.js';
 export * from './report/html-report.js';
 export * from './os/windows-uia.js';
 export * from './drivers/index.js';
+export * from './doctor/doctor.js';
 export * from './mcp/server.js';

@@ -234,6 +234,14 @@ export interface ScreenshotOptions {
   savePath?: string;
 }
 
+export interface ScreenshotResult {
+  base64: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  savedPath?: string;
+}
+
 export type TargetKind = 'auto' | 'tauri' | 'electron' | 'web' | 'cdp' | 'native';
 
 export interface SurfaceCapabilities {

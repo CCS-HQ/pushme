@@ -12,6 +12,7 @@ import type {
   OsUiaElement,
   OsWindowInfo,
   RawUiSnapshot,
+  ScreenshotResult,
   SemanticElement,
   SemanticLocator,
   SurfaceCapabilities,
@@ -80,11 +81,23 @@ export class WindowsNativeDriver implements SurfaceDriver {
   }
 
   async connect(selector: SurfaceSelector): Promise<SurfaceInfo> {
-    const wins = await listOsWindows({
-      pid: selector.pid,
-      titleIncludes: selector.titleIncludes,
-      className: selector.className,
-    });
+    const waitMs = selector.timeoutMs ?? 3000;
+    const deadline = Date.now() + waitMs;
+    let wins: OsWindowInfo[] = [];
+
+    while (true) {
+      wins = await listOsWindows({
+        pid: selector.pid,
+        titleIncludes: selector.titleIncludes,
+        className: selector.className,
+      });
+      const hit = selector.handle
+        ? wins.find((w) => w.handle.toLowerCase() === selector.handle!.toLowerCase())
+        : wins[0];
+      if (hit || Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
     const chosen = selector.handle
       ? wins.find((w) => w.handle.toLowerCase() === selector.handle!.toLowerCase())
       : wins[0];
@@ -184,6 +197,51 @@ export class WindowsNativeDriver implements SurfaceDriver {
     return built.snapshot;
   }
 
+  private async safePostActionResult(
+    target: string,
+    locator: SemanticLocator | undefined,
+    includeLayoutAudit: boolean
+  ): Promise<DriverActionResult> {
+    try {
+      const next = await this.snapshot({ includeLayoutAudit });
+      return {
+        ok: true,
+        target,
+        ...(locator ? { locator } : {}),
+        newIpc: [],
+        snapshot: next,
+      };
+    } catch {
+      // Submitting/closing a modal (e.g. #32770 Open/OK/Cancel) destroys the window immediately
+      const prevWin = this.activeWindow;
+      this.activeWindow = null;
+      this.lastRefMap.clear();
+      const closedSnap = prevWin
+        ? buildNativeSnapshot(prevWin, [], false).snapshot
+        : this.lastSnapshot ?? {
+            capturedAt: Date.now(),
+            title: '',
+            url: 'native://closed',
+            route: '/native/closed',
+            viewport: { width: 0, height: 0 },
+            tree: [],
+            elements: [],
+            scrollables: [],
+            layoutIssues: [],
+            stats: { totalInteractive: 0, visibleInteractive: 0, totalNodes: 0 },
+          };
+      this.lastSnapshot = closedSnap;
+      return {
+        ok: true,
+        target,
+        ...(locator ? { locator } : {}),
+        warning: 'Target native window closed after action.',
+        newIpc: [],
+        snapshot: closedSnap,
+      };
+    }
+  }
+
   async act(req: ActionRequest, resolvedLocator?: SemanticLocator): Promise<DriverActionResult> {
     if (!this.activeWindow) {
       throw new Error('No active Windows native surface connected.');
@@ -199,13 +257,16 @@ export class WindowsNativeDriver implements SurfaceDriver {
         handle: this.activeWindow.handle,
         automationId: ctrl?.automationId,
         name: !ctrl?.automationId ? ctrl?.name : undefined,
-        controlType: !ctrl?.automationId ? ctrl?.controlType : undefined,
+        controlType: ctrl?.controlType,
         action: 'post_key',
         value: req.key,
       });
       await new Promise((r) => setTimeout(r, req.settleMs ?? 25));
-      const next = await this.snapshot({ includeLayoutAudit: req.includeLayoutAudit ?? false });
-      return { ok: true, target: req.key, newIpc: [], snapshot: next };
+      return await this.safePostActionResult(
+        req.key,
+        targetEl?.locator ?? loc,
+        req.includeLayoutAudit ?? false
+      );
     }
 
     const targetEl = resolveNativeElement(snap, { ref: req.ref, locator: loc });
@@ -234,7 +295,7 @@ export class WindowsNativeDriver implements SurfaceDriver {
       handle: this.activeWindow.handle,
       automationId: ctrl?.automationId || undefined,
       name: !ctrl?.automationId ? (ctrl?.name || targetEl.name || undefined) : undefined,
-      controlType: !ctrl?.automationId ? ctrl?.controlType : undefined,
+      controlType: ctrl?.controlType,
       index: loc?.index,
     };
 
@@ -282,13 +343,11 @@ export class WindowsNativeDriver implements SurfaceDriver {
     });
 
     await new Promise((r) => setTimeout(r, req.settleMs ?? 25));
-    const next = await this.snapshot({ includeLayoutAudit: req.includeLayoutAudit ?? false });
-    return {
-      ok: true,
-      target: `${targetEl.role}${targetEl.name ? ` "${targetEl.name}"` : ''}`,
-      newIpc: [],
-      snapshot: next,
-    };
+    return await this.safePostActionResult(
+      `${targetEl.role}${targetEl.name ? ` "${targetEl.name}"` : ''}`,
+      targetEl.locator,
+      req.includeLayoutAudit ?? false
+    );
   }
 
   async queryElements(query: {
@@ -326,6 +385,12 @@ export class WindowsNativeDriver implements SurfaceDriver {
       throw new Error('No active Windows native surface connected.');
     }
     return auditNativeSnapshot(this.activeWindow, snap);
+  }
+
+  async screenshot(): Promise<ScreenshotResult> {
+    throw new Error(
+      `Screenshot capture is not supported on native driver "${this.driverKind}" (capabilities.screenshot=false). Switch to a web surface first.`
+    );
   }
 
   async listSurfaces(): Promise<SurfaceInfo[]> {

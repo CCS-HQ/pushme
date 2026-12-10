@@ -6,8 +6,10 @@ import { exploreApp } from './ai/explorer.js';
 import { analyzeProject } from './analyzer/index.js';
 import { formatAuditMarkdown, runAppAudit } from './audit/app-auditor.js';
 import { compareAuditReports, formatBaselineDiffMarkdown } from './audit/baseline-diff.js';
+import { formatDoctorReport, runDoctor } from './doctor/doctor.js';
 import { parseFlowYaml, replayFlow, type ReplayReport } from './flow/flow-engine.js';
 import { createPushmeMcpServer } from './mcp/server.js';
+import { disposeOsUiaWorker } from './os/windows-uia.js';
 import { renderAuditHtml, renderFlowSuiteHtml, writeHtmlReport } from './report/html-report.js';
 import { SessionManager } from './session/session-manager.js';
 import { PUSHME_VERSION } from './version.js';
@@ -423,12 +425,31 @@ async function runExploreMode(argv: string[]): Promise<void> {
   }
 }
 
+async function runDoctorMode(args: string[]): Promise<void> {
+  const { flags } = parseFlags(args);
+  const asJson = getFlag(flags, 'json') === 'true';
+  try {
+    const report = await runDoctor();
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatDoctorReport(report));
+    }
+    if (!report.healthy) {
+      process.exitCode = 1;
+    }
+  } finally {
+    disposeOsUiaWorker();
+  }
+}
+
 function printHelp(): void {
   console.log(`PushMe — Zero-Screenshot Semantic AI Testing & UI/UX Audit Platform (Web / Electron / Tauri / Windows UIA)
 
 Usage:
   pushme [mcp]                                      Start MCP Server on stdio (26 tools)
   pushme --version                                  Print PushMe version
+  pushme doctor [--json]                            Check local Node / Chromium / Win UIA / macOS AX / Cargo / Mobile readiness
   pushme analyze <project-dir> [--out file]         Scan Web / Electron / Tauri repo (routes, commands/APIs, i18n, nav graph)
     --app-type <auto|web|electron|tauri>
   pushme explore [target opts]                      Autonomously explore app & generate smoke YAML
@@ -466,6 +487,10 @@ async function main(): Promise<void> {
   }
   if (sub === '--version' || sub === '-v' || sub === 'version') {
     console.log(PUSHME_VERSION);
+    return;
+  }
+  if (sub === 'doctor') {
+    await runDoctorMode(args.slice(1));
     return;
   }
   if (sub === 'analyze') {

@@ -7,6 +7,7 @@ import type {
   OsUiaElement,
   OsWindowInfo,
   RawUiSnapshot,
+  ScreenshotResult,
   SemanticElement,
   SemanticLocator,
   SurfaceInfo,
@@ -490,7 +491,7 @@ export class MacosNativeDriver implements SurfaceDriver {
       pid: this.activeWindow.pid,
       automationId: ctrl?.automationId || undefined,
       name: !ctrl?.automationId ? (ctrl?.name || targetEl.name || undefined) : undefined,
-      controlType: !ctrl?.automationId ? ctrl?.controlType : undefined,
+      controlType: ctrl?.controlType,
       index: loc?.index,
     };
 
@@ -522,13 +523,31 @@ export class MacosNativeDriver implements SurfaceDriver {
     );
 
     await new Promise((r) => setTimeout(r, req.settleMs ?? 80));
-    const next = await this.snapshot({ includeLayoutAudit: req.includeLayoutAudit ?? false });
-    return {
-      ok: true,
-      target: `${targetEl.role}${targetEl.name ? ` "${targetEl.name}"` : ''}`,
-      newIpc: [],
-      snapshot: next,
-    };
+    const targetDesc = `${targetEl.role}${targetEl.name ? ` "${targetEl.name}"` : ''}`;
+    try {
+      const next = await this.snapshot({ includeLayoutAudit: req.includeLayoutAudit ?? false });
+      return {
+        ok: true,
+        target: targetDesc,
+        locator: targetEl.locator,
+        newIpc: [],
+        snapshot: next,
+      };
+    } catch {
+      const prevWin = this.activeWindow;
+      this.activeWindow = null;
+      this.lastRefMap.clear();
+      const closedSnap = buildNativeSnapshot(prevWin, [], false).snapshot;
+      this.lastSnapshot = closedSnap;
+      return {
+        ok: true,
+        target: targetDesc,
+        locator: targetEl.locator,
+        warning: 'Target native window closed after action.',
+        newIpc: [],
+        snapshot: closedSnap,
+      };
+    }
   }
 
   async queryElements(query: {
@@ -560,6 +579,12 @@ export class MacosNativeDriver implements SurfaceDriver {
       throw new Error('No active macOS native surface connected.');
     }
     return auditNativeSnapshot(this.activeWindow, snap);
+  }
+
+  async screenshot(): Promise<ScreenshotResult> {
+    throw new Error(
+      `Screenshot capture is not supported on native driver "${this.driverKind}" (capabilities.screenshot=false). Switch to a web surface first.`
+    );
   }
 
   async listSurfaces(): Promise<SurfaceInfo[]> {

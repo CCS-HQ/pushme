@@ -16,7 +16,10 @@ import {
   NATIVE_SURFACE_CAPABILITIES,
   resolveNativeElement,
   WEB_SURFACE_CAPABILITIES,
+  WebSurfaceDriver,
+  type DriverActionResult,
   type MacosNativeDriver,
+  type SurfaceDriver,
   type SurfaceSelector,
   type WindowsNativeDriver,
 } from '../drivers/index.js';
@@ -37,6 +40,7 @@ import type {
   RawUiSnapshot,
   RecordedStep,
   ScreenshotOptions,
+  ScreenshotResult,
   SemanticElement,
   SemanticLocator,
   SnapshotDiff,
@@ -93,6 +97,7 @@ export class SessionManager {
   private activeTarget: CdpTarget | null = null;
   private transport: PageTransport | null = null;
   private nativeDriver: (WindowsNativeDriver | MacosNativeDriver) | null = null;
+  private readonly webDriver: WebSurfaceDriver;
   private activeSurfaceKind: 'web' | 'native' = 'web';
   private consoleLogs: ConsoleLogEntry[] = [];
   private lastSnapshot: RawUiSnapshot | null = null;
@@ -102,18 +107,34 @@ export class SessionManager {
   private appMap: AppMap | null = null;
   private probeReady = false;
 
-  get isConnected(): boolean {
-    if (this.activeSurfaceKind === 'native') {
-      return Boolean(this.nativeDriver?.connected);
+  constructor() {
+    this.webDriver = new WebSurfaceDriver({
+      getTransport: () => this.transport,
+      getTarget: () => this.activeTarget,
+      evalProbe: <T>(expr: string, awaitPromise = false) =>
+        this.evalProbe<T>(expr, awaitPromise),
+      enrichLocator: (loc?: SemanticLocator) => this.enrichLocatorWithI18n(loc),
+      executeWebAction: (req: ActionRequest, resolvedLocator?: SemanticLocator) =>
+        this.executeWebAction(req, resolvedLocator),
+      listWebWindows: () => this.listWindows(),
+      switchWebWindow: (selector: SurfaceSelector) => this.switchWindow(selector),
+      closeWeb: () => this.disconnectTransportOnly(),
+    });
+  }
+
+  private get activeDriver(): SurfaceDriver {
+    if (this.activeSurfaceKind === 'native' && this.nativeDriver) {
+      return this.nativeDriver;
     }
-    return Boolean(this.transport?.connected);
+    return this.webDriver;
+  }
+
+  get isConnected(): boolean {
+    return this.activeDriver.connected;
   }
 
   get capabilities(): SurfaceCapabilities {
-    if (this.activeSurfaceKind === 'native') {
-      return this.nativeDriver?.capabilities ?? NATIVE_SURFACE_CAPABILITIES;
-    }
-    return WEB_SURFACE_CAPABILITIES;
+    return this.activeDriver.capabilities;
   }
 
   get loadedAppMap(): AppMap | null {
@@ -616,6 +637,11 @@ export class SessionManager {
   }
 
   async mockIpc(rule: IpcMockRule): Promise<{ activeCount: number }> {
+    if (this.activeSurfaceKind === 'native' || !this.capabilities.networkMock) {
+      throw new Error(
+        `IPC/network mocking is not supported on the active "${this.activeSurfaceKind}" surface (capabilities.networkMock=false). Switch to a web surface first.`
+      );
+    }
     // Replace existing non-once mock for same command + matchArgs, or prepend
     this.activeMocks.unshift({ ...rule });
     if (this.isConnected) {
@@ -625,6 +651,11 @@ export class SessionManager {
   }
 
   async clearIpcMocks(command?: string): Promise<{ activeCount: number }> {
+    if (this.activeSurfaceKind === 'native' || !this.capabilities.networkMock) {
+      throw new Error(
+        `IPC/network mock clearing is not supported on the active "${this.activeSurfaceKind}" surface (capabilities.networkMock=false). Switch to a web surface first.`
+      );
+    }
     if (!command) {
       this.activeMocks = [];
     } else {
@@ -656,23 +687,13 @@ export class SessionManager {
     formatted: string;
     diffText: string;
   }> {
-    const raw =
-      this.activeSurfaceKind === 'native' && this.nativeDriver
-        ? await this.nativeDriver.snapshot({
-            maxElements: options.maxElements,
-            maxTextNodes: options.maxTextNodes,
-            includeLayoutAudit: options.includeLayoutAudit ?? true,
-          })
-        : await this.evalProbe<RawUiSnapshot>(
-            `window.__PUSHME__.snapshot(${JSON.stringify({
-              scope: options.scope,
-              preferTopLayer: options.preferTopLayer,
-              maxElements: options.maxElements,
-              maxTextNodes: options.maxTextNodes,
-              includeLayoutAudit: options.includeLayoutAudit ?? true,
-            })})`,
-            false
-          );
+    const raw = await this.activeDriver.snapshot({
+      scope: options.scope,
+      preferTopLayer: options.preferTopLayer,
+      maxElements: options.maxElements,
+      maxTextNodes: options.maxTextNodes,
+      includeLayoutAudit: options.includeLayoutAudit ?? true,
+    });
 
     const diff = computeSnapshotDiff(this.lastSnapshot, raw);
     const diffText = formatSnapshotDiff(diff);
@@ -693,13 +714,7 @@ export class SessionManager {
     css?: string;
     limit?: number;
   }): Promise<{ total: number; matches: SemanticElement[]; error?: string }> {
-    if (this.activeSurfaceKind === 'native' && this.nativeDriver) {
-      return await this.nativeDriver.queryElements(query);
-    }
-    return await this.evalProbe(
-      `window.__PUSHME__.queryElements(${JSON.stringify(query)})`,
-      false
-    );
+    return await this.activeDriver.queryElements(query);
   }
 
   async getEditorContent(target?: { ref?: string; locator?: SemanticLocator }): Promise<{
@@ -708,6 +723,11 @@ export class SessionManager {
     content?: string;
     error?: string;
   }> {
+    if (this.activeSurfaceKind === 'native') {
+      throw new Error(
+        'Code editor inspection is not supported on the active "native" surface. Switch to a web surface first.'
+      );
+    }
     return await this.evalProbe(
       `window.__PUSHME__.getEditorContent(${JSON.stringify({
         ref: target?.ref,
@@ -781,106 +801,22 @@ export class SessionManager {
     checkHover?: boolean;
     checkFocus?: boolean;
   }): Promise<ElementStyleInspection> {
-    if (this.activeSurfaceKind === 'native' && this.nativeDriver) {
-      return await this.nativeDriver.inspectElement({
-        ref: options.ref,
-        locator: this.enrichLocatorWithI18n(options.locator),
-        compareWith: options.compareWith
-          ? {
-              ref: options.compareWith.ref,
-              locator: this.enrichLocatorWithI18n(options.compareWith.locator),
-            }
-          : undefined,
-      });
-    }
-    const targetPayload = {
+    return await this.activeDriver.inspectElement({
       ref: options.ref,
       locator: this.enrichLocatorWithI18n(options.locator),
-    };
-    const comparePayload = options.compareWith
-      ? {
-          ref: options.compareWith.ref,
-          locator: this.enrichLocatorWithI18n(options.compareWith.locator),
-        }
-      : undefined;
-
-    const info = await this.evalProbe<ElementStyleInspection>(
-      `window.__PUSHME__.inspectElement(${JSON.stringify(targetPayload)}, ${JSON.stringify({
-        compareWith: comparePayload,
-      })})`,
-      false
-    );
-
-    if (!info.found || !info.bbox) {
-      return info;
-    }
-
-    const t = this.requireTransport();
-    const cx = Math.round(info.bbox.x + info.bbox.width / 2);
-    const cy = Math.round(info.bbox.y + info.bbox.height / 2);
-
-    if (options.checkHover) {
-      const before = await this.evalProbe<Record<string, string> | null>(
-        `window.__PUSHME__.captureVisualSnapshot(${JSON.stringify(targetPayload)})`,
-        false
-      );
-      await t.dispatchMouseMove(cx, cy);
-      await new Promise((r) => setTimeout(r, 40));
-      const after = await this.evalProbe<Record<string, string> | null>(
-        `window.__PUSHME__.captureVisualSnapshot(${JSON.stringify(targetPayload)})`,
-        false
-      );
-      await t.dispatchMouseMove(0, 0).catch(() => {});
-      const diff: Record<string, { before: string; after: string }> = {};
-      if (before && after) {
-        for (const k of Object.keys(before)) {
-          if (before[k] !== after[k]) {
-            diff[k] = { before: before[k], after: after[k] };
+      compareWith: options.compareWith
+        ? {
+            ref: options.compareWith.ref,
+            locator: this.enrichLocatorWithI18n(options.compareWith.locator),
           }
-        }
-      }
-      info.hoverDiff = diff;
-    }
-
-    if (options.checkFocus) {
-      const before = await this.evalProbe<Record<string, string> | null>(
-        `window.__PUSHME__.captureVisualSnapshot(${JSON.stringify(targetPayload)})`,
-        false
-      );
-      await this.evalProbe(
-        `window.__PUSHME__.focusElement(${JSON.stringify(targetPayload)})`,
-        false
-      );
-      await new Promise((r) => setTimeout(r, 30));
-      const after = await this.evalProbe<Record<string, string> | null>(
-        `window.__PUSHME__.captureVisualSnapshot(${JSON.stringify(targetPayload)})`,
-        false
-      );
-      const diff: Record<string, { before: string; after: string }> = {};
-      if (before && after) {
-        for (const k of Object.keys(before)) {
-          if (before[k] !== after[k]) {
-            diff[k] = { before: before[k], after: after[k] };
-          }
-        }
-      }
-      info.focusDiff = diff;
-    }
-
-    return info;
+        : undefined,
+      checkHover: options.checkHover,
+      checkFocus: options.checkFocus,
+    });
   }
 
   async auditUx(options: { scope?: string; preferTopLayer?: boolean } = {}): Promise<UxAuditReport> {
-    if (this.activeSurfaceKind === 'native' && this.nativeDriver) {
-      return await this.nativeDriver.auditUx();
-    }
-    return await this.evalProbe<UxAuditReport>(
-      `window.__PUSHME__.auditUx(${JSON.stringify({
-        scope: options.scope,
-        preferTopLayer: options.preferTopLayer,
-      })})`,
-      false
-    );
+    return await this.activeDriver.auditUx(options);
   }
 
   async setViewport(config: ViewportConfig): Promise<{
@@ -890,6 +826,11 @@ export class SessionManager {
     colorScheme?: string;
     reducedMotion?: string;
   }> {
+    if (!this.capabilities.viewportEmulation) {
+      throw new Error(
+        `Viewport emulation is not supported on the active "${this.activeSurfaceKind}" surface (capabilities.viewportEmulation=false). Switch to a web surface first.`
+      );
+    }
     const t = this.requireTransport();
     if (config.reset) {
       if (t.clearViewport) await t.clearViewport();
@@ -927,116 +868,79 @@ export class SessionManager {
     };
   }
 
-  async captureScreenshot(options: ScreenshotOptions = {}): Promise<{
-    base64: string;
-    mimeType: string;
-    width?: number;
-    height?: number;
-    savedPath?: string;
-  }> {
-    const t = this.requireTransport();
-    if (!t.captureScreenshot) {
-      throw new Error(`Screenshot capture is not supported on transport "${t.kind}".`);
-    }
-
-    const format = options.format ?? 'jpeg';
-    const quality = format === 'png' ? undefined : (options.quality ?? 80);
-    let clip = options.clip;
-
-    if (!clip && (options.ref || options.locator)) {
-      const info = await this.evalProbe<PreparedTargetInfo & { bbox?: { x: number; y: number; width: number; height: number } }>(
-        `window.__PUSHME__.prepareForInteraction(${JSON.stringify({
-          ref: options.ref,
-          locator: this.enrichLocatorWithI18n(options.locator),
-        })})`,
-        false
+  async captureScreenshot(options: ScreenshotOptions = {}): Promise<ScreenshotResult> {
+    if (!this.capabilities.screenshot) {
+      throw new Error(
+        `Screenshot capture is not supported on the active "${this.activeSurfaceKind}" surface (capabilities.screenshot=false). Switch to a web surface first.`
       );
-      if (!info.found || !info.bbox) {
-        throw new Error(`Screenshot target not found (${options.ref ?? JSON.stringify(options.locator)}).`);
-      }
-      const pad = options.padding ?? 8;
-      const vp = await this.evalProbe<{ w: number; h: number }>(
-        '({ w: window.innerWidth, h: window.innerHeight })',
-        false
-      );
-      const x = Math.max(0, Math.floor(info.bbox.x - pad));
-      const y = Math.max(0, Math.floor(info.bbox.y - pad));
-      const right = Math.min(vp.w, Math.ceil(info.bbox.x + info.bbox.width + pad));
-      const bottom = Math.min(vp.h, Math.ceil(info.bbox.y + info.bbox.height + pad));
-      clip = {
-        x,
-        y,
-        width: Math.max(1, right - x),
-        height: Math.max(1, bottom - y),
-      };
     }
-
-    const base64 = await t.captureScreenshot({
-      format,
-      quality,
-      clip: clip ? { ...clip, scale: 1 } : undefined,
-    });
-
-    let savedPath: string | undefined;
-    if (options.savePath) {
-      savedPath = path.resolve(options.savePath);
-      await fs.mkdir(path.dirname(savedPath), { recursive: true });
-      await fs.writeFile(savedPath, Buffer.from(base64, 'base64'));
-    }
-
-    return {
-      base64,
-      mimeType: format === 'png' ? 'image/png' : format === 'webp' ? 'image/webp' : 'image/jpeg',
-      width: clip ? clip.width : undefined,
-      height: clip ? clip.height : undefined,
-      savedPath,
-    };
+    return await this.activeDriver.screenshot(options);
   }
 
   async act(req: ActionRequest): Promise<ActionExecutionResult> {
-    if (this.activeSurfaceKind === 'native' && this.nativeDriver) {
-      const prevSnapshot =
-        this.lastSnapshot ?? (await this.captureSnapshot({ includeLayoutAudit: false })).raw;
-      const enrichedLocator = this.enrichLocatorWithI18n(req.locator);
-      const res = await this.nativeDriver.act(req, enrichedLocator);
-      const diff = computeSnapshotDiff(prevSnapshot, res.snapshot);
-      const diffText = formatSnapshotDiff(diff, res.newIpc, []);
-      this.lastSnapshot = res.snapshot;
-      if (res.ok && this.recordingEnabled) {
-        const matched = resolveNativeElement(prevSnapshot, { ref: req.ref, locator: enrichedLocator });
-        this.recordedSteps.push({
-          index: this.recordedSteps.length + 1,
-          timestamp: Date.now(),
-          routeBefore: prevSnapshot.route,
-          routeAfter: res.snapshot.route,
-          action: req.action,
-          targetDescription: res.target,
-          locator: matched?.locator ?? req.locator,
-          value: req.value,
-          key: req.key,
-          direction: req.direction,
-        });
-      }
-      return {
-        ok: res.ok,
-        action: req.action,
-        target: res.target,
-        warning: res.warning,
-        error: res.error,
-        diff,
-        diffText,
-        newIpc: res.newIpc,
-        newErrors: [],
-        snapshot: res.snapshot,
-      };
-    }
-
-    const t = await this.ensureProbe();
     const prevSnapshot =
       this.lastSnapshot ?? (await this.captureSnapshot({ includeLayoutAudit: false })).raw;
     const beforeConsoleLen = this.consoleLogs.length;
-
     const enrichedLocator = this.enrichLocatorWithI18n(req.locator);
+    const res = await this.activeDriver.act(req, enrichedLocator);
+    const newErrors =
+      this.activeSurfaceKind === 'native'
+        ? []
+        : this.consoleLogs
+            .slice(beforeConsoleLen)
+            .filter((l) => l.level === 'error' || l.level === 'exception');
+
+    const diff = computeSnapshotDiff(prevSnapshot, res.snapshot);
+    const diffText = formatSnapshotDiff(diff, res.newIpc, newErrors);
+    this.lastSnapshot = res.snapshot;
+
+    if (res.ok && this.recordingEnabled) {
+      const matched =
+        this.activeSurfaceKind === 'native'
+          ? resolveNativeElement(prevSnapshot, { ref: req.ref, locator: enrichedLocator })
+          : null;
+      this.recordedSteps.push({
+        index: this.recordedSteps.length + 1,
+        timestamp: Date.now(),
+        routeBefore: prevSnapshot.route,
+        routeAfter: res.snapshot.route,
+        action: req.action,
+        targetDescription: res.target,
+        locator: res.locator ?? matched?.locator ?? req.locator,
+        targetLocator: req.targetLocator,
+        offsetX: req.offsetX,
+        offsetY: req.offsetY,
+        value: req.value,
+        text: req.text,
+        key: req.key,
+        modifiers: req.modifiers,
+        direction: req.direction,
+        amount: req.amount,
+        maxScrolls: req.maxScrolls,
+      });
+    }
+
+    return {
+      ok: res.ok,
+      action: req.action,
+      target: res.target,
+      warning: res.warning,
+      error: res.error,
+      diff,
+      diffText,
+      newIpc: res.newIpc,
+      newErrors,
+      snapshot: res.snapshot,
+    };
+  }
+
+  private async executeWebAction(
+    req: ActionRequest,
+    resolvedLocator?: SemanticLocator
+  ): Promise<DriverActionResult> {
+    const t = await this.ensureProbe();
+
+    const enrichedLocator = resolvedLocator ?? this.enrichLocatorWithI18n(req.locator);
     const enrichedTargetLocator = this.enrichLocatorWithI18n(req.targetLocator);
 
     let warning: string | undefined;
@@ -1063,31 +967,23 @@ export class SessionManager {
 
     if (needsTarget) {
       if (!resolvedInfo || !resolvedInfo.found || !resolvedInfo.center) {
-        const fresh = await this.captureSnapshot({ includeLayoutAudit: false });
+        const snap = await this.webDriver.snapshot({ includeLayoutAudit: false });
         return {
           ok: false,
-          action: req.action,
           error: `Target element not found (${req.ref ?? JSON.stringify(req.locator)}).`,
-          diff: fresh.diff,
-          diffText: fresh.diffText,
           newIpc: [],
-          newErrors: [],
-          snapshot: fresh.raw,
+          snapshot: snap,
         };
       }
 
       if (resolvedInfo.disabled && req.action !== 'hover' && req.action !== 'scroll') {
-        const fresh = await this.captureSnapshot({ includeLayoutAudit: false });
+        const snap = await this.webDriver.snapshot({ includeLayoutAudit: false });
         return {
           ok: false,
-          action: req.action,
           target: `${resolvedInfo.role} "${resolvedInfo.name ?? ''}"`,
           error: `Target element is disabled (${resolvedInfo.ref ?? resolvedInfo.name}).`,
-          diff: fresh.diff,
-          diffText: fresh.diffText,
           newIpc: [],
-          newErrors: [],
-          snapshot: fresh.raw,
+          snapshot: snap,
         };
       }
 
@@ -1215,16 +1111,12 @@ export class SessionManager {
             false
           );
           if (!destInfo.found || !destInfo.center) {
-            const fresh = await this.captureSnapshot({ includeLayoutAudit: false });
+            const snap = await this.webDriver.snapshot({ includeLayoutAudit: false });
             return {
               ok: false,
-              action: req.action,
               error: `Drag target not found (${req.targetRef ?? JSON.stringify(req.targetLocator)}).`,
-              diff: fresh.diff,
-              diffText: fresh.diffText,
               newIpc: [],
-              newErrors: [],
-              snapshot: fresh.raw,
+              snapshot: snap,
             };
           }
           toX = destInfo.center.x;
@@ -1258,16 +1150,12 @@ export class SessionManager {
         );
 
         if (!scrollRes.found) {
-          const fresh = await this.captureSnapshot({ includeLayoutAudit: false });
+          const snap = await this.webDriver.snapshot({ includeLayoutAudit: false });
           return {
             ok: false,
-            action: req.action,
             error: `Target did not become visible after scrolling (${searchText ?? JSON.stringify(searchLocator)}).`,
-            diff: fresh.diff,
-            diffText: fresh.diffText,
             newIpc: [],
-            newErrors: [],
-            snapshot: fresh.raw,
+            snapshot: snap,
           };
         }
         break;
@@ -1314,49 +1202,17 @@ export class SessionManager {
 
     const nextSnapshot = post.snapshot;
     const newIpc = post.newIpc;
-    const newErrors = this.consoleLogs
-      .slice(beforeConsoleLen)
-      .filter((l) => l.level === 'error' || l.level === 'exception');
-
-    const diff = computeSnapshotDiff(prevSnapshot, nextSnapshot);
-    const diffText = formatSnapshotDiff(diff, newIpc, newErrors);
-    this.lastSnapshot = nextSnapshot;
 
     const targetDesc = resolvedInfo
       ? `${resolvedInfo.role ?? resolvedInfo.tag ?? 'element'}${resolvedInfo.name ? ` "${resolvedInfo.name}"` : ''}`
       : undefined;
 
-    if (this.recordingEnabled) {
-      this.recordedSteps.push({
-        index: this.recordedSteps.length + 1,
-        timestamp: Date.now(),
-        routeBefore: prevSnapshot.route,
-        routeAfter: nextSnapshot.route,
-        action: req.action,
-        targetDescription: targetDesc,
-        locator: resolvedInfo?.locator ?? req.locator,
-        targetLocator: req.targetLocator,
-        offsetX: req.offsetX,
-        offsetY: req.offsetY,
-        value: req.value,
-        text: req.text,
-        key: req.key,
-        modifiers: req.modifiers,
-        direction: req.direction,
-        amount: req.amount,
-        maxScrolls: req.maxScrolls,
-      });
-    }
-
     return {
       ok: true,
-      action: req.action,
       target: targetDesc,
+      locator: resolvedInfo?.locator,
       warning,
-      diff,
-      diffText,
       newIpc,
-      newErrors,
       snapshot: nextSnapshot,
     };
   }

@@ -1,7 +1,9 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { formatDoctorReport, runDoctor } from '../src/doctor/doctor.js';
 import { parseFlowYaml } from '../src/flow/flow-engine.js';
 import {
   MacosNativeDriver,
@@ -10,6 +12,7 @@ import {
   buildNativeSnapshot,
   inspectNativeElement,
   normalizeNativeRole,
+  resolveNativeElement,
 } from '../src/drivers/index.js';
 import type { OsUiaElement, OsWindowInfo } from '../src/types.js';
 
@@ -131,7 +134,101 @@ describe('PushMe M2 — Native common & macOS AX mock worker', () => {
     expect(inspected.contrast).toBeUndefined();
     expect(inspected.bbox?.width).toBe(220);
     expect(inspected.relation?.targetName).toContain('Enable Sync');
+
+    // Duplicate AutomationIds inside Windows #32770 dialogs must disambiguate via role
+    const dlgWin: OsWindowInfo = {
+      handle: '0x32770',
+      pid: 777,
+      title: 'Open',
+      className: '#32770',
+      controlType: 'Window',
+      bbox: { x: 0, y: 0, width: 600, height: 420 },
+    };
+    const dlgControls: OsUiaElement[] = [
+      {
+        ref: '@os1',
+        controlType: 'DataGrid',
+        name: 'Folder View',
+        automationId: '1',
+        enabled: true,
+        offscreen: false,
+        depth: 1,
+        bbox: { x: 20, y: 50, width: 540, height: 260 },
+        patterns: [],
+      },
+      {
+        ref: '@os2',
+        controlType: 'ComboBox',
+        name: 'File name:',
+        automationId: '1148',
+        enabled: true,
+        offscreen: false,
+        depth: 1,
+        bbox: { x: 120, y: 330, width: 320, height: 24 },
+        patterns: ['ExpandCollapse'],
+      },
+      {
+        ref: '@os3',
+        controlType: 'Edit',
+        name: 'File name:',
+        automationId: '1148',
+        value: '',
+        enabled: true,
+        offscreen: false,
+        depth: 2,
+        bbox: { x: 122, y: 332, width: 290, height: 20 },
+        patterns: ['Value'],
+      },
+      {
+        ref: '@os4',
+        controlType: 'Button',
+        name: 'Open',
+        automationId: '1',
+        enabled: true,
+        offscreen: false,
+        depth: 1,
+        bbox: { x: 380, y: 370, width: 80, height: 28 },
+        patterns: ['Invoke'],
+      },
+    ];
+    const dlgBuilt = buildNativeSnapshot(dlgWin, dlgControls, false);
+    const editEl = resolveNativeElement(dlgBuilt.snapshot, {
+      locator: { role: 'textbox', testId: '1148' },
+    });
+    const btnEl = resolveNativeElement(dlgBuilt.snapshot, {
+      locator: { role: 'button', testId: '1' },
+    });
+    expect(editEl?.tag).toBe('edit');
+    expect(btnEl?.tag).toBe('button');
   });
+
+  it('runs pushme doctor diagnostics programmatically and via CLI --json', async () => {
+    const report = await runDoctor({ includeNativeProbe: false });
+    expect(report.checks.map((c) => c.id)).toEqual(
+      expect.arrayContaining(['node', 'chromium', 'native', 'cargo', 'mobile'])
+    );
+    const formatted = formatDoctorReport(report);
+    expect(formatted).toContain('PushMe Doctor');
+
+    const cliRes = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        [path.resolve(import.meta.dirname, '../dist/cli.js'), 'doctor', '--json'],
+        { timeout: 15000 },
+        (err, stdout, stderr) => {
+          resolve({
+            code: err && typeof (err as NodeJS.ErrnoException).code === 'number' ? Number((err as NodeJS.ErrnoException).code) : err ? 1 : 0,
+            stdout: String(stdout ?? ''),
+            stderr: String(stderr ?? ''),
+          });
+        }
+      );
+    });
+    expect(cliRes.code, cliRes.stderr).toBe(0);
+    const parsed = JSON.parse(cliRes.stdout);
+    expect(parsed.healthy).toBe(true);
+    expect(Array.isArray(parsed.checks)).toBe(true);
+  }, 15_000);
 
   it('drives MacosNativeDriver cleanly over stdio JSON-RPC helper and enforces trust guidance', async () => {
     const mockScriptPath = path.join(tmpDir, 'mock-ax-worker.mjs');

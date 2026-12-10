@@ -2,7 +2,7 @@
   "name": "pushme-tauri-mcp",
   "version": "0.1.0",
   "private": true,
-  "description": "Zero-screenshot semantic AI testing & UI/UX auditing platform (MCP server + CLI) for Tauri v2 desktop apps on Windows, macOS, and Linux",
+  "description": "Let AI test and control Web, Electron, Tauri, and native desktop apps in the background without screenshots or stealing focus (MCP Server + CLI).",
   "type": "module",
   "bin": {
     "pushme": "./dist/cli.js",

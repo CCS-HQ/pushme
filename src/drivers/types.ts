@@ -3,6 +3,8 @@ import type {
   ElementStyleInspection,
   IpcTraceEntry,
   RawUiSnapshot,
+  ScreenshotOptions,
+  ScreenshotResult,
   SemanticElement,
   SemanticLocator,
   SurfaceCapabilities,
@@ -25,6 +27,7 @@ export interface SurfaceSelector {
 export interface DriverActionResult {
   ok: boolean;
   target?: string;
+  locator?: SemanticLocator;
   warning?: string;
   error?: string;
   newIpc: IpcTraceEntry[];
@@ -65,6 +68,8 @@ export interface SurfaceDriver {
   }): Promise<ElementStyleInspection>;
 
   auditUx(options?: { scope?: string; preferTopLayer?: boolean }): Promise<UxAuditReport>;
+
+  screenshot(options?: ScreenshotOptions): Promise<ScreenshotResult>;
 
   listSurfaces(): Promise<SurfaceInfo[]>;
 

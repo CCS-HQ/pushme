@@ -140,7 +140,8 @@ function Invoke-PushmeList($argsObj) {
     for ($i = 0; $i -lt $children.Count; $i++) {
       $w = $children.Item($i)
       Add-Win $w
-      if ($argsObj.pid -and $w.Cached.ProcessId -eq [int]$argsObj.pid) {
+      $scanChildModals = ($argsObj.pid -and $w.Cached.ProcessId -eq [int]$argsObj.pid) -or ($argsObj.className -eq '#32770')
+      if ($scanChildModals) {
         $dlgCond = New-Object System.Windows.Automation.PropertyCondition(
           [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
           [System.Windows.Automation.ControlType]::Window
