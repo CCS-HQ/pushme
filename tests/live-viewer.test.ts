@@ -798,4 +798,222 @@ describe('live-viewer (Default MCP Mode & Enhanced Replay)', () => {
     },
     30_000
   );
+
+  it('tracks logical SPA pages, ignores loading transients, exposes /api/pages, and renders Tested Pages panel', async () => {
+    const liveServer = new PushmeLiveServer({ port: 0, agentId: 'pages-agent', agentLabel: 'Pages Agent' });
+    const targetSession = new SessionManager();
+    let detach = () => {};
+
+    const makeSpaSnap = (activeNav: string, heading: string, subHeader = false): RawUiSnapshot => ({
+      capturedAt: Date.now(),
+      title: 'CC Switch',
+      url: 'http://localhost:3000/',
+      route: '/',
+      viewport: { width: 1000, height: 650 },
+      tree: [
+        {
+          kind: 'landmark',
+          role: 'navigation',
+          bbox: { x: 0, y: 0, width: 200, height: 650 },
+          children: subHeader
+            ? [
+                { kind: 'interactive', role: 'button', ref: '@e1', name: '返回', bbox: { x: 10, y: 10, width: 60, height: 24 } },
+                { kind: 'text', role: 'text', text: '设置', bbox: { x: 10, y: 40, width: 120, height: 20 } },
+                { kind: 'interactive', role: 'button', ref: '@e2', name: activeNav, flags: ['current=page'], bbox: { x: 10, y: 70, width: 160, height: 28 } },
+              ]
+            : [
+                { kind: 'interactive', role: 'button', ref: '@e1', name: 'Claude Code', ...(activeNav === 'Claude Code' ? { flags: ['current=page'] } : {}), bbox: { x: 10, y: 20, width: 160, height: 28 } },
+                { kind: 'interactive', role: 'button', ref: '@e2', name: 'Plugins', bbox: { x: 10, y: 60, width: 160, height: 28 } },
+              ],
+        },
+        {
+          kind: 'landmark',
+          role: 'main',
+          bbox: { x: 200, y: 0, width: 800, height: 650 },
+          children: [
+            { kind: 'heading', role: 'heading', level: 1, text: heading, bbox: { x: 220, y: 20, width: 240, height: 32 } },
+            { kind: 'interactive', role: 'button', ref: '@e3', name: 'Save', bbox: { x: 220, y: 80, width: 100, height: 32 } },
+          ],
+        },
+      ],
+      elements: [
+        {
+          ref: '@e1',
+          role: 'button',
+          tag: 'button',
+          name: subHeader ? '返回' : 'Claude Code',
+          states: { inViewport: true, ...(!subHeader && activeNav === 'Claude Code' ? { current: 'page' } : {}) },
+          bbox: { x: 10, y: 20, width: 160, height: 28 },
+          locator: { role: 'button', name: subHeader ? '返回' : 'Claude Code' },
+        },
+        {
+          ref: '@e2',
+          role: 'button',
+          tag: 'button',
+          name: subHeader ? activeNav : 'Plugins',
+          states: { inViewport: true, ...(subHeader ? { current: 'page' } : {}) },
+          bbox: { x: 10, y: 60, width: 160, height: 28 },
+          locator: { role: 'button', name: subHeader ? activeNav : 'Plugins' },
+        },
+        {
+          ref: '@e3',
+          role: 'button',
+          tag: 'button',
+          name: 'Save',
+          states: { inViewport: true },
+          bbox: { x: 220, y: 80, width: 100, height: 32 },
+          locator: { role: 'button', name: 'Save' },
+        },
+      ],
+      scrollables: [],
+      layoutIssues: [],
+      stats: { totalInteractive: 3, visibleInteractive: 3, totalNodes: 6 },
+    });
+
+    try {
+      const started = await liveServer.start();
+      ({ detach } = liveServer.attachSession(targetSession));
+
+      const claudeSnap = makeSpaSnap('Claude Code', 'Claude Code');
+      targetSession.emitLiveEvent({
+        type: 'snapshot:captured',
+        snapshot: claudeSnap,
+        formatted: formatSemanticSnapshot(claudeSnap),
+        surface: { surfaceId: 'main', kind: 'web', title: 'CC Switch', url: claudeSnap.url },
+        agent: targetSession.getLiveAgentMeta('agent'),
+        seq: 1,
+        timestamp: Date.now(),
+      });
+
+      // Transient loading snapshot must not create a bogus "加载中..." page
+      const loadingSnap: RawUiSnapshot = {
+        ...claudeSnap,
+        tree: [{ kind: 'landmark', role: 'main', children: [{ kind: 'alert', role: 'status', text: '加载中...' }] }],
+        elements: [],
+        stats: { totalInteractive: 0, visibleInteractive: 0, totalNodes: 2 },
+      };
+      targetSession.emitLiveEvent({
+        type: 'snapshot:captured',
+        snapshot: loadingSnap,
+        formatted: formatSemanticSnapshot(loadingSnap),
+        surface: { surfaceId: 'main', kind: 'web', title: 'CC Switch', url: loadingSnap.url },
+        agent: targetSession.getLiveAgentMeta('agent'),
+        seq: 2,
+        timestamp: Date.now(),
+      });
+
+      const settingsSnap = makeSpaSnap('General', 'General', true);
+      targetSession.emitLiveEvent({
+        type: 'action:end',
+        action: 'click',
+        ref: '@e3',
+        target: 'button "Save"',
+        ok: true,
+        bbox: settingsSnap.elements[2].bbox,
+        center: { x: 270, y: 96 },
+        diff: {
+          addedElements: [],
+          removedElements: [],
+          changedElements: [],
+          newAlerts: [],
+          newDialogs: [],
+          closedDialogs: [],
+          hasChanges: true,
+        },
+        diffText: '+ saved',
+        newIpc: [{ id: 1, cmd: 'save_settings', transport: 'tauri', status: 'ok', timestamp: Date.now() }],
+        newErrors: [],
+        snapshot: settingsSnap,
+        formatted: formatSemanticSnapshot(settingsSnap),
+        agent: targetSession.getLiveAgentMeta('actuator'),
+        surface: { surfaceId: 'main', kind: 'web', title: 'CC Switch', url: settingsSnap.url },
+        timestamp: Date.now(),
+      });
+
+      targetSession.emitLiveEvent({
+        type: 'audit:ux',
+        report: {
+          auditedAt: Date.now(),
+          viewport: { width: 1000, height: 650, devicePixelRatio: 1 },
+          detectedTheme: 'light',
+          score: 76,
+          issueCounts: {},
+          issues: [],
+          typography: { fontFamilies: [], fontSizes: [], headingHierarchy: [], headingIssues: [] },
+          summary: {
+            totalInteractive: 3,
+            unlabeledInteractive: 0,
+            lowContrastCount: 0,
+            overlapCount: 0,
+            truncatedCount: 0,
+            smallTargetCount: 0,
+            misalignedCount: 0,
+            horizontalOverflow: false,
+          },
+        },
+        surface: { surfaceId: 'main', kind: 'web', title: 'CC Switch', url: settingsSnap.url },
+        agent: targetSession.getLiveAgentMeta('auditor'),
+        timestamp: Date.now(),
+      });
+
+      const pagesRes = await fetch(`${started.url}/api/pages`);
+      expect(pagesRes.status).toBe(200);
+      const pagesData = (await pagesRes.json()) as {
+        pages: Array<{ pageKey: string; title: string; actionCount: number; ipcCount: number; uxScore?: number; lastFrameIndex: number }>;
+        unvisitedNavItems: Array<{ name: string; visited: boolean }>;
+      };
+
+      expect(pagesData.pages.map((p) => p.title)).toEqual(['Claude Code', '设置 > General']);
+      expect(pagesData.pages[1].actionCount).toBe(1);
+      expect(pagesData.pages[1].ipcCount).toBe(1);
+      expect(pagesData.pages[1].uxScore).toBe(76);
+      expect(pagesData.pages[0].lastFrameIndex).toBe(0);
+      expect(pagesData.unvisitedNavItems.map((u) => u.name)).toContain('Plugins');
+
+      const healthRes = await fetch(`${started.url}/health`);
+      const healthJson = (await healthRes.json()) as { pages: number; version: string };
+      expect(healthJson.pages).toBe(2);
+      expect(healthJson.version).toBeTruthy();
+
+      const replayRes = await fetch(`${started.url}/api/replay.json`);
+      const replayJson = (await replayRes.json()) as { pages: unknown[] };
+      expect(replayJson.pages).toHaveLength(2);
+
+      if (await findChromiumBinary()) {
+        const browserVerifier = new SessionManager();
+        try {
+          await browserVerifier.launch({ targetKind: 'web', url: started.url, headless: true });
+          const waitPages = await browserVerifier.waitFor({
+            type: 'element_visible',
+            locator: { css: '#pages-pane .page-item[data-page-key]' },
+            timeoutMs: 5000,
+          });
+          expect(waitPages.satisfied).toBe(true);
+
+          const visitedBtns = await browserVerifier.queryElements({ css: '#pages-pane .page-item[data-page-key]' });
+          expect(visitedBtns.total).toBe(2);
+
+          const unvisitedCards = await browserVerifier.queryElements({ css: '#pages-pane .page-item.unvisited' });
+          expect(unvisitedCards.total).toBeGreaterThanOrEqual(1);
+
+          // Click first page ("Claude Code") to jump to its historical frame
+          const clickRes = await browserVerifier.act({
+            action: 'click',
+            locator: { css: '#pages-pane .page-item[data-page-key]', index: 0 },
+          });
+          expect(clickRes.ok).toBe(true);
+
+          const diag = await browserVerifier.getDiagnostics({ includeLogs: false });
+          const jsErrors = diag.consoleLogs.filter((l) => l.level === 'error' || l.level === 'exception');
+          expect(jsErrors).toEqual([]);
+        } finally {
+          await browserVerifier.close(true).catch(() => {});
+        }
+      }
+    } finally {
+      detach();
+      await targetSession.close(false).catch(() => {});
+      await liveServer.close();
+    }
+  }, 30_000);
 });

@@ -2,14 +2,18 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { SessionManager } from '../session/session-manager.js';
+import { PUSHME_VERSION } from '../version.js';
 import { renderLiveViewerHtml } from './live-ui.js';
+import { extractLogicalPageInfo, normalizePageSegment } from './page-tracker.js';
 import { renderLiveReplayHtml, writeLiveReplayHtml } from './replay-export.js';
 import type {
   LiveAgentMeta,
   LiveCursorPoint,
+  LiveDiscoveredNavItem,
   LiveEvent,
   LiveHydratedState,
   LiveIngestMessage,
+  LivePageCoverageEntry,
   LiveServerOptions,
   LiveSurfaceMeta,
   LiveSurfaceState,
@@ -17,6 +21,7 @@ import type {
   LiveTimelineFrame,
   LiveViewerServerMessage,
 } from './types.js';
+import type { ConsoleLogEntry, IpcTraceEntry, RawUiSnapshot } from '../types.js';
 
 const ROLE_COLORS: Record<string, string> = {
   actuator: '#a855f7',
@@ -70,6 +75,9 @@ export class PushmeLiveServer {
   private cursors = new Map<string, LiveCursorPoint>();
   private surfaces = new Map<string, LiveSurfaceState>();
   private timeline: LiveTimelineFrame[] = [];
+  private pages = new Map<string, LivePageCoverageEntry>();
+  private discoveredNav = new Map<string, LiveDiscoveredNavItem>();
+  private currentPageBySurface = new Map<string, { pageKey: string; title: string }>();
   private attachedCleanups = new Set<() => void>();
 
   constructor(options: LiveServerOptions = {}) {
@@ -252,15 +260,26 @@ export class PushmeLiveServer {
       res.end(
         JSON.stringify({
           ok: true,
+          version: PUSHME_VERSION,
           url: this.url,
           ingestUrl: this.ingestUrl,
           clients: this.viewerClients.size,
           ingestClients: this.ingestClients.size,
           agents: this.agents.size,
           surfaces: this.surfaces.size,
+          pages: this.pages.size,
           timelineLength: this.timeline.length,
         })
       );
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl.pathname === '/api/pages') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify(this.buildPagesSnapshot()));
       return;
     }
 
@@ -383,14 +402,16 @@ export class PushmeLiveServer {
     let cursor: LiveCursorPoint | undefined;
     let flowStepPatch: LiveTimelineFrame['flowStep'] | undefined;
     let surfaceSwitchPatch: LiveSurfaceSwitchPayload | undefined;
+    const frameSeq = ++this.seq;
 
     if (event.type === 'snapshot:captured') {
       surf.snapshot = event.snapshot;
       surf.formatted = event.formatted;
       surf.diff = event.diff;
       surf.updatedAt = event.timestamp;
+      const pageRef = this.recordSnapshotPage(surfaceKey, event.snapshot, frameSeq, event.timestamp);
       frame = {
-        seq: ++this.seq,
+        seq: frameSeq,
         timestamp: event.timestamp,
         kind: 'snapshot',
         summary: `Snapshot ${event.surface.title || event.surface.surfaceId} (${event.snapshot.stats.totalInteractive} controls)`,
@@ -400,6 +421,8 @@ export class PushmeLiveServer {
         snapshot: event.snapshot,
         formatted: event.formatted,
         diff: event.diff,
+        pageKey: pageRef?.pageKey,
+        pageTitle: pageRef?.title,
       };
     } else if (event.type === 'action:start') {
       const x = event.center?.x ?? (event.bbox ? Math.round(event.bbox.x + event.bbox.width / 2) : 0);
@@ -428,8 +451,9 @@ export class PushmeLiveServer {
       };
       this.applyContention(surfaceKey, cursor);
       this.cursors.set(`${cursor.agentId}:${cursor.role}`, cursor);
+      const curPage = this.currentPageBySurface.get(surfaceKey);
       frame = {
-        seq: ++this.seq,
+        seq: frameSeq,
         timestamp: event.timestamp,
         kind: 'action:start',
         summary: `${event.action} ${event.target ?? event.ref ?? ''}`.trim(),
@@ -437,6 +461,8 @@ export class PushmeLiveServer {
         agent: normalizedAgent,
         surface: event.surface,
         cursor,
+        pageKey: curPage?.pageKey,
+        pageTitle: curPage?.title,
       };
     } else if (event.type === 'action:end') {
       surf.snapshot = event.snapshot;
@@ -477,11 +503,19 @@ export class PushmeLiveServer {
       };
       this.applyContention(surfaceKey, cursor);
       this.cursors.set(`${cursor.agentId}:${cursor.role}`, cursor);
+      const summaryText = `${event.ok ? '✓' : '✗'} ${event.action} ${event.target ?? event.ref ?? ''}`.trim();
+      const pageRef = this.recordSnapshotPage(surfaceKey, event.snapshot, frameSeq, event.timestamp, {
+        isActionEnd: true,
+        actionSummary: summaryText,
+        newIpc: event.newIpc,
+        newErrors: event.newErrors,
+        ok: event.ok,
+      });
       frame = {
-        seq: ++this.seq,
+        seq: frameSeq,
         timestamp: event.timestamp,
         kind: 'action:end',
-        summary: `${event.ok ? '✓' : '✗'} ${event.action} ${event.target ?? event.ref ?? ''}`.trim(),
+        summary: summaryText,
         surfaceKey,
         agent: normalizedAgent,
         surface: event.surface,
@@ -492,6 +526,8 @@ export class PushmeLiveServer {
         cursor,
         newIpc: event.newIpc,
         newErrors: event.newErrors,
+        pageKey: pageRef?.pageKey,
+        pageTitle: pageRef?.title,
         ok: event.ok,
         error: event.error,
       };
@@ -516,8 +552,9 @@ export class PushmeLiveServer {
       };
       this.applyContention(surfaceKey, cursor);
       this.cursors.set(`${cursor.agentId}:${cursor.role}`, cursor);
+      const curPage = this.currentPageBySurface.get(surfaceKey);
       frame = {
-        seq: ++this.seq,
+        seq: frameSeq,
         timestamp: event.timestamp,
         kind: 'cursor',
         summary: `[${event.role}] ${event.label ?? event.ref ?? ''}`.trim(),
@@ -525,17 +562,22 @@ export class PushmeLiveServer {
         agent: normalizedAgent,
         surface: event.surface,
         cursor,
+        pageKey: curPage?.pageKey,
+        pageTitle: curPage?.title,
       };
     } else if (event.type === 'surface:switch') {
       surfaceSwitchPatch = event;
+      const curPage = this.currentPageBySurface.get(surfaceKey);
       frame = {
-        seq: ++this.seq,
+        seq: frameSeq,
         timestamp: event.timestamp,
         kind: 'surface:switch',
         summary: `Switch surface → [${event.toSurface.kind}] ${event.toSurface.title}`,
         surfaceKey,
         agent: normalizedAgent,
         surface: event.toSurface,
+        pageKey: curPage?.pageKey,
+        pageTitle: curPage?.title,
       };
     } else if (event.type === 'flow:step') {
       flowStepPatch = {
@@ -548,8 +590,9 @@ export class PushmeLiveServer {
         durationMs: event.durationMs,
         error: event.error,
       };
+      const curPage = this.currentPageBySurface.get(surfaceKey);
       frame = {
-        seq: ++this.seq,
+        seq: frameSeq,
         timestamp: event.timestamp,
         kind: 'flow:step',
         summary: `Step ${event.stepIndex}/${event.totalSteps} [${event.status}] ${event.name}`,
@@ -557,14 +600,26 @@ export class PushmeLiveServer {
         agent: normalizedAgent,
         surface: event.surface,
         flowStep: flowStepPatch,
+        pageKey: curPage?.pageKey,
+        pageTitle: curPage?.title,
         ok: event.status !== 'failed',
         error: event.error,
       };
     } else if (event.type === 'audit:ux') {
       surf.uxReport = event.report;
       surf.updatedAt = event.timestamp;
+      const curPage = this.currentPageBySurface.get(surfaceKey);
+      if (curPage) {
+        const entry = this.pages.get(curPage.pageKey);
+        if (entry) {
+          entry.uxScore = event.report.score;
+          entry.layoutIssueCount = event.report.issues.length;
+          entry.lastSeq = frameSeq;
+          entry.lastSeenAt = event.timestamp;
+        }
+      }
       frame = {
-        seq: ++this.seq,
+        seq: frameSeq,
         timestamp: event.timestamp,
         kind: 'audit:ux',
         summary: `UX Audit: ${event.report.score}/100 (${event.report.issues.length} issues)`,
@@ -572,15 +627,21 @@ export class PushmeLiveServer {
         agent: normalizedAgent,
         surface: event.surface,
         uxReport: event.report,
+        pageKey: curPage?.pageKey,
+        pageTitle: curPage?.title,
       };
     }
 
-    if (!frame) return;
+    if (!frame) {
+      this.seq--;
+      return;
+    }
     this.timeline.push(frame);
     if (this.timeline.length > this.maxTimelineFrames) {
       this.timeline.shift();
     }
 
+    const { pages, unvisitedNavItems } = this.buildPagesSnapshot();
     this.broadcast({
       type: 'frame',
       frame,
@@ -591,8 +652,146 @@ export class PushmeLiveServer {
         agent: normalizedAgent,
         flowStep: event.type === 'flow:step' ? event : undefined,
         surfaceSwitch: surfaceSwitchPatch,
+        pages,
+        unvisitedNavItems,
       },
     });
+  }
+
+  private recordSnapshotPage(
+    surfaceKey: string,
+    snapshot: RawUiSnapshot,
+    frameSeq: number,
+    timestamp: number,
+    opts?: {
+      isActionEnd?: boolean;
+      actionSummary?: string;
+      newIpc?: IpcTraceEntry[];
+      newErrors?: ConsoleLogEntry[];
+      ok?: boolean;
+    }
+  ): { pageKey: string; title: string } | null {
+    const info = extractLogicalPageInfo(snapshot);
+    if (info.isLoading) {
+      return null;
+    }
+
+    const prevPage = this.currentPageBySurface.get(surfaceKey);
+    let entry = this.pages.get(info.pageKey);
+    const ipcDelta = opts?.newIpc?.length ?? 0;
+    const errDelta =
+      (opts?.newErrors?.length ?? 0) +
+      (opts?.ok === false ? 1 : 0) +
+      (opts?.newIpc?.filter((t) => t.status === 'error').length ?? 0);
+
+    if (!entry) {
+      entry = {
+        pageKey: info.pageKey,
+        title: info.title,
+        segments: info.segments,
+        depth: info.depth,
+        route: info.route,
+        surfaceKey,
+        firstSeq: frameSeq,
+        lastSeq: frameSeq,
+        firstFrameIndex: -1,
+        lastFrameIndex: -1,
+        visitCount: 1,
+        actionCount: opts?.isActionEnd ? 1 : 0,
+        interactiveCount: snapshot.stats.totalInteractive,
+        ipcCount: ipcDelta,
+        errorCount: errDelta,
+        layoutIssueCount: snapshot.layoutIssues.length,
+        lastAction: opts?.actionSummary,
+        firstSeenAt: timestamp,
+        lastSeenAt: timestamp,
+      };
+      this.pages.set(info.pageKey, entry);
+    } else {
+      if (prevPage?.pageKey !== info.pageKey) {
+        entry.visitCount += 1;
+      }
+      if (info.title.length >= entry.title.length) {
+        entry.title = info.title;
+        entry.segments = info.segments;
+      }
+      entry.surfaceKey = surfaceKey;
+      entry.lastSeq = frameSeq;
+      entry.lastSeenAt = timestamp;
+      entry.interactiveCount = snapshot.stats.totalInteractive;
+      entry.layoutIssueCount = snapshot.layoutIssues.length;
+      if (opts?.isActionEnd) {
+        entry.actionCount += 1;
+        entry.ipcCount += ipcDelta;
+        entry.errorCount += errDelta;
+        if (opts.actionSummary) entry.lastAction = opts.actionSummary;
+      }
+    }
+
+    this.currentPageBySurface.set(surfaceKey, { pageKey: entry.pageKey, title: entry.title });
+
+    for (const item of info.discoveredNavItems) {
+      const parentNorm = item.parentTitle ? normalizePageSegment(item.parentTitle) : '';
+      const navKey = `${item.kind}::${parentNorm}::${item.normalizedName}`;
+      if (!this.discoveredNav.has(navKey)) {
+        this.discoveredNav.set(navKey, {
+          name: item.name,
+          kind: item.kind,
+          ...(item.parentTitle ? { parentTitle: item.parentTitle } : {}),
+          visited: false,
+        });
+      }
+    }
+
+    for (const navItem of this.discoveredNav.values()) {
+      const itemNorm = normalizePageSegment(navItem.name);
+      const parentNorm = navItem.parentTitle ? normalizePageSegment(navItem.parentTitle) : undefined;
+      let matched: LivePageCoverageEntry | undefined;
+      for (const p of this.pages.values()) {
+        const segNorms = p.segments.map(normalizePageSegment);
+        const hasItem = segNorms.includes(itemNorm);
+        if (!hasItem) continue;
+        if (parentNorm && !segNorms.includes(parentNorm)) continue;
+        matched = p;
+        break;
+      }
+      navItem.visited = Boolean(matched);
+      navItem.pageKey = matched?.pageKey;
+    }
+
+    return { pageKey: entry.pageKey, title: entry.title };
+  }
+
+  private buildPagesSnapshot(): {
+    pages: LivePageCoverageEntry[];
+    unvisitedNavItems: LiveDiscoveredNavItem[];
+  } {
+    const pages = [...this.pages.values()]
+      .sort((a, b) => a.firstSeq - b.firstSeq)
+      .map((entry) => {
+        let firstFrameIndex = -1;
+        let lastFrameIndex = -1;
+        let lastSnapshotIndex = -1;
+        for (let i = 0; i < this.timeline.length; i++) {
+          const f = this.timeline[i];
+          if (f.pageKey === entry.pageKey) {
+            if (firstFrameIndex === -1) firstFrameIndex = i;
+            lastFrameIndex = i;
+            if (f.snapshot) lastSnapshotIndex = i;
+          }
+        }
+        return {
+          ...entry,
+          firstFrameIndex,
+          lastFrameIndex: lastSnapshotIndex >= 0 ? lastSnapshotIndex : lastFrameIndex,
+        };
+      });
+
+    const unvisitedNavItems = [...this.discoveredNav.values()]
+      .filter((item) => !item.visited)
+      .map((item) => ({ ...item }));
+
+    return { pages, unvisitedNavItems };
   }
 
   private ensureSurfaceState(surfaceKey: string, surface: LiveSurfaceMeta, timestamp: number): LiveSurfaceState {
@@ -618,6 +817,7 @@ export class PushmeLiveServer {
     for (const [k, v] of this.surfaces.entries()) surfacesObj[k] = v;
     const cursorsObj: Record<string, LiveCursorPoint> = {};
     for (const [k, v] of this.cursors.entries()) cursorsObj[k] = v;
+    const { pages, unvisitedNavItems } = this.buildPagesSnapshot();
     return {
       mode,
       exportedAt: mode === 'replay' ? new Date().toISOString() : undefined,
@@ -627,6 +827,8 @@ export class PushmeLiveServer {
       cursors: cursorsObj,
       surfaces: surfacesObj,
       timeline: [...this.timeline],
+      pages,
+      unvisitedNavItems,
     };
   }
 

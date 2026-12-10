@@ -50,8 +50,13 @@ export const PUSHME_MCP_INSTRUCTIONS = [
   '   - Web: app_launch({ targetKind: "web", url: "http://localhost:3000" })',
   '   - Electron: app_launch({ targetKind: "electron", cwd: "<repo>", command: "npx electron ." })',
   '   - Native window: app_connect({ targetKind: "native", titleIncludes: "<title>" })',
-  '5. Core loop: app_launch (returns initial @e1..@eN snapshot) -> app_explore or ui_act -> ui_ux_audit / ui_diagnostics -> app_close({ terminateApp: true }).',
-  '6. Live Viewer & Replay: enabled by default at http://127.0.0.1:19888 (check app_status.liveUrl). Avoid ui_screenshot unless visually verifying pixels.',
+  '5. Live Viewer & Replay: enabled by default at http://127.0.0.1:19888 (check app_status.liveUrl) with a Tested Pages coverage panel. Avoid ui_screenshot unless visually verifying pixels.',
+  '',
+  'DEEP COVERAGE & REPORTING RULE (fast launch != shallow test):',
+  '1. After launching & dismissing any onboarding modal, run app_explore({ maxViews: 25, maxDepth: 2 }) to traverse top-level groups, sub-navs, tabs, and safe dialogs.',
+  '2. Check "Unvisited / Remaining Candidates" returned by app_explore; manually visit any remaining core functional modules, Level-2 sub-pages/tabs, and execute at least 1-2 sandbox-safe form/toggle round-trips (fill -> submit -> verify -> cleanup, not just cancel).',
+  '3. Run ui_ux_audit on 3-4 distinct core pages (plus settings) and ui_diagnostics before app_close({ terminateApp: true }).',
+  '4. Final test report MUST include a Markdown Page Coverage Matrix (Page Path | Depth | Verified Flows | UX Score | Issues), list unvisited nav entries, and share the Live Viewer Tested Pages URL.',
 ].join('\n');
 
 export function createPushmeMcpServer(session = new SessionManager()): {
@@ -722,28 +727,79 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     }
   );
 
-  // 17. app_explore (Autonomous Project Explorer)
+  // 17. app_explore (Autonomous Multi-Level Project Explorer)
   server.registerTool(
     'app_explore',
     {
       description:
-        'Autonomously analyze and safely explore the connected Web, Electron, or Tauri app without manual view lists: discovers navigable views, records triggered IPC/HTTP calls, checks layout/errors, and synthesizes a ready-to-run YAML smoke test.',
+        'Autonomously explore the connected Web, Electron, or Tauri app across multiple levels (balanced top-level groups, dynamic sub-navigation, in-page tabs, and safe dialogs): filters nav noise, deduplicates views, checks layout/errors, reports unvisited candidates, and synthesizes a smoke YAML.',
       inputSchema: {
         projectRoot: z.string().optional().describe('Optional source root for i18n + command context'),
-        maxViews: z.number().int().min(1).max(30).optional().default(12),
+        maxViews: z.number().int().min(1).max(60).optional().default(20),
+        maxDepth: z
+          .number()
+          .int()
+          .min(1)
+          .max(3)
+          .optional()
+          .default(2)
+          .describe('Traversal depth: 1=top-level only, 2=top + sub-nav/tabs/dialogs (default), 3=deeper'),
         settleMs: z.number().int().min(100).max(5000).optional().default(700),
         allowDestructive: z.boolean().optional().default(false),
+        includeDialogs: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe('Probe safe modal/drawer open+close triggers (default: true)'),
+        maxPerGroup: z
+          .number()
+          .int()
+          .min(1)
+          .max(30)
+          .optional()
+          .default(6)
+          .describe('First-pass cap per sidebar section so large lists do not starve other modules'),
+        auditUx: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe('Run ui_ux_audit automatically on each newly discovered view'),
       },
     },
     async (args) => {
       try {
         const rep = await exploreApp(session, args);
+        const cov = rep.coverage;
+        const header = cov
+          ? `Explored ${cov.visitedViews} unique view(s) (depth<=${cov.maxDepthReached}, nav coverage=${cov.visitedNavCount}/${cov.discoveredNavCount}, errors=${cov.totalErrors}) in ${rep.durationMs}ms:`
+          : `Explored ${rep.discoveredViews.length} view(s) in ${rep.durationMs}ms:`;
+
+        const viewLines = rep.discoveredViews.map((v) => {
+          const indent = '  '.repeat(Math.min(3, v.depth ?? 0));
+          const display = v.path || v.name;
+          const extras = [
+            `${v.interactiveCount} interactive`,
+            `layoutIssues=${v.layoutIssueCount}`,
+            `ipcs=${v.ipcCommands.length}`,
+            ...(v.errorCount ? [`errors=${v.errorCount}`] : []),
+            ...(v.uxScore !== undefined ? [`ux=${v.uxScore}`] : []),
+          ].join(', ');
+          return `${indent}- **${display}** (${extras})`;
+        });
+
+        const unvisitedLines: string[] = [];
+        if (rep.unvisitedCandidates && rep.unvisitedCandidates.length > 0) {
+          unvisitedLines.push('', `### Unvisited / Remaining Candidates (${rep.unvisitedCandidates.length})`);
+          for (const u of rep.unvisitedCandidates) {
+            const label = u.parentView ? `${u.parentView} > ${u.name}` : u.name;
+            unvisitedLines.push(`- [${u.kind}] **${label}** (${u.reason})`);
+          }
+        }
+
         const lines = [
-          `Explored ${rep.discoveredViews.length} view(s) in ${rep.durationMs}ms:`,
-          ...rep.discoveredViews.map(
-            (v) =>
-              `- **${v.name}** (${v.interactiveCount} interactive, layoutIssues=${v.layoutIssueCount}, ipcs=${v.ipcCommands.length})`
-          ),
+          header,
+          ...viewLines,
+          ...unvisitedLines,
           '',
           '### Generated Smoke Workflow (YAML)',
           '```yaml',

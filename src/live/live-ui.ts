@@ -206,12 +206,119 @@ html, body {
   display: grid;
   grid-template-columns: minmax(360px, 1.25fr) minmax(340px, 1fr);
 }
+.split.with-pages {
+  grid-template-columns: 255px minmax(340px, 1.25fr) minmax(300px, 1fr);
+}
 .pane {
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
 }
+.pane-pages {
+  border-right: 1px solid var(--border);
+  background: #0a1020;
+}
+.pages-filter-wrap {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+.pages-filter {
+  width: 100%;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-family: var(--mono);
+  outline: none;
+}
+.pages-filter:focus { border-color: var(--accent); }
+.pages-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.pages-section-title {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  color: var(--muted);
+  padding: 6px 6px 2px;
+  font-family: var(--mono);
+  display: flex;
+  justify-content: space-between;
+}
+.page-item {
+  text-align: left;
+  width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 120ms, background 120ms;
+}
+.page-item:hover { border-color: #3d548c; background: var(--panel-2); }
+.page-item.active {
+  border-color: var(--accent);
+  background: rgba(96, 165, 250, 0.14);
+}
+.page-item.unvisited {
+  cursor: default;
+  opacity: 0.68;
+  background: rgba(15, 22, 41, 0.5);
+  border-style: dashed;
+}
+.page-item.unvisited:hover {
+  border-color: var(--border);
+  background: rgba(15, 22, 41, 0.5);
+}
+.page-item-title {
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  word-break: break-word;
+  line-height: 1.3;
+}
+.page-item-depth {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+.page-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+.page-badge {
+  font-family: var(--mono);
+  font-size: 9px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.page-badge.ux-good { background: rgba(34, 197, 94, 0.16); color: var(--ok); border-color: rgba(34, 197, 94, 0.35); }
+.page-badge.ux-warn { background: rgba(245, 158, 11, 0.16); color: var(--warn); border-color: rgba(245, 158, 11, 0.35); }
+.page-badge.ux-bad { background: rgba(239, 68, 68, 0.16); color: var(--fail); border-color: rgba(239, 68, 68, 0.35); }
+.page-badge.err { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); }
+.page-badge.warn { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border-color: rgba(245, 158, 11, 0.4); }
 .pane-left { border-right: 1px solid var(--border); background: #070b15; }
 .pane-right { background: var(--panel); }
 .pane-header {
@@ -599,6 +706,7 @@ html, body {
 }
 .t-marker:hover { opacity: 1; }
 .t-marker.active { outline: 1px solid #f8fafc; opacity: 1; }
+.t-marker.page-match { box-shadow: 0 -2px 0 0 #60a5fa inset; opacity: 0.96; }
 .t-marker.snapshot { background: #3b82f6; }
 .t-marker.ok { background: #22c55e; }
 .t-marker.fail { background: #ef4444; }
@@ -722,6 +830,7 @@ html, body {
       <span id="agents-pill" class="pill">0 agents</span>
     </div>
     <div class="controls">
+      <button id="btn-pages" class="btn active" title="Toggle Tested Pages Coverage Panel">Pages (0)</button>
       <button id="btn-grid" class="btn" title="Toggle Single / Swarm Grid View">Grid</button>
       <button id="btn-issues" class="btn active" title="Toggle Layout Issue Overlays">Issues</button>
       <button id="btn-leader" class="btn active" title="Toggle Character-to-Spatial Leader Line">Leader Line</button>
@@ -735,7 +844,20 @@ html, body {
   <div class="main-wrap">
     <div id="surface-strip" class="surface-strip"></div>
 
-    <div id="split-view" class="split">
+    <div id="split-view" class="split with-pages">
+      <aside id="pages-pane" class="pane pane-pages">
+        <div class="pane-header">
+          <div class="title">Tested Pages</div>
+          <span id="pages-stats" class="pill">0</span>
+        </div>
+        <div class="pages-filter-wrap">
+          <input id="pages-filter" class="pages-filter" type="search" placeholder="Filter pages…" />
+        </div>
+        <div id="pages-list" class="pages-list">
+          <div style="color:var(--muted);font-size:11px;padding:8px">No tested pages yet.</div>
+        </div>
+      </aside>
+
       <section class="pane pane-left">
         <div class="pane-header">
           <div class="title">Semantic Spatial Canvas <span id="vp-label" style="color:var(--muted);font-weight:400;font-family:var(--mono)"></span></div>
@@ -823,6 +945,10 @@ html, body {
     showIssues: true,
     showLeader: true,
     gridMode: false,
+    showPages: true,
+    pageFilter: '',
+    pages: [],
+    unvisitedNavItems: [],
     diagTab: 'ipc',
     diagOpen: false,
     hoverRef: null,
@@ -843,6 +969,10 @@ html, body {
     agentsPill: document.getElementById('agents-pill'),
     surfaceStrip: document.getElementById('surface-strip'),
     splitView: document.getElementById('split-view'),
+    pagesPane: document.getElementById('pages-pane'),
+    pagesStats: document.getElementById('pages-stats'),
+    pagesFilter: document.getElementById('pages-filter'),
+    pagesList: document.getElementById('pages-list'),
     gridView: document.getElementById('grid-view'),
     canvasViewport: document.getElementById('canvas-viewport'),
     stageEmpty: document.getElementById('stage-empty'),
@@ -856,6 +986,7 @@ html, body {
     treeScroll: document.getElementById('tree-scroll'),
     flowPill: document.getElementById('flow-pill'),
     inspectorBar: document.getElementById('inspector-bar'),
+    btnPages: document.getElementById('btn-pages'),
     btnGrid: document.getElementById('btn-grid'),
     btnIssues: document.getElementById('btn-issues'),
     btnLeader: document.getElementById('btn-leader'),
@@ -920,6 +1051,48 @@ html, body {
     cursorAnims.clear();
   }
 
+  function derivePagesFromTimeline(timeline) {
+    const map = new Map();
+    for (let i = 0; i < timeline.length; i++) {
+      const f = timeline[i];
+      const key = f.pageKey || (f.snapshot && f.snapshot.route) || f.surfaceKey;
+      const title = f.pageTitle || (f.snapshot && (f.snapshot.route || f.snapshot.title)) || (f.surface && f.surface.title) || key;
+      if (!key) continue;
+      let entry = map.get(key);
+      if (!entry) {
+        entry = {
+          pageKey: key,
+          title,
+          segments: String(title).split(' > '),
+          depth: Math.max(0, String(title).split(' > ').length - 1),
+          route: (f.snapshot && f.snapshot.route) || '/',
+          surfaceKey: f.surfaceKey,
+          firstSeq: f.seq,
+          lastSeq: f.seq,
+          firstFrameIndex: i,
+          lastFrameIndex: i,
+          visitCount: 1,
+          actionCount: f.kind === 'action:end' ? 1 : 0,
+          interactiveCount: (f.snapshot && f.snapshot.stats && f.snapshot.stats.totalInteractive) || 0,
+          ipcCount: (f.newIpc && f.newIpc.length) || 0,
+          errorCount: (f.ok === false ? 1 : 0) + ((f.newErrors && f.newErrors.length) || 0),
+          layoutIssueCount: (f.snapshot && f.snapshot.layoutIssues && f.snapshot.layoutIssues.length) || 0,
+          uxScore: f.uxReport ? f.uxReport.score : undefined
+        };
+        map.set(key, entry);
+      } else {
+        entry.lastSeq = f.seq;
+        if (f.snapshot || entry.lastFrameIndex < 0) entry.lastFrameIndex = i;
+        if (f.kind === 'action:end') entry.actionCount++;
+        if (f.newIpc && f.newIpc.length) entry.ipcCount += f.newIpc.length;
+        if (f.ok === false) entry.errorCount++;
+        if (f.newErrors && f.newErrors.length) entry.errorCount += f.newErrors.length;
+        if (f.uxReport) entry.uxScore = f.uxReport.score;
+      }
+    }
+    return [...map.values()];
+  }
+
   function hydrate(data, startAtBeginning = false) {
     if (!data) return;
     resetCursorAnims();
@@ -929,6 +1102,8 @@ html, body {
     for (const a of data.agents || []) state.agents[a.agentId] = a;
     state.cursors = data.cursors || {};
     state.timeline = data.timeline || [];
+    state.pages = Array.isArray(data.pages) ? data.pages : derivePagesFromTimeline(state.timeline);
+    state.unvisitedNavItems = Array.isArray(data.unvisitedNavItems) ? data.unvisitedNavItems : [];
     if (startAtBeginning && state.timeline.length > 0) {
       state.autoFollow = false;
       state.viewIndex = 0;
@@ -1050,12 +1225,24 @@ html, body {
     const activeCount = Object.keys(state.agents).length;
     els.agentsPill.textContent = activeCount + (activeCount === 1 ? ' agent' : ' agents');
 
+    const curFrame = (state.viewIndex >= 0 && state.viewIndex < state.timeline.length)
+      ? state.timeline[state.viewIndex]
+      : (state.timeline.length > 0 ? state.timeline[state.timeline.length - 1] : null);
+    const activePageKey = curFrame && curFrame.pageKey ? curFrame.pageKey : null;
+    const activePageObj = activePageKey ? state.pages.find((p) => p.pageKey === activePageKey) : null;
+    const activePageTitle = (curFrame && curFrame.pageTitle) || (activePageObj && activePageObj.title) || '';
+
     const bundle = getActiveSnapshotBundle();
     if (bundle && bundle.surface) {
       els.surfacePill.innerHTML = '<strong>' + escHtml(bundle.surface.kind) + '</strong> ' + escHtml(bundle.surface.title || bundle.surface.surfaceId);
-      if (bundle.snapshot && bundle.snapshot.route) {
+      const routeText = bundle.snapshot && bundle.snapshot.route ? bundle.snapshot.route : '';
+      if (activePageTitle) {
         els.routePill.style.display = 'inline-flex';
-        els.routePill.textContent = bundle.snapshot.route;
+        const showRouteSuffix = routeText && !activePageTitle.includes(routeText);
+        els.routePill.textContent = showRouteSuffix ? (activePageTitle + ' · ' + routeText) : activePageTitle;
+      } else if (routeText) {
+        els.routePill.style.display = 'inline-flex';
+        els.routePill.textContent = routeText;
       } else {
         els.routePill.style.display = 'none';
       }
@@ -1111,6 +1298,11 @@ html, body {
     els.btnLiveTail.classList.toggle('replay-mode', !isLiveTail);
     els.btnLiveTail.textContent = isLiveTail ? 'LIVE' : 'REPLAY';
 
+    const totalNavCount = state.pages.length + state.unvisitedNavItems.length;
+    els.btnPages.textContent = state.unvisitedNavItems.length > 0
+      ? ('Pages (' + state.pages.length + '/' + totalNavCount + ')')
+      : ('Pages (' + state.pages.length + ')');
+
     const markerWindow = state.timeline.slice(-120);
     const markerOffset = state.timeline.length - markerWindow.length;
     els.timelineMarkers.innerHTML = markerWindow.map((f, mi) => {
@@ -1128,7 +1320,9 @@ html, body {
         kindCls = 'switch';
       }
       const actCls = absIdx === state.viewIndex ? ' active' : '';
-      return '<span class="t-marker ' + kindCls + actCls + '" data-tidx="' + absIdx + '" title="' + escHtml(f.summary) + '"></span>';
+      const pageCls = activePageKey && f.pageKey === activePageKey ? ' page-match' : '';
+      const tip = (f.pageTitle ? ('[' + f.pageTitle + '] ') : '') + f.summary;
+      return '<span class="t-marker ' + kindCls + actCls + pageCls + '" data-tidx="' + absIdx + '" title="' + escHtml(tip) + '"></span>';
     }).join('');
     els.timelineMarkers.querySelectorAll('[data-tidx]').forEach((mk) => {
       mk.addEventListener('click', () => {
@@ -1707,8 +1901,108 @@ html, body {
     });
   }
 
+  function renderPagesPanel() {
+    els.splitView.classList.toggle('with-pages', state.showPages);
+    els.pagesPane.style.display = state.showPages ? 'flex' : 'none';
+    if (!state.showPages) return;
+
+    const totalPages = state.pages.length;
+    const unvisited = state.unvisitedNavItems || [];
+    els.pagesStats.textContent = unvisited.length > 0
+      ? (totalPages + ' / ' + (totalPages + unvisited.length))
+      : String(totalPages);
+
+    const filterText = (state.pageFilter || '').trim().toLowerCase();
+    const curFrame = (state.viewIndex >= 0 && state.viewIndex < state.timeline.length)
+      ? state.timeline[state.viewIndex]
+      : null;
+    const activePageKey = curFrame && curFrame.pageKey ? curFrame.pageKey : null;
+
+    const filteredPages = state.pages.filter((p) => {
+      if (!filterText) return true;
+      return String(p.title || '').toLowerCase().includes(filterText) || String(p.route || '').toLowerCase().includes(filterText);
+    });
+
+    const filteredUnvisited = unvisited.filter((u) => {
+      if (!filterText) return true;
+      return String(u.name || '').toLowerCase().includes(filterText) || String(u.parentTitle || '').toLowerCase().includes(filterText);
+    });
+
+    if (filteredPages.length === 0 && filteredUnvisited.length === 0) {
+      els.pagesList.innerHTML = '<div style="color:var(--muted);font-size:11px;padding:8px">No matching pages.</div>';
+      return;
+    }
+
+    let html = '';
+    if (filteredPages.length > 0) {
+      html += '<div class="pages-section-title"><span>Visited</span><span>' + filteredPages.length + '</span></div>';
+      html += filteredPages.map((p) => {
+        const isActive = activePageKey && p.pageKey === activePageKey;
+        const indentPx = Math.min(3, p.depth || 0) * 10;
+        const depthPrefix = (p.depth || 0) > 0 ? '<span class="page-item-depth">└</span>' : '';
+        const badges = [];
+        badges.push('<span class="page-badge">' + (p.actionCount || 0) + ' act · ×' + (p.visitCount || 1) + '</span>');
+        if (p.uxScore !== undefined && p.uxScore !== null) {
+          const uxCls = p.uxScore >= 85 ? 'ux-good' : (p.uxScore >= 70 ? 'ux-warn' : 'ux-bad');
+          badges.push('<span class="page-badge ' + uxCls + '">UX ' + p.uxScore + '</span>');
+        }
+        if ((p.errorCount || 0) > 0) {
+          badges.push('<span class="page-badge err">' + p.errorCount + ' err</span>');
+        } else if ((p.layoutIssueCount || 0) > 0) {
+          badges.push('<span class="page-badge warn">' + p.layoutIssueCount + ' issue</span>');
+        }
+        return '<button class="page-item' + (isActive ? ' active' : '') + '" data-page-key="' + escHtml(p.pageKey) + '" style="margin-left:' + indentPx + 'px;width:calc(100% - ' + indentPx + 'px)" title="' + escHtml(p.title) + '">' +
+          '<div class="page-item-title">' + depthPrefix + '<span>' + escHtml(p.title) + '</span></div>' +
+          '<div class="page-badges">' + badges.join('') + '</div>' +
+        '</button>';
+      }).join('');
+    }
+
+    if (filteredUnvisited.length > 0) {
+      html += '<div class="pages-section-title"><span>Unvisited Nav</span><span>' + filteredUnvisited.length + '</span></div>';
+      html += filteredUnvisited.map((u) => {
+        const display = u.parentTitle ? (u.parentTitle + ' > ' + u.name) : u.name;
+        return '<div class="page-item unvisited" title="Not visited yet (' + escHtml(u.kind) + ')">' +
+          '<div class="page-item-title"><span class="page-item-depth">○</span><span>' + escHtml(display) + '</span></div>' +
+          '<div class="page-badges"><span class="page-badge">' + escHtml(u.kind) + '</span></div>' +
+        '</div>';
+      }).join('');
+    }
+
+    els.pagesList.innerHTML = html;
+    els.pagesList.querySelectorAll('[data-page-key]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.getAttribute('data-page-key');
+        const page = state.pages.find((p) => p.pageKey === key);
+        if (!page) return;
+        const snapIndices = [];
+        const allIndices = [];
+        for (let i = 0; i < state.timeline.length; i++) {
+          if (state.timeline[i].pageKey === key) {
+            allIndices.push(i);
+            if (state.timeline[i].snapshot) snapIndices.push(i);
+          }
+        }
+        const candidates = snapIndices.length > 0 ? snapIndices : allIndices;
+        let targetIdx = page.lastFrameIndex >= 0 && page.lastFrameIndex < state.timeline.length
+          ? page.lastFrameIndex
+          : (candidates.length > 0 ? candidates[candidates.length - 1] : -1);
+        if (candidates.length > 1 && state.viewIndex === targetIdx) {
+          targetIdx = candidates[0];
+        }
+        if (targetIdx >= 0) {
+          stopPlayback();
+          stepReplayTo(targetIdx);
+        } else {
+          showToast('Frame for "' + page.title + '" fell outside timeline buffer');
+        }
+      });
+    });
+  }
+
   function renderAll() {
     renderHeaderAndTabs();
+    renderPagesPanel();
     renderGridView();
     if (!state.gridMode) {
       const bundle = getActiveSnapshotBundle();
@@ -1722,6 +2016,7 @@ html, body {
   }
 
   function syncToggleButtons() {
+    els.btnPages.classList.toggle('active', state.showPages);
     els.btnGrid.classList.toggle('active', state.gridMode);
     els.btnIssues.classList.toggle('active', state.showIssues);
     els.btnLeader.classList.toggle('active', state.showLeader);
@@ -1840,6 +2135,8 @@ html, body {
       if (statePatch.agent) state.agents[statePatch.agent.agentId] = statePatch.agent;
       if (statePatch.surfaceState) state.surfaces[statePatch.surfaceState.surfaceKey] = statePatch.surfaceState;
       if (statePatch.cursor) state.cursors[statePatch.cursor.agentId + ':' + statePatch.cursor.role] = statePatch.cursor;
+      if (Array.isArray(statePatch.pages)) state.pages = statePatch.pages;
+      if (Array.isArray(statePatch.unvisitedNavItems)) state.unvisitedNavItems = statePatch.unvisitedNavItems;
       if (statePatch.flowStep) {
         const fs = statePatch.flowStep;
         state.flowStepText = 'Step ' + fs.stepIndex + '/' + fs.totalSteps + ' [' + fs.status + '] ' + fs.name;
@@ -1868,6 +2165,8 @@ html, body {
     }
   }
 
+  els.btnPages.addEventListener('click', () => { state.showPages = !state.showPages; syncToggleButtons(); renderAll(); });
+  els.pagesFilter.addEventListener('input', () => { state.pageFilter = els.pagesFilter.value || ''; renderPagesPanel(); });
   els.btnGrid.addEventListener('click', () => { state.gridMode = !state.gridMode; syncToggleButtons(); renderAll(); });
   els.btnIssues.addEventListener('click', () => { state.showIssues = !state.showIssues; syncToggleButtons(); renderAll(); });
   els.btnLeader.addEventListener('click', () => { state.showLeader = !state.showLeader; syncToggleButtons(); drawLeaderLine(); });

@@ -206,8 +206,41 @@ export interface LiveTimelineFrame {
   newErrors?: ConsoleLogEntry[];
   flowStep?: Omit<LiveFlowStepPayload, 'type' | 'agent' | 'surface' | 'timestamp'>;
   uxReport?: UxAuditReport;
+  pageKey?: string;
+  pageTitle?: string;
   ok?: boolean;
   error?: string;
+}
+
+export interface LiveDiscoveredNavItem {
+  name: string;
+  kind: 'nav' | 'tab';
+  parentTitle?: string;
+  visited: boolean;
+  pageKey?: string;
+}
+
+export interface LivePageCoverageEntry {
+  pageKey: string;
+  title: string;
+  segments: string[];
+  depth: number;
+  route: string;
+  surfaceKey: string;
+  firstSeq: number;
+  lastSeq: number;
+  firstFrameIndex: number;
+  lastFrameIndex: number;
+  visitCount: number;
+  actionCount: number;
+  interactiveCount: number;
+  ipcCount: number;
+  errorCount: number;
+  layoutIssueCount: number;
+  uxScore?: number;
+  lastAction?: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
 }
 
 export interface LiveSurfaceState {
@@ -232,6 +265,8 @@ export interface LiveHydratedState {
   cursors: Record<string, LiveCursorPoint>;
   surfaces: Record<string, LiveSurfaceState>;
   timeline: LiveTimelineFrame[];
+  pages?: LivePageCoverageEntry[];
+  unvisitedNavItems?: LiveDiscoveredNavItem[];
 }
 
 export interface LiveServerOptions {
@@ -249,6 +284,6 @@ export type LiveIngestMessage =
 
 export type LiveViewerServerMessage =
   | { type: 'init'; state: LiveHydratedState }
-  | { type: 'frame'; frame: LiveTimelineFrame; statePatch: { surfaceState?: LiveSurfaceState; cursor?: LiveCursorPoint; activeSurfaceKey?: string; agent?: LiveAgentMeta; flowStep?: LiveFlowStepPayload; surfaceSwitch?: LiveSurfaceSwitchPayload } }
+  | { type: 'frame'; frame: LiveTimelineFrame; statePatch: { surfaceState?: LiveSurfaceState; cursor?: LiveCursorPoint; activeSurfaceKey?: string; agent?: LiveAgentMeta; flowStep?: LiveFlowStepPayload; surfaceSwitch?: LiveSurfaceSwitchPayload; pages?: LivePageCoverageEntry[]; unvisitedNavItems?: LiveDiscoveredNavItem[] } }
   | { type: 'event'; event: LiveEvent }
   | { type: 'agent:left'; agentId: string; timestamp: number };
