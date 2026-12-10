@@ -24,6 +24,7 @@ export interface LiveHubClientOptions {
   agentLabel?: string;
   color?: string;
   connectTimeoutMs?: number;
+  onDisconnect?: () => void;
 }
 
 export class LiveHubClient {
@@ -95,8 +96,14 @@ export class LiveHubClient {
       });
 
       ws.on('close', () => {
+        const wasConnected = this.connected;
         this.connected = false;
         if (this.ws === ws) this.ws = null;
+        if (!this.closed && wasConnected) {
+          try {
+            this.options.onDisconnect?.();
+          } catch {}
+        }
       });
 
       ws.on('error', (err) => {

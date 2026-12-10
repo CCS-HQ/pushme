@@ -135,88 +135,147 @@ async function setupLiveForSession(
 
   const parsedPort = !liveRaw || liveRaw === 'true' ? 19888 : Number(liveRaw);
   const preferredPort = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 19888;
-  let server: PushmeLiveServer | null = new PushmeLiveServer({
-    port: preferredPort,
-    agentId,
-    agentLabel,
-  });
 
-  if (liveEnabled) {
-    try {
-      const started = await server.start();
-      console.error(`[pushme-live] Zero-screenshot live viewer ready at ${started.url}`);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code === 'EADDRINUSE' && options.defaultEnabled && preferredPort > 0) {
-        await server.close().catch(() => {});
-        const health = await probePushmeLiveHealth(preferredPort);
-        if (health?.ingestUrl) {
-          const joinedHub = new LiveHubClient(health.ingestUrl, { agentId, agentLabel });
-          if (await joinedHub.connect()) {
-            hubClient = joinedHub;
-            ({ detach: detachHub } = joinedHub.attachSession(session));
-            server = null;
-            console.error(
-              `[pushme-live] Attached MCP session to existing Swarm Hub at http://127.0.0.1:${preferredPort}`
-            );
-          }
-        }
-        if (server) {
-          server = new PushmeLiveServer({ port: 0, agentId, agentLabel });
-          const fallback = await server.start();
-          console.error(
-            `[pushme-live] Port ${preferredPort} busy; zero-screenshot live viewer ready at ${fallback.url}`
-          );
-        }
-      } else {
-        await server.close().catch(() => {});
-        if (options.defaultEnabled) {
-          console.error(
-            `[pushme-live] Failed to start live viewer on port ${preferredPort}: ${
-              err instanceof Error ? err.message : err
-            }`
-          );
-          server = null;
-        } else {
-          throw err;
-        }
-      }
-    }
-  }
-
-  if (!server) {
-    return {
-      server: null,
-      keepOpen: false,
-      exportIfConfigured: async () => {},
-      close: async () => {
-        detachHub?.();
-        await hubClient?.close().catch(() => {});
-      },
-    };
-  }
-
-  const activeServer = server;
-  const { detach } = activeServer.attachSession(session);
+  let activeServer: PushmeLiveServer | null = null;
+  let detachServer: (() => void) | null = null;
+  let failoverTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
   let exported = false;
 
   const exportIfConfigured = async () => {
-    if (exported || !exportPath) return;
+    if (exported || !exportPath || !activeServer) return;
     exported = true;
     const saved = await activeServer.exportReplayToFile(exportPath);
     console.error(`[pushme-live] Zero-screenshot replay HTML written to: ${saved}`);
   };
 
+  const cleanupHubClient = async () => {
+    detachHub?.();
+    detachHub = null;
+    if (hubClient) {
+      const old = hubClient;
+      hubClient = null;
+      await old.close().catch(() => {});
+    }
+  };
+
+  const scheduleFailover = () => {
+    if (disposed || failoverTimer) return;
+    void cleanupHubClient();
+    const delayMs = 150 + Math.floor(Math.random() * 120);
+    failoverTimer = setTimeout(() => {
+      failoverTimer = null;
+      if (disposed) return;
+      void attemptBindOrJoin(true).catch((err) => {
+        console.error(
+          `[pushme-live] Failover live viewer restart failed: ${
+            err instanceof Error ? err.message : err
+          }`
+        );
+      });
+    }, delayMs);
+    failoverTimer.unref();
+  };
+
+  const attemptBindOrJoin = async (isFailover = false): Promise<void> => {
+    if (disposed) return;
+    const candidate = new PushmeLiveServer({
+      port: preferredPort,
+      agentId,
+      agentLabel,
+    });
+    try {
+      const started = await candidate.start();
+      if (disposed) {
+        await candidate.close().catch(() => {});
+        return;
+      }
+      await cleanupHubClient();
+      activeServer = candidate;
+      ({ detach: detachServer } = activeServer.attachSession(session));
+      console.error(
+        `[pushme-live] ${
+          isFailover ? 'Hub disconnected; promoted to Swarm Hub leader at' : 'Zero-screenshot live viewer ready at'
+        } ${started.url}`
+      );
+      return;
+    } catch (err) {
+      await candidate.close().catch(() => {});
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EADDRINUSE' && options.defaultEnabled && preferredPort > 0) {
+        const health = await probePushmeLiveHealth(preferredPort);
+        if (disposed) return;
+        if (health?.ingestUrl) {
+          const joinedHub = new LiveHubClient(health.ingestUrl, {
+            agentId,
+            agentLabel,
+            onDisconnect: scheduleFailover,
+          });
+          if (await joinedHub.connect()) {
+            if (disposed) {
+              await joinedHub.close().catch(() => {});
+              return;
+            }
+            hubClient = joinedHub;
+            ({ detach: detachHub } = joinedHub.attachSession(session));
+            console.error(
+              `[pushme-live] Attached MCP session to existing Swarm Hub at http://127.0.0.1:${preferredPort}`
+            );
+            return;
+          }
+          await joinedHub.close().catch(() => {});
+        }
+        const fallbackServer = new PushmeLiveServer({ port: 0, agentId, agentLabel });
+        const fallback = await fallbackServer.start();
+        if (disposed) {
+          await fallbackServer.close().catch(() => {});
+          return;
+        }
+        activeServer = fallbackServer;
+        ({ detach: detachServer } = activeServer.attachSession(session));
+        console.error(
+          `[pushme-live] Port ${preferredPort} busy; zero-screenshot live viewer ready at ${fallback.url}`
+        );
+        return;
+      }
+      if (options.defaultEnabled) {
+        console.error(
+          `[pushme-live] Failed to start live viewer on port ${preferredPort}: ${
+            err instanceof Error ? err.message : err
+          }`
+        );
+        return;
+      }
+      throw err;
+    }
+  };
+
+  if (liveEnabled) {
+    await attemptBindOrJoin(false);
+  } else if (exportPath) {
+    activeServer = new PushmeLiveServer({ port: preferredPort, agentId, agentLabel });
+    ({ detach: detachServer } = activeServer.attachSession(session));
+  }
+
   return {
     server: liveEnabled ? activeServer : null,
-    keepOpen: liveEnabled && keepOpen,
+    keepOpen: liveEnabled && keepOpen && Boolean(activeServer),
     exportIfConfigured,
     close: async () => {
+      disposed = true;
+      if (failoverTimer) {
+        clearTimeout(failoverTimer);
+        failoverTimer = null;
+      }
       await exportIfConfigured().catch(() => {});
-      detach();
-      await activeServer.close();
-      detachHub?.();
-      await hubClient?.close().catch(() => {});
+      detachServer?.();
+      detachServer = null;
+      if (activeServer) {
+        const srv = activeServer;
+        activeServer = null;
+        await srv.close().catch(() => {});
+      }
+      await cleanupHubClient();
     },
   };
 }

@@ -246,6 +246,21 @@ export class SessionManager {
           agent: this.getLiveAgentMeta('agent'),
           timestamp: Date.now(),
         });
+        if (this.lastSnapshot) {
+          listener({
+            type: 'snapshot:captured',
+            snapshot: this.lastSnapshot,
+            formatted: formatSemanticSnapshot(this.lastSnapshot, {
+              windowTitle: this.lastSnapshot.title || this.activeTarget?.title,
+              includeLayoutAudit: true,
+              mode: 'compact',
+            }),
+            surface: this.getCurrentSurfaceMeta(),
+            agent: this.getLiveAgentMeta('agent'),
+            seq: this.liveSeq,
+            timestamp: Date.now(),
+          });
+        }
       } catch {}
     }
     return () => {

@@ -649,6 +649,49 @@ describe('live-viewer (Default MCP Mode & Enhanced Replay)', () => {
     }
   }, 15_000);
 
+  it('auto-promotes surviving MCP session to Swarm Hub leader when the previous hub disconnects', async () => {
+    const busyPort = await findFreePort('127.0.0.1');
+    const hubA = new PushmeLiveServer({ port: busyPort });
+    let client: Client | null = null;
+
+    try {
+      const started = await hubA.start();
+      ({ client } = await connectMcpCli({
+        PUSHME_LIVE_PORT: String(busyPort),
+        PUSHME_AGENT_ID: 'mcp-failover',
+        PUSHME_AGENT_LABEL: 'MCP Failover',
+      }));
+
+      await waitUntil(async () => {
+        const res = await fetch(`${started.url}/health`);
+        const data = (await res.json()) as { ingestClients: number };
+        return data.ingestClients >= 1;
+      });
+
+      // Simulate old MCP / Hub exiting: surviving MCP should promote itself to leader on busyPort
+      await hubA.close();
+
+      await waitUntil(async () => {
+        try {
+          const res = await fetch(`${started.url}/health`);
+          if (!res.ok) return false;
+          const data = (await res.json()) as { ok: boolean; agents: number };
+          return data.ok === true && data.agents >= 1;
+        } catch {
+          return false;
+        }
+      }, 4000);
+
+      const htmlRes = await fetch(`${started.url}/`);
+      expect(htmlRes.status).toBe(200);
+      const html = await htmlRes.text();
+      expect(html).toContain('PushMe Live');
+    } finally {
+      await client?.close().catch(() => {});
+      await hubA.close().catch(() => {});
+    }
+  }, 15_000);
+
   it('allows disabling the default MCP live viewer via PUSHME_LIVE=false', async () => {
     const { client } = await connectMcpCli({
       PUSHME_LIVE: 'false',
