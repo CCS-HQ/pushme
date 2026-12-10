@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { SessionManager } from '../session/session-manager.js';
 import { renderLiveViewerHtml } from './live-ui.js';
+import { renderLiveReplayHtml, writeLiveReplayHtml } from './replay-export.js';
 import type {
   LiveAgentMeta,
   LiveCursorPoint,
@@ -133,9 +134,20 @@ export class PushmeLiveServer {
   protected handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
     const reqUrl = new URL(req.url ?? '/', `http://${this.host}`);
     if (req.method === 'GET' && reqUrl.pathname === '/') {
-      const html = renderLiveViewerHtml({ mode: 'live', enableExport: false });
+      const html = renderLiveViewerHtml({ mode: 'live', enableExport: true });
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(html);
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl.pathname === '/api/export.html') {
+      const html = renderLiveReplayHtml(this.getHydratedState('replay'));
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="pushme-replay.html"',
         'Cache-Control': 'no-store',
       });
       res.end(html);
@@ -502,6 +514,10 @@ export class PushmeLiveServer {
         } catch {}
       }
     }
+  }
+
+  async exportReplayToFile(filePath: string, title?: string): Promise<string> {
+    return await writeLiveReplayHtml(filePath, this.getHydratedState('replay'), title);
   }
 
   async close(): Promise<void> {

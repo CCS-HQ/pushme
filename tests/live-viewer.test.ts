@@ -1,7 +1,12 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
+import { AutoHealer } from '../src/ai/auto-healer.js';
 import { buildNativeSnapshot } from '../src/drivers/native-common.js';
 import { PushmeLiveServer } from '../src/live/live-server.js';
+import { normalizeBoxToOrigin } from '../src/live/replay-export.js';
 import type { LiveViewerServerMessage } from '../src/live/types.js';
 import { PROBE_SCRIPT } from '../src/probe/probe-script.js';
 import { formatSemanticSnapshot } from '../src/probe/snapshot-formatter.js';
@@ -250,5 +255,109 @@ describe('live-viewer (Phase 1)', () => {
 
     expect(formatSemanticSnapshot(withBbox.snapshot)).toBe(formatSemanticSnapshot(withoutBbox.snapshot));
     expect(PROBE_SCRIPT).toContain('includeTreeBbox');
+  });
+});
+
+describe('live-viewer (Phase 2)', () => {
+  it('normalizes negative multi-monitor native coordinates cleanly', () => {
+    const normalized = normalizeBoxToOrigin(
+      { x: -1200, y: 140, width: 120, height: 36 },
+      { x: -1280, y: 80 }
+    );
+    expect(normalized).toEqual({ x: 80, y: 60, width: 120, height: 36 });
+  });
+
+  it('exports self-contained zero-screenshot replay HTML via HTTP and file while escaping script tags', async () => {
+    const server = new PushmeLiveServer({ port: 0, agentId: 'replay-agent', agentLabel: 'Replay Agent' });
+    const session = new SessionManager();
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pushme-replay-'));
+    let detach = () => {};
+
+    try {
+      const started = await server.start();
+      ({ detach } = server.attachSession(session));
+
+      const snap = makeMockSnapshot('/profile', 'test </script><script>alert(1)</script>');
+      session.emitLiveEvent({
+        type: 'snapshot:captured',
+        snapshot: snap,
+        formatted: formatSemanticSnapshot(snap),
+        surface: { surfaceId: 'main', kind: 'web', title: 'Profile', url: snap.url },
+        agent: session.getLiveAgentMeta('agent'),
+        seq: 1,
+        timestamp: Date.now(),
+      });
+
+      const res = await fetch(`${started.url}/api/export.html`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-disposition')).toContain('pushme-replay.html');
+      const html = await res.text();
+      expect(html).toContain('"mode":"replay"');
+      expect(html).toContain('Profile');
+      expect(html).not.toContain('data:image/');
+      expect(html).not.toContain('<script>alert(1)</script>');
+
+      const outPath = path.join(tmpDir, 'nested', 'smoke-replay.html');
+      const saved = await server.exportReplayToFile(outPath);
+      expect(saved).toBe(path.resolve(outPath));
+      const diskHtml = await fs.readFile(saved, 'utf8');
+      expect(diskHtml).toContain('"mode":"replay"');
+      expect(diskHtml).not.toContain('data:image/');
+    } finally {
+      detach();
+      await server.close();
+      await session.close(false);
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('records AutoHealer cursor activity and FlowStep telemetry in the live timeline', async () => {
+    const server = new PushmeLiveServer({ port: 0, agentId: 'flow-agent', agentLabel: 'Flow Agent' });
+    const session = new SessionManager();
+    let detach = () => {};
+
+    try {
+      await server.start();
+      ({ detach } = server.attachSession(session));
+
+      session.emitLiveFlowStep({
+        flowName: 'smoke',
+        stepIndex: 1,
+        totalSteps: 2,
+        action: 'click',
+        name: 'Click Save',
+        status: 'running',
+      });
+
+      const snap = makeMockSnapshot('/settings', 'val');
+      const healer = new AutoHealer(null);
+      const healRes = await healer.attemptHeal(
+        session,
+        { action: 'click', name: 'Click Save', locator: { role: 'button', name: 'Save Changes' } },
+        formatSemanticSnapshot(snap),
+        snap
+      );
+      expect(healRes.healed).toBe(true);
+      expect(healRes.healedRef).toBe('@e2');
+
+      session.emitLiveFlowStep({
+        flowName: 'smoke',
+        stepIndex: 1,
+        totalSteps: 2,
+        action: 'click',
+        name: 'Click Save',
+        status: 'healed',
+        durationMs: 42,
+      });
+
+      const hydrated = server.getHydratedState('live');
+      expect(hydrated.timeline.some((f) => f.kind === 'flow:step' && f.flowStep?.status === 'running')).toBe(true);
+      expect(hydrated.timeline.some((f) => f.kind === 'cursor' && f.cursor?.role === 'healer' && f.cursor?.ref === '@e2')).toBe(true);
+      expect(hydrated.timeline.some((f) => f.kind === 'flow:step' && f.flowStep?.status === 'healed')).toBe(true);
+    } finally {
+      detach();
+      await server.close();
+      await session.close(false);
+    }
   });
 });

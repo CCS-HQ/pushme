@@ -543,9 +543,51 @@ html, body {
   border-bottom: 1px solid var(--border);
   font-size: 11px;
 }
-.timeline-scrubber {
+.timeline-scrubber-wrap {
   flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 120px;
+}
+.timeline-markers {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 7px;
+  overflow: hidden;
+}
+.t-marker {
+  flex: 1;
+  height: 100%;
+  min-width: 3px;
+  border-radius: 2px;
+  background: #334155;
+  cursor: pointer;
+  opacity: 0.72;
+}
+.t-marker:hover { opacity: 1; }
+.t-marker.active { outline: 1px solid #f8fafc; opacity: 1; }
+.t-marker.snapshot { background: #3b82f6; }
+.t-marker.ok { background: #22c55e; }
+.t-marker.fail { background: #ef4444; }
+.t-marker.healed { background: #f59e0b; }
+.t-marker.audit { background: #10b981; }
+.t-marker.switch { background: #06b6d4; }
+.timeline-scrubber {
+  width: 100%;
   accent-color: var(--accent);
+  cursor: pointer;
+  margin: 0;
+}
+.speed-select {
+  background: var(--panel-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 6px;
+  font-size: 11px;
+  font-family: var(--mono);
   cursor: pointer;
 }
 .diag-tabs {
@@ -701,7 +743,15 @@ html, body {
       <button id="btn-prev" class="btn">◀</button>
       <button id="btn-play" class="btn">▶ Play</button>
       <button id="btn-next" class="btn">▶</button>
-      <input id="timeline-range" class="timeline-scrubber" type="range" min="0" max="0" value="0" />
+      <select id="play-speed" class="speed-select" title="Playback Speed">
+        <option value="1300">0.5x</option>
+        <option value="650" selected>1x</option>
+        <option value="320">2x</option>
+      </select>
+      <div class="timeline-scrubber-wrap">
+        <div id="timeline-markers" class="timeline-markers"></div>
+        <input id="timeline-range" class="timeline-scrubber" type="range" min="0" max="0" value="0" />
+      </div>
       <span id="timeline-label" class="pill">0 / 0</span>
       <button id="btn-live-tail" class="btn active">LIVE</button>
     </div>
@@ -775,6 +825,8 @@ html, body {
     btnPrev: document.getElementById('btn-prev'),
     btnPlay: document.getElementById('btn-play'),
     btnNext: document.getElementById('btn-next'),
+    playSpeed: document.getElementById('play-speed'),
+    timelineMarkers: document.getElementById('timeline-markers'),
     btnLiveTail: document.getElementById('btn-live-tail'),
     timelineRange: document.getElementById('timeline-range'),
     timelineLabel: document.getElementById('timeline-label'),
@@ -917,6 +969,35 @@ html, body {
     els.timelineRange.value = String(Math.max(0, state.viewIndex));
     els.timelineLabel.textContent = idx + ' / ' + total;
     els.btnLiveTail.classList.toggle('active', state.autoFollow);
+
+    const markerWindow = state.timeline.slice(-120);
+    const markerOffset = state.timeline.length - markerWindow.length;
+    els.timelineMarkers.innerHTML = markerWindow.map((f, mi) => {
+      const absIdx = markerOffset + mi;
+      let kindCls = 'snapshot';
+      if (f.kind === 'action:end' || f.kind === 'flow:step') {
+        if (f.ok === false) kindCls = 'fail';
+        else if (f.flowStep && f.flowStep.status === 'healed') kindCls = 'healed';
+        else kindCls = 'ok';
+      } else if (f.kind === 'cursor') {
+        kindCls = f.cursor && f.cursor.role === 'healer' ? 'healed' : 'ok';
+      } else if (f.kind === 'audit:ux') {
+        kindCls = 'audit';
+      } else if (f.kind === 'surface:switch') {
+        kindCls = 'switch';
+      }
+      const actCls = absIdx === state.viewIndex ? ' active' : '';
+      return '<span class="t-marker ' + kindCls + actCls + '" data-tidx="' + absIdx + '" title="' + escHtml(f.summary) + '"></span>';
+    }).join('');
+    els.timelineMarkers.querySelectorAll('[data-tidx]').forEach((mk) => {
+      mk.addEventListener('click', () => {
+        state.autoFollow = false;
+        state.viewIndex = Number(mk.getAttribute('data-tidx'));
+        syncToggleButtons();
+        renderAll();
+      });
+    });
+
     els.flowPill.textContent = state.flowStepText || '';
     if (bundle && bundle.summary) {
       els.stepSummary.textContent = bundle.summary;
@@ -1168,6 +1249,13 @@ html, body {
             'value=' + afterStr,
             'value=<span class="val-del">' + beforeStr + '</span><span class="val-ins">' + afterStr + '</span>'
           );
+        } else if (beforeStr && rendered.includes('value=' + beforeStr)) {
+          rendered = rendered.replace(
+            'value=' + beforeStr,
+            'value=<span class="val-del">' + beforeStr + '</span><span class="val-ins">' + afterStr + '</span>'
+          );
+        } else {
+          rendered += ' <span class="val-ins">⌨ ' + afterStr + '</span>';
         }
       }
       const badge = isAdded
@@ -1211,7 +1299,10 @@ html, body {
       el.role + (el.name ? ' "' + el.name + '"' : ''),
       'bbox=(' + el.bbox.x + ',' + el.bbox.y + ' ' + el.bbox.width + '×' + el.bbox.height + ')',
       loc.testId ? 'testid=' + loc.testId : '',
-      loc.css ? 'css=' + loc.css : ''
+      loc.css ? 'css=' + loc.css : '',
+      state.activeInputDiff && state.activeInputDiff.ref === el.ref
+        ? 'input=' + JSON.stringify(state.activeInputDiff.before ?? '') + ' → ' + JSON.stringify(state.activeInputDiff.after ?? '')
+        : ''
     ].filter(Boolean);
     els.inspectorBar.textContent = parts.join('  |  ');
   }
@@ -1580,6 +1671,7 @@ html, body {
     if (state.viewIndex >= state.timeline.length - 1) state.viewIndex = 0;
     state.playing = true;
     els.btnPlay.textContent = '❚❚ Pause';
+    const intervalMs = Number(els.playSpeed.value || 650);
     state.playTimer = setInterval(() => {
       if (state.viewIndex >= state.timeline.length - 1) {
         state.playing = false;
@@ -1589,7 +1681,23 @@ html, body {
       }
       state.viewIndex++;
       renderAll();
-    }, 650);
+    }, intervalMs);
+  });
+  els.playSpeed.addEventListener('change', () => {
+    if (state.playing) {
+      clearInterval(state.playTimer);
+      const intervalMs = Number(els.playSpeed.value || 650);
+      state.playTimer = setInterval(() => {
+        if (state.viewIndex >= state.timeline.length - 1) {
+          state.playing = false;
+          clearInterval(state.playTimer);
+          els.btnPlay.textContent = '▶ Play';
+          return;
+        }
+        state.viewIndex++;
+        renderAll();
+      }, intervalMs);
+    }
   });
 
   els.btnDiagToggle.addEventListener('click', () => {

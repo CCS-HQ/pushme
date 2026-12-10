@@ -193,6 +193,14 @@ export class AutoHealer {
       appMap
     );
     if (localHit) {
+      session.emitLiveCursor({
+        role: 'healer',
+        ref: localHit.element.ref,
+        bbox: localHit.element.bbox,
+        label: `heal (${localHit.layer})`,
+        detail: localHit.reason,
+        status: 'ok',
+      });
       return {
         healed: true,
         layer: localHit.layer,
@@ -214,6 +222,14 @@ export class AutoHealer {
           appMap
         );
         if (hitAfterScroll) {
+          session.emitLiveCursor({
+            role: 'healer',
+            ref: hitAfterScroll.element.ref,
+            bbox: hitAfterScroll.element.bbox,
+            label: 'heal (local-scroll)',
+            detail: hitAfterScroll.reason,
+            status: 'ok',
+          });
           return {
             healed: true,
             layer: 'local-scroll',
@@ -262,6 +278,16 @@ export class AutoHealer {
       }
 
       const matchedEl = rawSnapshot.elements.find((e) => e.ref === resp.healedRef);
+      if (matchedEl) {
+        session.emitLiveCursor({
+          role: 'healer',
+          ref: matchedEl.ref,
+          bbox: matchedEl.bbox,
+          label: 'heal (llm)',
+          detail: resp.reason || `LLM selected ${resp.healedRef}`,
+          status: 'ok',
+        });
+      }
       return {
         healed: true,
         layer: 'llm',

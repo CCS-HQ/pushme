@@ -53,6 +53,7 @@ function getFlag(flags: Map<string, string[]>, name: string): string | undefined
 interface LiveSessionHandle {
   server: PushmeLiveServer | null;
   keepOpen: boolean;
+  exportIfConfigured: () => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -67,22 +68,42 @@ async function setupLiveForSession(
   }
 
   const keepOpen = getFlag(flags, 'live-keep-open') === 'true';
+  const exportPath = getFlag(flags, 'live-export');
   const liveRaw = getFlag(flags, 'live') ?? process.env.PUSHME_LIVE_PORT;
-  if (!liveRaw || liveRaw === 'false') {
-    return { server: null, keepOpen: false, close: async () => {} };
+  const liveEnabled = Boolean(liveRaw && liveRaw !== 'false');
+
+  if (!liveEnabled && !exportPath) {
+    return {
+      server: null,
+      keepOpen: false,
+      exportIfConfigured: async () => {},
+      close: async () => {},
+    };
   }
 
-  const parsedPort = liveRaw === 'true' ? 19888 : Number(liveRaw);
+  const parsedPort = liveRaw === 'true' || !liveRaw ? 19888 : Number(liveRaw);
   const port = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 19888;
   const server = new PushmeLiveServer({ port, agentId, agentLabel });
-  const started = await server.start();
+  if (liveEnabled) {
+    const started = await server.start();
+    console.error(`[pushme-live] Zero-screenshot live viewer ready at ${started.url}`);
+  }
   const { detach } = server.attachSession(session);
-  console.error(`[pushme-live] Zero-screenshot live viewer ready at ${started.url}`);
+  let exported = false;
+
+  const exportIfConfigured = async () => {
+    if (exported || !exportPath) return;
+    exported = true;
+    const saved = await server.exportReplayToFile(exportPath);
+    console.error(`[pushme-live] Zero-screenshot replay HTML written to: ${saved}`);
+  };
 
   return {
-    server,
-    keepOpen,
+    server: liveEnabled ? server : null,
+    keepOpen: liveEnabled && keepOpen,
+    exportIfConfigured,
     close: async () => {
+      await exportIfConfigured().catch(() => {});
       detach();
       await server.close();
     },
@@ -344,6 +365,7 @@ async function runFlowsMode(argv: string[]): Promise<void> {
       await fs.writeFile(abs, JSON.stringify(reports, null, 2), 'utf8');
       console.log(`JSON Report written to: ${abs}`);
     }
+    await live.exportIfConfigured();
     if (live.keepOpen && live.server) {
       await waitForInterrupt(live.server.url);
     }
@@ -427,6 +449,7 @@ async function runAuditMode(argv: string[]): Promise<void> {
     }
 
     console.log(md);
+    await live.exportIfConfigured();
     if (live.keepOpen && live.server) {
       await waitForInterrupt(live.server.url);
     }
@@ -483,6 +506,7 @@ async function runExploreMode(argv: string[]): Promise<void> {
       );
     }
     console.log('\n## Synthesized Smoke YAML\n```yaml\n' + rep.generatedSmokeYaml.trimEnd() + '\n```');
+    await live.exportIfConfigured();
     if (live.keepOpen && live.server) {
       await waitForInterrupt(live.server.url);
     }

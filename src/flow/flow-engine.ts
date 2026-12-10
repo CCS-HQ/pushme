@@ -224,6 +224,16 @@ export async function replayFlow(
 
       const stepStart = Date.now();
       const label = step.name || `${step.action} #${i + 1}`;
+      const outcomeCountBefore = outcomes.length;
+
+      session.emitLiveFlowStep({
+        flowName: flow.name,
+        stepIndex: i + 1,
+        totalSteps: flow.steps.length,
+        action: step.action,
+        name: label,
+        status: 'running',
+      });
 
       try {
         if (step.action !== 'switch_surface' && step.surface && step.surface !== session.status.activeSurfaceKind) {
@@ -741,6 +751,20 @@ export async function replayFlow(
         });
         failedAtStep = i + 1;
         if (stopOnFailure) break;
+      } finally {
+        const latestOutcome = outcomes.length > outcomeCountBefore ? outcomes[outcomes.length - 1] : undefined;
+        if (latestOutcome) {
+          session.emitLiveFlowStep({
+            flowName: flow.name,
+            stepIndex: i + 1,
+            totalSteps: flow.steps.length,
+            action: step.action,
+            name: label,
+            status: !latestOutcome.ok ? 'failed' : latestOutcome.healed ? 'healed' : 'ok',
+            durationMs: latestOutcome.durationMs,
+            error: latestOutcome.error,
+          });
+        }
       }
     }
   } finally {

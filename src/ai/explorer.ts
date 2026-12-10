@@ -120,6 +120,14 @@ export async function exploreApp(
       );
       if (!stillPresent) continue;
 
+      session.emitLiveCursor({
+        role: 'explorer',
+        ref: cand.ref,
+        bbox: cand.bbox,
+        label: `explore "${cand.name}"`,
+        status: 'moving',
+      });
+
       const actRes = await session.act({
         action: 'click',
         locator: cand.locator,
@@ -128,7 +136,25 @@ export async function exploreApp(
         includeLayoutAudit: true,
       });
 
-      if (!actRes.ok) continue;
+      if (!actRes.ok) {
+        session.emitLiveCursor({
+          role: 'explorer',
+          ref: cand.ref,
+          bbox: cand.bbox,
+          label: `skip "${cand.name}"`,
+          detail: actRes.error,
+          status: 'error',
+        });
+        continue;
+      }
+
+      session.emitLiveCursor({
+        role: 'explorer',
+        ref: cand.ref,
+        bbox: cand.bbox,
+        label: `visited "${cand.name}"`,
+        status: 'ok',
+      });
 
       const newIpc = actRes.newIpc;
       currentSnap = actRes.snapshot;
