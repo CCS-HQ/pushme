@@ -75,7 +75,7 @@ export class PushmeLiveServer {
   constructor(options: LiveServerOptions = {}) {
     this.host = options.host ?? '127.0.0.1';
     this.requestedPort = options.port ?? 19888;
-    this.maxTimelineFrames = options.maxTimelineFrames ?? 120;
+    this.maxTimelineFrames = options.maxTimelineFrames ?? 400;
   }
 
   get port(): number {
@@ -190,6 +190,10 @@ export class PushmeLiveServer {
     await new Promise<void>((resolve, reject) => {
       const onError = (err: Error) => {
         server.off('listening', onListening);
+        this.viewerWss = null;
+        this.ingestWss = null;
+        viewerWss.close(() => {});
+        ingestWss.close(() => {});
         reject(err);
       };
       const onListening = () => {
@@ -227,6 +231,16 @@ export class PushmeLiveServer {
         'Cache-Control': 'no-store',
       });
       res.end(html);
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl.pathname === '/api/replay.json') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="pushme-replay.json"',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify(this.getHydratedState('replay')));
       return;
     }
 

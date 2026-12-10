@@ -129,10 +129,10 @@ html, body {
   white-space: nowrap;
 }
 .btn:hover { color: var(--text); border-color: #3d548c; }
-.btn.active {
-  background: rgba(96, 165, 250, 0.16);
-  color: var(--accent);
-  border-color: rgba(96, 165, 250, 0.5);
+.btn.replay-mode {
+  background: rgba(6, 182, 212, 0.16);
+  color: var(--cyan);
+  border-color: rgba(6, 182, 212, 0.55);
 }
 .surface-strip {
   display: flex;
@@ -726,7 +726,9 @@ html, body {
       <button id="btn-issues" class="btn active" title="Toggle Layout Issue Overlays">Issues</button>
       <button id="btn-leader" class="btn active" title="Toggle Character-to-Spatial Leader Line">Leader Line</button>
       <button id="btn-follow" class="btn active" title="Auto-follow live events">Auto-Follow</button>
-      ${mode === 'live' && options.enableExport ? '<a id="btn-export" class="btn" href="/api/export.html" download="pushme-replay.html" style="text-decoration:none">Export Replay</a>' : ''}
+      <button id="btn-import" class="btn" title="Import Replay (.json or .html)">Import</button>
+      <input id="import-file" type="file" accept=".json,.html" style="display:none" />
+      ${mode === 'live' && options.enableExport ? '<a id="btn-export" class="btn" href="/api/export.html" download="pushme-replay.html" style="text-decoration:none">Export Replay</a><a id="btn-export-json" class="btn" href="/api/replay.json" download="pushme-replay.json" style="text-decoration:none">JSON</a>' : ''}
     </div>
   </header>
 
@@ -771,20 +773,22 @@ html, body {
 
   <footer class="bottom-panel">
     <div class="timeline-bar">
-      <button id="btn-prev" class="btn">◀</button>
-      <button id="btn-play" class="btn">▶ Play</button>
-      <button id="btn-next" class="btn">▶</button>
+      <button id="btn-restart" class="btn" title="Restart from beginning (Home)">⏮</button>
+      <button id="btn-prev" class="btn" title="Previous frame (←)">◀</button>
+      <button id="btn-play" class="btn" title="Play / Pause replay (Space)">▶ Play</button>
+      <button id="btn-next" class="btn" title="Next frame (→)">▶</button>
       <select id="play-speed" class="speed-select" title="Playback Speed">
         <option value="1300">0.5x</option>
         <option value="650" selected>1x</option>
         <option value="320">2x</option>
       </select>
+      <button id="btn-loop" class="btn" title="Loop replay">↻</button>
       <div class="timeline-scrubber-wrap">
         <div id="timeline-markers" class="timeline-markers"></div>
         <input id="timeline-range" class="timeline-scrubber" type="range" min="0" max="0" value="0" />
       </div>
       <span id="timeline-label" class="pill">0 / 0</span>
-      <button id="btn-live-tail" class="btn active">LIVE</button>
+      <button id="btn-live-tail" class="btn active" title="Jump to live tail (End)">LIVE</button>
     </div>
     <div class="diag-tabs">
       <div style="display:flex;gap:6px;align-items:center">
@@ -823,9 +827,11 @@ html, body {
     diagOpen: false,
     hoverRef: null,
     activeRef: null,
+    pinnedRef: null,
     focusAgentId: null,
     activeInputDiff: null,
     playing: false,
+    loop: false,
     playTimer: null,
     flowStepText: ''
   };
@@ -854,10 +860,14 @@ html, body {
     btnIssues: document.getElementById('btn-issues'),
     btnLeader: document.getElementById('btn-leader'),
     btnFollow: document.getElementById('btn-follow'),
+    btnImport: document.getElementById('btn-import'),
+    importFile: document.getElementById('import-file'),
+    btnRestart: document.getElementById('btn-restart'),
     btnPrev: document.getElementById('btn-prev'),
     btnPlay: document.getElementById('btn-play'),
     btnNext: document.getElementById('btn-next'),
     playSpeed: document.getElementById('play-speed'),
+    btnLoop: document.getElementById('btn-loop'),
     timelineMarkers: document.getElementById('timeline-markers'),
     btnLiveTail: document.getElementById('btn-live-tail'),
     timelineRange: document.getElementById('timeline-range'),
@@ -903,35 +913,115 @@ html, body {
     return { x: box.x - ox, y: box.y - oy, width: box.width, height: box.height };
   }
 
-  function hydrate(data) {
+  function resetCursorAnims() {
+    for (const anim of cursorAnims.values()) {
+      anim.node.remove();
+    }
+    cursorAnims.clear();
+  }
+
+  function hydrate(data, startAtBeginning = false) {
     if (!data) return;
+    resetCursorAnims();
     state.surfaces = data.surfaces || {};
     state.activeSurfaceKey = data.activeSurfaceKey || Object.keys(state.surfaces)[0] || null;
     state.agents = {};
     for (const a of data.agents || []) state.agents[a.agentId] = a;
     state.cursors = data.cursors || {};
     state.timeline = data.timeline || [];
-    state.viewIndex = state.timeline.length > 0 ? state.timeline.length - 1 : -1;
+    if (startAtBeginning && state.timeline.length > 0) {
+      state.autoFollow = false;
+      state.viewIndex = 0;
+    } else {
+      state.viewIndex = state.timeline.length > 0 ? state.timeline.length - 1 : -1;
+      if (state.mode === 'replay') state.autoFollow = false;
+    }
+    syncFrameSelectionState();
+    syncToggleButtons();
     renderAll();
+  }
+
+  function syncFrameSelectionState() {
+    if (state.viewIndex < 0 || state.viewIndex >= state.timeline.length) return;
+    const f = state.timeline[state.viewIndex];
+    if (f.surfaceKey) state.activeSurfaceKey = f.surfaceKey;
+    if (!state.pinnedRef) {
+      state.activeRef = (f.cursor && f.cursor.ref) ? f.cursor.ref : null;
+    } else {
+      state.activeRef = state.pinnedRef;
+    }
+    if (f.cursor && f.cursor.textPreview) {
+      state.activeInputDiff = {
+        ref: f.cursor.ref,
+        bbox: f.cursor.bbox,
+        before: f.cursor.textPreview.before,
+        after: f.cursor.textPreview.after ?? f.cursor.textPreview.input
+      };
+    } else {
+      state.activeInputDiff = null;
+    }
+    let flowText = '';
+    for (let i = state.viewIndex; i >= 0; i--) {
+      if (state.timeline[i].flowStep) {
+        const fs = state.timeline[i].flowStep;
+        flowText = 'Step ' + fs.stepIndex + '/' + fs.totalSteps + ' [' + fs.status + '] ' + fs.name;
+        break;
+      }
+    }
+    state.flowStepText = flowText;
   }
 
   function getActiveSnapshotBundle() {
     if (state.viewIndex >= 0 && state.viewIndex < state.timeline.length) {
       const f = state.timeline[state.viewIndex];
-      if (!state.autoFollow || state.viewIndex < state.timeline.length - 1) {
+      const isHistorical = state.mode === 'replay' || !state.autoFollow || state.viewIndex < state.timeline.length - 1;
+      if (isHistorical) {
         const surfState = state.surfaces[f.surfaceKey];
-        const snap = f.snapshot || (surfState && surfState.snapshot);
+        let snap = f.snapshot || null;
+        let formatted = f.formatted || '';
+        let diff = f.diff;
+        let uxReport = f.uxReport;
+        const ipcTraces = [];
+        const consoleLogs = [];
+
+        for (let i = state.viewIndex; i >= 0; i--) {
+          const prev = state.timeline[i];
+          if (prev.surfaceKey !== f.surfaceKey) continue;
+          if (!snap && prev.snapshot) {
+            snap = prev.snapshot;
+            formatted = prev.formatted || formatted;
+            if (!diff) diff = prev.diff;
+          }
+          if (!uxReport && prev.uxReport) {
+            uxReport = prev.uxReport;
+          }
+          if (snap && uxReport) break;
+        }
+
+        for (let i = 0; i <= state.viewIndex; i++) {
+          const item = state.timeline[i];
+          if (item.surfaceKey !== f.surfaceKey) continue;
+          if (item.newIpc && item.newIpc.length) ipcTraces.push(...item.newIpc);
+          if (item.newErrors && item.newErrors.length) consoleLogs.push(...item.newErrors);
+        }
+
+        if (!snap && surfState) {
+          snap = surfState.snapshot || null;
+          formatted = formatted || surfState.formatted || '';
+        }
+
         if (snap) {
           return {
+            frameSeq: f.seq,
             surfaceKey: f.surfaceKey,
             surface: f.surface,
             snapshot: snap,
-            formatted: f.formatted || (surfState && surfState.formatted) || '',
-            diff: f.diff,
+            formatted,
+            diff,
             cursor: f.cursor,
-            ipcTraces: f.newIpc || (surfState && surfState.ipcTraces) || [],
-            consoleLogs: f.newErrors || (surfState && surfState.consoleLogs) || [],
-            uxReport: f.uxReport || (surfState && surfState.uxReport),
+            ipcTraces: ipcTraces.length > 0 ? ipcTraces.slice(-80) : (surfState && surfState.ipcTraces) || [],
+            consoleLogs: consoleLogs.length > 0 ? consoleLogs.slice(-80) : (surfState && surfState.consoleLogs) || [],
+            uxReport: uxReport || (surfState && surfState.uxReport),
             summary: f.summary
           };
         }
@@ -941,6 +1031,7 @@ html, body {
     const surfState = key ? state.surfaces[key] : null;
     if (!surfState) return null;
     return {
+      frameSeq: state.timeline.length ? state.timeline[state.timeline.length - 1].seq : 0,
       surfaceKey: key,
       surface: surfState.surface,
       snapshot: surfState.snapshot,
@@ -1015,7 +1106,10 @@ html, body {
     els.timelineRange.max = String(Math.max(0, total - 1));
     els.timelineRange.value = String(Math.max(0, state.viewIndex));
     els.timelineLabel.textContent = idx + ' / ' + total;
-    els.btnLiveTail.classList.toggle('active', state.autoFollow);
+    const isLiveTail = state.mode === 'live' && state.autoFollow && (total === 0 || state.viewIndex >= total - 1);
+    els.btnLiveTail.classList.toggle('active', isLiveTail);
+    els.btnLiveTail.classList.toggle('replay-mode', !isLiveTail);
+    els.btnLiveTail.textContent = isLiveTail ? 'LIVE' : 'REPLAY';
 
     const markerWindow = state.timeline.slice(-120);
     const markerOffset = state.timeline.length - markerWindow.length;
@@ -1038,10 +1132,8 @@ html, body {
     }).join('');
     els.timelineMarkers.querySelectorAll('[data-tidx]').forEach((mk) => {
       mk.addEventListener('click', () => {
-        state.autoFollow = false;
-        state.viewIndex = Number(mk.getAttribute('data-tidx'));
-        syncToggleButtons();
-        renderAll();
+        stopPlayback();
+        stepReplayTo(Number(mk.getAttribute('data-tidx')));
       });
     });
 
@@ -1212,7 +1304,8 @@ html, body {
       boxEl.addEventListener('mouseleave', () => setHoverRef(null));
       boxEl.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        state.activeRef = state.activeRef === el.ref ? null : el.ref;
+        state.pinnedRef = state.pinnedRef === el.ref ? null : el.ref;
+        state.activeRef = state.pinnedRef;
         updateCrossHighlights();
       });
 
@@ -1319,7 +1412,8 @@ html, body {
       row.addEventListener('mouseenter', () => setHoverRef(ref));
       row.addEventListener('mouseleave', () => setHoverRef(null));
       row.addEventListener('click', () => {
-        state.activeRef = state.activeRef === ref ? null : ref;
+        state.pinnedRef = state.pinnedRef === ref ? null : ref;
+        state.activeRef = state.pinnedRef;
         updateCrossHighlights();
       });
     });
@@ -1416,7 +1510,10 @@ html, body {
 
   function renderCursorsOverlay(bundle) {
     const activeCursors = [];
-    if (bundle && bundle.cursor && (!state.autoFollow || state.viewIndex < state.timeline.length - 1)) {
+    const isReplayFrame = Boolean(
+      bundle && bundle.cursor && (state.mode === 'replay' || !state.autoFollow || state.viewIndex < state.timeline.length - 1)
+    );
+    if (isReplayFrame && bundle && bundle.cursor) {
       activeCursors.push(bundle.cursor);
     } else {
       const key = bundle && bundle.surfaceKey;
@@ -1430,6 +1527,7 @@ html, body {
     const overlaySvg = [];
     const seenIds = new Set();
     const now = Date.now();
+    const frameMarker = bundle && bundle.frameSeq ? bundle.frameSeq : 0;
 
     for (const c of activeCursors) {
       const id = c.agentId + ':' + c.role;
@@ -1454,14 +1552,15 @@ html, body {
           '<svg width="18" height="18" viewBox="0 0 18 18" style="display:block;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.6))"><path d="M2 2 L15 8 L9 10 L7 16 Z" fill="' + c.color + '" stroke="#080c18" stroke-width="1.2"/></svg>' +
           '<div class="cursor-pill" style="background:' + c.color + '"></div>';
         els.stageCursors.appendChild(node);
-        anim = { node, x: sx, y: sy, tx: sx, ty: sy, trail: [], lastTs: 0 };
+        anim = { node, x: sx, y: sy, tx: sx, ty: sy, trail: [], lastKey: '' };
         cursorAnims.set(id, anim);
       }
 
       anim.tx = sx;
       anim.ty = sy;
-      if (c.timestamp !== anim.lastTs) {
-        anim.lastTs = c.timestamp;
+      const triggerKey = frameMarker + ':' + (c.timestamp || 0);
+      if (triggerKey !== anim.lastKey) {
+        anim.lastKey = triggerKey;
         anim.trail.push({ x: sx, y: sy });
         if (anim.trail.length > 10) anim.trail.shift();
         const ripple = anim.node.querySelector('.cursor-ripple');
@@ -1627,6 +1726,96 @@ html, body {
     els.btnIssues.classList.toggle('active', state.showIssues);
     els.btnLeader.classList.toggle('active', state.showLeader);
     els.btnFollow.classList.toggle('active', state.autoFollow);
+    els.btnLoop.classList.toggle('active', state.loop);
+  }
+
+  function stopPlayback() {
+    if (!state.playing) return;
+    state.playing = false;
+    clearInterval(state.playTimer);
+    state.playTimer = null;
+    els.btnPlay.textContent = '▶ Play';
+  }
+
+  function stepReplayTo(nextIdx) {
+    if (state.timeline.length === 0) return;
+    state.autoFollow = false;
+    state.pinnedRef = null;
+    if (nextIdx <= 0) {
+      resetCursorAnims();
+    }
+    state.viewIndex = Math.max(0, Math.min(state.timeline.length - 1, nextIdx));
+    syncFrameSelectionState();
+    syncToggleButtons();
+    renderAll();
+  }
+
+  function startPlayback() {
+    if (state.timeline.length === 0) return;
+    stopPlayback();
+    state.autoFollow = false;
+    state.pinnedRef = null;
+    if (state.viewIndex >= state.timeline.length - 1) {
+      resetCursorAnims();
+      state.viewIndex = 0;
+    }
+    syncFrameSelectionState();
+    state.playing = true;
+    els.btnPlay.textContent = '❚❚ Pause';
+    syncToggleButtons();
+    renderAll();
+    const intervalMs = Number(els.playSpeed.value || 650);
+    state.playTimer = setInterval(() => {
+      if (state.viewIndex >= state.timeline.length - 1) {
+        if (state.loop) {
+          resetCursorAnims();
+          state.viewIndex = 0;
+          syncFrameSelectionState();
+          renderAll();
+          return;
+        }
+        stopPlayback();
+        return;
+      }
+      state.viewIndex++;
+      syncFrameSelectionState();
+      renderAll();
+    }, intervalMs);
+  }
+
+  function jumpToLiveTail() {
+    stopPlayback();
+    state.pinnedRef = null;
+    state.autoFollow = true;
+    if (state.timeline.length > 0) {
+      state.viewIndex = state.timeline.length - 1;
+      syncFrameSelectionState();
+    }
+    syncToggleButtons();
+    renderAll();
+  }
+
+  function importReplayText(rawText) {
+    let parsed = null;
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed) return false;
+    if (trimmed.startsWith('{')) {
+      parsed = JSON.parse(trimmed);
+    } else {
+      const m = trimmed.match(/const INITIAL_STATE\s*=\s*(\{[\s\S]*?\});\s*\r?\n/);
+      if (m) {
+        parsed = JSON.parse(m[1]);
+      }
+    }
+    if (!parsed || !Array.isArray(parsed.timeline)) {
+      throw new Error('Unrecognized replay file format (expected pushme-replay.json or pushme-replay.html)');
+    }
+    stopPlayback();
+    state.mode = 'replay';
+    els.connDot.className = 'dot replay';
+    hydrate(parsed, true);
+    showToast('Loaded replay (' + parsed.timeline.length + ' frames)');
+    return true;
   }
 
   function handleServerMessage(msg) {
@@ -1647,7 +1836,7 @@ html, body {
     if (msg.type === 'frame') {
       const { frame, statePatch } = msg;
       state.timeline.push(frame);
-      if (state.timeline.length > 240) state.timeline.shift();
+      if (state.timeline.length > 400) state.timeline.shift();
       if (statePatch.agent) state.agents[statePatch.agent.agentId] = statePatch.agent;
       if (statePatch.surfaceState) state.surfaces[statePatch.surfaceState.surfaceKey] = statePatch.surfaceState;
       if (statePatch.cursor) state.cursors[statePatch.cursor.agentId + ':' + statePatch.cursor.role] = statePatch.cursor;
@@ -1662,6 +1851,7 @@ html, body {
       if (state.autoFollow) {
         if (statePatch.activeSurfaceKey) state.activeSurfaceKey = statePatch.activeSurfaceKey;
         state.viewIndex = state.timeline.length - 1;
+        state.pinnedRef = null;
         state.activeRef = frame.cursor && frame.cursor.ref ? frame.cursor.ref : state.activeRef;
         if (frame.cursor && frame.cursor.textPreview) {
           state.activeInputDiff = {
@@ -1682,78 +1872,92 @@ html, body {
   els.btnIssues.addEventListener('click', () => { state.showIssues = !state.showIssues; syncToggleButtons(); renderAll(); });
   els.btnLeader.addEventListener('click', () => { state.showLeader = !state.showLeader; syncToggleButtons(); drawLeaderLine(); });
   els.btnFollow.addEventListener('click', () => {
-    state.autoFollow = !state.autoFollow;
-    if (state.autoFollow && state.timeline.length > 0) state.viewIndex = state.timeline.length - 1;
-    syncToggleButtons();
-    renderAll();
+    if (state.autoFollow) {
+      state.autoFollow = false;
+      syncToggleButtons();
+      renderAll();
+    } else {
+      jumpToLiveTail();
+    }
+  });
+  els.btnImport.addEventListener('click', () => els.importFile.click());
+  els.importFile.addEventListener('change', async () => {
+    const file = els.importFile.files && els.importFile.files[0];
+    if (!file) return;
+    try {
+      const txt = await file.text();
+      importReplayText(txt);
+    } catch (err) {
+      showToast('Import failed: ' + (err && err.message ? err.message : err));
+    } finally {
+      els.importFile.value = '';
+    }
   });
   els.btnLiveTail.addEventListener('click', () => {
-    state.autoFollow = true;
-    state.playing = false;
-    clearInterval(state.playTimer);
-    els.btnPlay.textContent = '▶ Play';
-    if (state.timeline.length > 0) state.viewIndex = state.timeline.length - 1;
-    syncToggleButtons();
-    renderAll();
+    if (state.mode === 'replay') {
+      stepReplayTo(0);
+    } else {
+      jumpToLiveTail();
+    }
+  });
+  els.btnRestart.addEventListener('click', () => {
+    stopPlayback();
+    stepReplayTo(0);
   });
   els.timelineRange.addEventListener('input', () => {
-    state.autoFollow = false;
-    state.viewIndex = Number(els.timelineRange.value);
-    syncToggleButtons();
-    renderAll();
+    stopPlayback();
+    stepReplayTo(Number(els.timelineRange.value));
   });
   els.btnPrev.addEventListener('click', () => {
-    if (state.timeline.length === 0) return;
-    state.autoFollow = false;
-    state.viewIndex = Math.max(0, state.viewIndex - 1);
-    syncToggleButtons();
-    renderAll();
+    stopPlayback();
+    stepReplayTo(state.viewIndex - 1);
   });
   els.btnNext.addEventListener('click', () => {
-    if (state.timeline.length === 0) return;
-    state.viewIndex = Math.min(state.timeline.length - 1, state.viewIndex + 1);
-    if (state.viewIndex === state.timeline.length - 1) state.autoFollow = true;
-    syncToggleButtons();
-    renderAll();
+    stopPlayback();
+    if (state.viewIndex >= state.timeline.length - 1) {
+      if (state.mode === 'live') jumpToLiveTail();
+      return;
+    }
+    stepReplayTo(state.viewIndex + 1);
   });
   els.btnPlay.addEventListener('click', () => {
     if (state.playing) {
-      state.playing = false;
-      clearInterval(state.playTimer);
-      els.btnPlay.textContent = '▶ Play';
+      stopPlayback();
       return;
     }
-    if (state.timeline.length === 0) return;
-    state.autoFollow = false;
-    if (state.viewIndex >= state.timeline.length - 1) state.viewIndex = 0;
-    state.playing = true;
-    els.btnPlay.textContent = '❚❚ Pause';
-    const intervalMs = Number(els.playSpeed.value || 650);
-    state.playTimer = setInterval(() => {
-      if (state.viewIndex >= state.timeline.length - 1) {
-        state.playing = false;
-        clearInterval(state.playTimer);
-        els.btnPlay.textContent = '▶ Play';
-        return;
-      }
-      state.viewIndex++;
-      renderAll();
-    }, intervalMs);
+    startPlayback();
+  });
+  els.btnLoop.addEventListener('click', () => {
+    state.loop = !state.loop;
+    syncToggleButtons();
   });
   els.playSpeed.addEventListener('change', () => {
     if (state.playing) {
-      clearInterval(state.playTimer);
-      const intervalMs = Number(els.playSpeed.value || 650);
-      state.playTimer = setInterval(() => {
-        if (state.viewIndex >= state.timeline.length - 1) {
-          state.playing = false;
-          clearInterval(state.playTimer);
-          els.btnPlay.textContent = '▶ Play';
-          return;
-        }
-        state.viewIndex++;
-        renderAll();
-      }, intervalMs);
+      startPlayback();
+    }
+  });
+  window.addEventListener('keydown', (ev) => {
+    const tag = (ev.target && ev.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if (ev.code === 'Space') {
+      ev.preventDefault();
+      if (state.playing) stopPlayback();
+      else startPlayback();
+    } else if (ev.code === 'ArrowLeft') {
+      ev.preventDefault();
+      stopPlayback();
+      stepReplayTo(state.viewIndex - 1);
+    } else if (ev.code === 'ArrowRight') {
+      ev.preventDefault();
+      stopPlayback();
+      stepReplayTo(state.viewIndex + 1);
+    } else if (ev.code === 'Home') {
+      ev.preventDefault();
+      stopPlayback();
+      stepReplayTo(0);
+    } else if (ev.code === 'End' || ev.key === 'l' || ev.key === 'L') {
+      ev.preventDefault();
+      if (state.mode === 'live') jumpToLiveTail();
     }
   });
 

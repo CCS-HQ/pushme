@@ -3,10 +3,12 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { AutoHealer } from '../src/ai/auto-healer.js';
-import { findChromiumBinary } from '../src/cdp/launcher.js';
+import { findChromiumBinary, findFreePort } from '../src/cdp/launcher.js';
 import { buildNativeSnapshot } from '../src/drivers/native-common.js';
 import { LiveHubClient, normalizeIngestWsUrl } from '../src/live/live-client.js';
 import { PushmeLiveServer } from '../src/live/live-server.js';
@@ -95,10 +97,10 @@ function connectWsClient(wsUrl: string): Promise<{ ws: WebSocket; messages: Live
   });
 }
 
-async function waitUntil(cond: () => boolean, timeoutMs = 3000): Promise<void> {
+async function waitUntil(cond: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (cond()) return;
+    if (await cond()) return;
     await new Promise((r) => setTimeout(r, 20));
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
@@ -556,4 +558,112 @@ describe('live-viewer (Phase 3 — Swarm Hub & Real Headless Tree BBox)', () => 
     },
     30_000
   );
+});
+
+describe('live-viewer (Default MCP Mode & Enhanced Replay)', () => {
+  async function connectMcpCli(extraEnv: Record<string, string | undefined> = {}, args: string[] = []) {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined) env[k] = v;
+    }
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v === undefined) delete env[k];
+      else env[k] = v;
+    }
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.resolve('dist/cli.js'), ...args],
+      env,
+    });
+    const client = new Client({ name: 'live-default-test', version: '0.1.0' });
+    await client.connect(transport);
+    return { client, transport };
+  }
+
+  it('automatically enables the live viewer & replay endpoints when MCP starts with defaults', async () => {
+    const { client } = await connectMcpCli({
+      PUSHME_LIVE: undefined,
+      PUSHME_LIVE_PORT: undefined,
+      PUSHME_LIVE_HUB: undefined,
+    });
+
+    try {
+      const statusRes = await client.callTool({ name: 'app_status', arguments: {} });
+      const text = (statusRes.content as Array<{ type: string; text?: string }>)
+        .map((c) => c.text ?? '')
+        .join('\n');
+      const status = JSON.parse(text) as { liveUrl?: string };
+      expect(status.liveUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+
+      const healthRes = await fetch(`${status.liveUrl}/health`);
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as { ok: boolean };
+      expect(health.ok).toBe(true);
+
+      const replayJsonRes = await fetch(`${status.liveUrl}/api/replay.json`);
+      expect(replayJsonRes.status).toBe(200);
+      const replayJson = (await replayJsonRes.json()) as { mode: string; timeline: unknown[] };
+      expect(replayJson.mode).toBe('replay');
+      expect(Array.isArray(replayJson.timeline)).toBe(true);
+
+      const htmlRes = await fetch(`${status.liveUrl}/`);
+      const html = await htmlRes.text();
+      expect(html).toContain('btn-restart');
+      expect(html).toContain('btn-loop');
+      expect(html).toContain('btn-import');
+      expect(html).toContain('stepReplayTo');
+      expect(html).not.toContain('data:image/');
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }, 15_000);
+
+  it('auto-joins an existing Swarm Hub on EADDRINUSE when MCP starts on the same port', async () => {
+    const busyPort = await findFreePort('127.0.0.1');
+    const hub = new PushmeLiveServer({ port: busyPort });
+    let client: Client | null = null;
+
+    try {
+      const started = await hub.start();
+      ({ client } = await connectMcpCli({
+        PUSHME_LIVE_PORT: String(busyPort),
+        PUSHME_AGENT_ID: 'mcp-auto-join',
+        PUSHME_AGENT_LABEL: 'MCP AutoJoin',
+      }));
+
+      const statusRes = await client.callTool({ name: 'app_status', arguments: {} });
+      const text = (statusRes.content as Array<{ type: string; text?: string }>)
+        .map((c) => c.text ?? '')
+        .join('\n');
+      const status = JSON.parse(text) as { liveUrl?: string };
+      expect(status.liveUrl).toBe(started.url);
+
+      await waitUntil(async () => {
+        const res = await fetch(`${started.url}/health`);
+        const data = (await res.json()) as { ingestClients: number };
+        return data.ingestClients >= 1;
+      });
+    } finally {
+      await client?.close().catch(() => {});
+      await hub.close();
+    }
+  }, 15_000);
+
+  it('allows disabling the default MCP live viewer via PUSHME_LIVE=false', async () => {
+    const { client } = await connectMcpCli({
+      PUSHME_LIVE: 'false',
+      PUSHME_LIVE_PORT: undefined,
+    });
+
+    try {
+      const statusRes = await client.callTool({ name: 'app_status', arguments: {} });
+      const text = (statusRes.content as Array<{ type: string; text?: string }>)
+        .map((c) => c.text ?? '')
+        .join('\n');
+      const status = JSON.parse(text) as { liveUrl?: string };
+      expect(status.liveUrl).toBeUndefined();
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }, 15_000);
 });

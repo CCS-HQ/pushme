@@ -93,6 +93,8 @@ pnpm link --global
 claude mcp add pushme-tauri -- node /path/to/pushme/dist/cli.js
 ```
 
+> **实时观察台与回放（MCP 模式默认开启）：** 启动 MCP 服务时默认在 `http://127.0.0.1:19888` 提供零截图实时观察台与时间轴回放（若端口已被另一个 PushMe Hub 占用会自动接入同一 Swarm Hub，或自动回退空闲端口）。可通过 `PUSHME_LIVE_PORT=<port>` 指定端口或 `PUSHME_LIVE=false` 关闭。
+
 ### MCP 工具清单（26 Tools）
 
 > 内置 **26 个工具**（下文同义简称：**26 个工具**）。

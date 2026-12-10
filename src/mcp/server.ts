@@ -124,11 +124,13 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         const res = await session.launch(args);
         const winList = res.windows.map((w) => `  - ${w.id} | "${w.title}" | ${w.url}`).join('\n');
         const endpointLabel = res.cdpPort ? `cdp=http://127.0.0.1:${res.cdpPort}` : 'surface=native';
+        const liveLine = session.status.liveUrl ? `Live viewer: ${session.status.liveUrl}` : null;
         return okText(
           [
             `Launched ${res.targetKind} target (pid=${res.pid}, ${endpointLabel}${
               res.sandboxRoot ? `, sandbox=${res.sandboxRoot}` : ''
             })`,
+            ...(liveLine ? [liveLine] : []),
             `Attached window: "${res.window.title}" (${res.window.id})`,
             `All windows (${res.windows.length}):\n${winList}`,
             '',
@@ -175,9 +177,11 @@ export function createPushmeMcpServer(session = new SessionManager()): {
             timeoutMs: args.timeoutMs,
           });
           const winList = res.windows.map((w) => `  - ${w.id} | pid=${w.pid ?? '?'} | "${w.title}"`).join('\n');
+          const liveLine = session.status.liveUrl ? `Live viewer: ${session.status.liveUrl}` : null;
           return okText(
             [
               `Connected to native ${process.platform} surface "${res.window.title}" (${res.window.id})`,
+              ...(liveLine ? [liveLine] : []),
               `Matching native windows (${res.windows.length}):\n${winList}`,
               '',
               res.initialSnapshotText,
@@ -186,9 +190,11 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         }
         const res = await session.connect(args);
         const winList = res.windows.map((w) => `  - ${w.id} | "${w.title}" | ${w.url}`).join('\n');
+        const liveLine = session.status.liveUrl ? `Live viewer: ${session.status.liveUrl}` : null;
         return okText(
           [
             `Connected to WebView2 CDP at http://${args.host}:${res.cdpPort}`,
+            ...(liveLine ? [liveLine] : []),
             `Attached window: "${res.window.title}" (${res.window.id})`,
             `All windows (${res.windows.length}):\n${winList}`,
             '',
@@ -217,9 +223,11 @@ export function createPushmeMcpServer(session = new SessionManager()): {
       try {
         const res = await session.connectBridge(args);
         const winList = res.windows.map((w) => `  - ${w.id} | "${w.title}" | ${w.url}`).join('\n');
+        const liveLine = session.status.liveUrl ? `Live viewer: ${session.status.liveUrl}` : null;
         return okText(
           [
             `Connected to tauri-plugin-pushme bridge at ${res.bridgeUrl} (platform=${res.platform})`,
+            ...(liveLine ? [liveLine] : []),
             `Attached window: "${res.window.title}" (${res.window.id})`,
             `All windows (${res.windows.length}):\n${winList}`,
             '',

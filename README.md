@@ -93,6 +93,8 @@ Add to `~/.gemini/config/mcp_config.json` (on Windows: `%USERPROFILE%\.gemini\co
 claude mcp add pushme-tauri -- node /path/to/pushme/dist/cli.js
 ```
 
+> **Real-time Viewer & Replay (On by default in MCP mode):** Starting PushMe in MCP mode automatically serves a zero-screenshot Live Swarm Viewer & Replay at `http://127.0.0.1:19888` (if busy, it joins the existing PushMe hub or picks a free port). Override with `PUSHME_LIVE_PORT=<port>` or disable with `PUSHME_LIVE=false`.
+
 ### MCP Tool Reference (26 Tools)
 
 | Category | Tools | What it does |
