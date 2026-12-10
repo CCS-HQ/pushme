@@ -8,6 +8,7 @@ import { formatAuditMarkdown, runAppAudit } from './audit/app-auditor.js';
 import { compareAuditReports, formatBaselineDiffMarkdown } from './audit/baseline-diff.js';
 import { formatDoctorReport, runDoctor } from './doctor/doctor.js';
 import { parseFlowYaml, replayFlow, type ReplayReport } from './flow/flow-engine.js';
+import { LiveHubClient } from './live/live-client.js';
 import { PushmeLiveServer } from './live/live-server.js';
 import { createPushmeMcpServer } from './mcp/server.js';
 import { disposeOsUiaWorker } from './os/windows-uia.js';
@@ -69,15 +70,33 @@ async function setupLiveForSession(
 
   const keepOpen = getFlag(flags, 'live-keep-open') === 'true';
   const exportPath = getFlag(flags, 'live-export');
+  const liveHubUrl = getFlag(flags, 'live-hub') ?? process.env.PUSHME_LIVE_HUB;
   const liveRaw = getFlag(flags, 'live') ?? process.env.PUSHME_LIVE_PORT;
   const liveEnabled = Boolean(liveRaw && liveRaw !== 'false');
+
+  let hubClient: LiveHubClient | null = null;
+  let detachHub: (() => void) | null = null;
+  if (liveHubUrl && liveHubUrl !== 'false') {
+    hubClient = new LiveHubClient(liveHubUrl, { agentId, agentLabel });
+    const connected = await hubClient.connect();
+    if (connected) {
+      ({ detach: detachHub } = hubClient.attachSession(session));
+      console.error(`[pushme-live] Connected to Swarm Hub at ${hubClient.wsUrl}`);
+    } else {
+      await hubClient.close().catch(() => {});
+      hubClient = null;
+    }
+  }
 
   if (!liveEnabled && !exportPath) {
     return {
       server: null,
       keepOpen: false,
       exportIfConfigured: async () => {},
-      close: async () => {},
+      close: async () => {
+        detachHub?.();
+        await hubClient?.close().catch(() => {});
+      },
     };
   }
 
@@ -106,6 +125,8 @@ async function setupLiveForSession(
       await exportIfConfigured().catch(() => {});
       detach();
       await server.close();
+      detachHub?.();
+      await hubClient?.close().catch(() => {});
     },
   };
 }
@@ -534,11 +555,42 @@ async function runDoctorMode(args: string[]): Promise<void> {
   }
 }
 
+async function runLiveHubMode(argv: string[]): Promise<void> {
+  const { flags } = parseFlags(argv);
+  const portRaw = getFlag(flags, 'port') ?? process.env.PUSHME_LIVE_PORT;
+  const parsedPort = portRaw ? Number(portRaw) : 19888;
+  const port = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 19888;
+  const exportPath = getFlag(flags, 'export') ?? getFlag(flags, 'live-export');
+
+  const server = new PushmeLiveServer({ port });
+  const started = await server.start();
+  console.log(`PushMe Swarm Live Hub running (zero-screenshot):`);
+  console.log(`  Viewer URL : ${started.url}`);
+  console.log(`  Ingest WS  : ${started.ingestUrl}`);
+  console.log('Press Ctrl+C to stop' + (exportPath ? ` and export replay to ${exportPath}` : '') + '.');
+
+  await new Promise<void>((resolve) => {
+    const done = () => resolve();
+    process.once('SIGINT', done);
+    process.once('SIGTERM', done);
+  });
+
+  try {
+    if (exportPath) {
+      const saved = await server.exportReplayToFile(exportPath);
+      console.error(`[pushme-live] Zero-screenshot replay HTML written to: ${saved}`);
+    }
+  } finally {
+    await server.close();
+  }
+}
+
 function printHelp(): void {
   console.log(`PushMe — Zero-Screenshot Semantic AI Testing & UI/UX Audit Platform (Web / Electron / Tauri / Windows UIA)
 
 Usage:
   pushme [mcp]                                      Start MCP Server on stdio (26 tools)
+  pushme live [--port 19888] [--export out.html]    Start persistent Swarm Live Hub for multi-agent viewing
   pushme --version                                  Print PushMe version
   pushme doctor [--json]                            Check local Node / Chromium / Win UIA / macOS AX / Cargo / Mobile readiness
   pushme analyze <project-dir> [--out file]         Scan Web / Electron / Tauri repo (routes, commands/APIs, i18n, nav graph)
@@ -557,6 +609,9 @@ Usage:
     --project <dir>                                 Load AppMap + i18n dictionary for proactive healing
     --sandbox --sandbox-env KEY=DIR --backup <p>  Isolate user dirs, map env subdirs & backup/restore host data
     --report <report.html> --json <report.json>     Write zero-screenshot trace reports
+    --live [port] --live-hub <url>                  Stream zero-screenshot UI + Swarm Cursors to browser viewer
+    --live-export <replay.html> --live-keep-open    Export interactive zero-screenshot replay or keep viewer open
+    --agent-id <id> --agent-label <label>           Identify worker cursor in Swarm Live Hub
     --var KEY=VALUE                                 Pass variable for \${KEY} interpolation
   pushme audit --views "A,B,C" [target opts]        Multi-view semantic/IPC/HTTP/layout audit
     --baseline <prev.json> --fail-on-regression     Compare against baseline & enforce CI gate
@@ -582,6 +637,10 @@ async function main(): Promise<void> {
   }
   if (sub === 'doctor') {
     await runDoctorMode(args.slice(1));
+    return;
+  }
+  if (sub === 'live') {
+    await runLiveHubMode(args.slice(1));
     return;
   }
   if (sub === 'analyze') {

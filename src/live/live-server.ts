@@ -9,6 +9,7 @@ import type {
   LiveCursorPoint,
   LiveEvent,
   LiveHydratedState,
+  LiveIngestMessage,
   LiveServerOptions,
   LiveSurfaceMeta,
   LiveSurfaceState,
@@ -27,9 +28,28 @@ const ROLE_COLORS: Record<string, string> = {
 };
 
 const SWARM_PALETTE = ['#a855f7', '#06b6d4', '#22c55e', '#f59e0b', '#ec4899', '#38bdf8', '#84cc16', '#f97316'];
+const CONTENTION_WINDOW_MS = 2000;
 
 function buildSurfaceKey(sessionId: string, surface: LiveSurfaceMeta): string {
+  if (surface.kind === 'web' && surface.url) {
+    try {
+      const parsed = new URL(surface.url);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return `web:${parsed.origin}${parsed.pathname}`;
+      }
+    } catch {}
+  }
   return `${sessionId}:${surface.surfaceId}`;
+}
+
+function boxesOverlap(
+  a?: { x: number; y: number; width: number; height: number },
+  b?: { x: number; y: number; width: number; height: number }
+): boolean {
+  if (!a || !b) return false;
+  const ox = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const oy = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  return ox > 0 && oy > 0;
 }
 
 export class PushmeLiveServer {
@@ -38,7 +58,10 @@ export class PushmeLiveServer {
   private readonly maxTimelineFrames: number;
   private httpServer: http.Server | null = null;
   private viewerWss: WebSocketServer | null = null;
+  private ingestWss: WebSocketServer | null = null;
   private viewerClients = new Set<WebSocket>();
+  private ingestClients = new Set<WebSocket>();
+  private ingestSocketAgents = new Map<WebSocket, Set<string>>();
   private boundPort = 0;
 
   private seq = 0;
@@ -67,17 +90,23 @@ export class PushmeLiveServer {
     return `ws://${this.host}:${this.boundPort}/ws`;
   }
 
+  get ingestUrl(): string {
+    return `ws://${this.host}:${this.boundPort}/ws/ingest`;
+  }
+
   get clientCount(): number {
     return this.viewerClients.size;
   }
 
-  async start(): Promise<{ url: string; wsUrl: string; port: number }> {
+  async start(): Promise<{ url: string; wsUrl: string; ingestUrl: string; port: number }> {
     if (this.httpServer) {
-      return { url: this.url, wsUrl: this.wsUrl, port: this.boundPort };
+      return { url: this.url, wsUrl: this.wsUrl, ingestUrl: this.ingestUrl, port: this.boundPort };
     }
 
     const viewerWss = new WebSocketServer({ noServer: true });
+    const ingestWss = new WebSocketServer({ noServer: true });
     this.viewerWss = viewerWss;
+    this.ingestWss = ingestWss;
 
     viewerWss.on('connection', (ws) => {
       this.viewerClients.add(ws);
@@ -96,6 +125,47 @@ export class PushmeLiveServer {
       });
     });
 
+    ingestWss.on('connection', (ws) => {
+      this.ingestClients.add(ws);
+      const ownedAgents = new Set<string>();
+      this.ingestSocketAgents.set(ws, ownedAgents);
+
+      ws.on('message', (raw) => {
+        let msg: LiveIngestMessage;
+        try {
+          msg = JSON.parse(raw.toString()) as LiveIngestMessage;
+        } catch {
+          return;
+        }
+        if (msg.type === 'register' && msg.agent?.agentId) {
+          ownedAgents.add(msg.agent.agentId);
+          this.registerAgent(msg.agent);
+        } else if (msg.type === 'event' && msg.event) {
+          if (msg.event.agent?.agentId) {
+            ownedAgents.add(msg.event.agent.agentId);
+          }
+          this.ingestEvent(msg.event);
+        } else if (msg.type === 'unregister' && msg.agentId) {
+          ownedAgents.delete(msg.agentId);
+          this.unregisterAgent(msg.agentId);
+        }
+      });
+
+      const cleanupSocket = () => {
+        this.ingestClients.delete(ws);
+        const agents = this.ingestSocketAgents.get(ws);
+        this.ingestSocketAgents.delete(ws);
+        if (agents) {
+          for (const agentId of agents) {
+            this.unregisterAgent(agentId);
+          }
+        }
+      };
+
+      ws.on('close', cleanupSocket);
+      ws.on('error', cleanupSocket);
+    });
+
     const server = http.createServer((req, res) => {
       this.handleHttpRequest(req, res);
     });
@@ -105,6 +175,12 @@ export class PushmeLiveServer {
       if (reqUrl.pathname === '/ws') {
         viewerWss.handleUpgrade(req, socket, head, (ws) => {
           viewerWss.emit('connection', ws, req);
+        });
+        return;
+      }
+      if (reqUrl.pathname === '/ws/ingest') {
+        ingestWss.handleUpgrade(req, socket, head, (ws) => {
+          ingestWss.emit('connection', ws, req);
         });
         return;
       }
@@ -128,7 +204,7 @@ export class PushmeLiveServer {
     });
 
     this.httpServer = server;
-    return { url: this.url, wsUrl: this.wsUrl, port: this.boundPort };
+    return { url: this.url, wsUrl: this.wsUrl, ingestUrl: this.ingestUrl, port: this.boundPort };
   }
 
   protected handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
@@ -163,7 +239,9 @@ export class PushmeLiveServer {
         JSON.stringify({
           ok: true,
           url: this.url,
+          ingestUrl: this.ingestUrl,
           clients: this.viewerClients.size,
+          ingestClients: this.ingestClients.size,
           agents: this.agents.size,
           surfaces: this.surfaces.size,
           timelineLength: this.timeline.length,
@@ -213,12 +291,24 @@ export class PushmeLiveServer {
     return { detach };
   }
 
+  private resolveAgentColor(agent: LiveAgentMeta): string {
+    const existing = this.agents.get(agent.agentId);
+    if (existing?.color) return existing.color;
+    const usedColors = new Set([...this.agents.values()].map((a) => a.color));
+    if (agent.color && !usedColors.has(agent.color)) {
+      return agent.color;
+    }
+    const free = SWARM_PALETTE.find((c) => !usedColors.has(c));
+    return free ?? agent.color ?? SWARM_PALETTE[this.agents.size % SWARM_PALETTE.length];
+  }
+
   registerAgent(agent: LiveAgentMeta): void {
-    const color = agent.color || SWARM_PALETTE[this.agents.size % SWARM_PALETTE.length];
+    const color = this.resolveAgentColor(agent);
     this.agents.set(agent.agentId, { ...agent, color });
   }
 
   unregisterAgent(agentId: string): void {
+    if (!this.agents.has(agentId)) return;
     this.agents.delete(agentId);
     for (const [key, cursor] of this.cursors.entries()) {
       if (cursor.agentId === agentId) {
@@ -228,9 +318,27 @@ export class PushmeLiveServer {
     this.broadcast({ type: 'agent:left', agentId, timestamp: Date.now() });
   }
 
+  private applyContention(surfaceKey: string, activeCursor: LiveCursorPoint): void {
+    const contended: string[] = [];
+    for (const other of this.cursors.values()) {
+      if (other.agentId === activeCursor.agentId) continue;
+      if (other.surfaceKey !== surfaceKey) continue;
+      if (Math.abs(activeCursor.timestamp - other.timestamp) > CONTENTION_WINDOW_MS) continue;
+      const sameRef = Boolean(activeCursor.ref && other.ref && activeCursor.ref === other.ref);
+      const overlap = boxesOverlap(activeCursor.bbox, other.bbox);
+      if (sameRef || overlap) {
+        contended.push(other.agentId);
+        const prevOther = other.contendedWith ?? [];
+        if (!prevOther.includes(activeCursor.agentId)) {
+          other.contendedWith = [...prevOther, activeCursor.agentId];
+        }
+      }
+    }
+    activeCursor.contendedWith = contended.length > 0 ? contended : undefined;
+  }
+
   ingestEvent(event: LiveEvent): void {
-    const existingAgent = this.agents.get(event.agent.agentId);
-    const agentColor = existingAgent?.color ?? event.agent.color ?? SWARM_PALETTE[this.agents.size % SWARM_PALETTE.length];
+    const agentColor = this.resolveAgentColor(event.agent);
     const normalizedAgent: LiveAgentMeta = { ...event.agent, color: agentColor };
     this.agents.set(normalizedAgent.agentId, normalizedAgent);
 
@@ -282,7 +390,7 @@ export class PushmeLiveServer {
     } else if (event.type === 'action:start') {
       const x = event.center?.x ?? (event.bbox ? Math.round(event.bbox.x + event.bbox.width / 2) : 0);
       const y = event.center?.y ?? (event.bbox ? Math.round(event.bbox.y + event.bbox.height / 2) : 0);
-      const roleColor = ROLE_COLORS.actuator;
+      const roleColor = this.agents.size > 1 ? agentColor : ROLE_COLORS.actuator;
       cursor = {
         x,
         y,
@@ -304,6 +412,7 @@ export class PushmeLiveServer {
         surfaceKey,
         timestamp: event.timestamp,
       };
+      this.applyContention(surfaceKey, cursor);
       this.cursors.set(`${cursor.agentId}:${cursor.role}`, cursor);
       frame = {
         seq: ++this.seq,
@@ -330,6 +439,7 @@ export class PushmeLiveServer {
 
       const x = event.center?.x ?? (event.bbox ? Math.round(event.bbox.x + event.bbox.width / 2) : 0);
       const y = event.center?.y ?? (event.bbox ? Math.round(event.bbox.y + event.bbox.height / 2) : 0);
+      const roleColor = this.agents.size > 1 ? agentColor : ROLE_COLORS.actuator;
       cursor = {
         x,
         y,
@@ -340,7 +450,7 @@ export class PushmeLiveServer {
         role: 'actuator',
         agentId: normalizedAgent.agentId,
         agentLabel: normalizedAgent.label,
-        color: ROLE_COLORS.actuator,
+        color: roleColor,
         status: event.ok ? 'ok' : 'error',
         detail: event.error ?? event.warning,
         textPreview:
@@ -351,6 +461,7 @@ export class PushmeLiveServer {
         surfaceKey,
         timestamp: event.timestamp,
       };
+      this.applyContention(surfaceKey, cursor);
       this.cursors.set(`${cursor.agentId}:${cursor.role}`, cursor);
       frame = {
         seq: ++this.seq,
@@ -389,6 +500,7 @@ export class PushmeLiveServer {
         surfaceKey,
         timestamp: event.timestamp,
       };
+      this.applyContention(surfaceKey, cursor);
       this.cursors.set(`${cursor.agentId}:${cursor.role}`, cursor);
       frame = {
         seq: ++this.seq,
@@ -533,9 +645,23 @@ export class PushmeLiveServer {
     }
     this.viewerClients.clear();
 
+    for (const ws of [...this.ingestClients]) {
+      try {
+        ws.terminate();
+      } catch {}
+    }
+    this.ingestClients.clear();
+    this.ingestSocketAgents.clear();
+
     if (this.viewerWss) {
       const wss = this.viewerWss;
       this.viewerWss = null;
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+
+    if (this.ingestWss) {
+      const wss = this.ingestWss;
+      this.ingestWss = null;
       await new Promise<void>((resolve) => wss.close(() => resolve()));
     }
 

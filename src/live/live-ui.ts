@@ -163,6 +163,37 @@ html, body {
   border-color: var(--accent);
   background: rgba(96, 165, 250, 0.14);
 }
+.agent-roster {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.agent-chip.active {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgba(96, 165, 250, 0.16);
+}
+.agent-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
 .main-wrap {
   display: flex;
   flex-direction: column;
@@ -792,6 +823,7 @@ html, body {
     diagOpen: false,
     hoverRef: null,
     activeRef: null,
+    focusAgentId: null,
     activeInputDiff: null,
     playing: false,
     playTimer: null,
@@ -944,20 +976,35 @@ html, body {
       els.routePill.style.display = 'none';
     }
 
-    if (keys.length <= 1) {
+    const agentList = Object.values(state.agents);
+    if (keys.length <= 1 && agentList.length <= 1) {
       els.surfaceStrip.innerHTML = '';
     } else {
-      els.surfaceStrip.innerHTML = keys.map((k) => {
+      const surfaceHtml = keys.map((k) => {
         const s = state.surfaces[k];
         const count = Object.values(state.cursors).filter((c) => c.surfaceKey === k && Date.now() - c.timestamp < 15000).length;
         const cls = k === state.activeSurfaceKey ? 'surface-tab active' : 'surface-tab';
         return '<button class="' + cls + '" data-surface-key="' + escHtml(k) + '">[' + escHtml(s.surface.kind) + '] ' + escHtml(s.surface.title || s.surface.surfaceId) + (count ? ' (' + count + ')' : '') + '</button>';
       }).join('');
+      const rosterHtml = agentList.length > 0
+        ? '<div class="agent-roster">' + agentList.map((a) => {
+            const cls = state.focusAgentId === a.agentId ? 'agent-chip active' : 'agent-chip';
+            return '<button class="' + cls + '" data-agent-id="' + escHtml(a.agentId) + '" title="Filter/highlight ' + escHtml(a.label) + '"><span class="agent-dot" style="background:' + escHtml(a.color) + '"></span>' + escHtml(a.label) + '</button>';
+          }).join('') + '</div>'
+        : '';
+      els.surfaceStrip.innerHTML = surfaceHtml + rosterHtml;
       els.surfaceStrip.querySelectorAll('[data-surface-key]').forEach((btn) => {
         btn.addEventListener('click', () => {
           state.activeSurfaceKey = btn.getAttribute('data-surface-key');
           state.gridMode = false;
           syncToggleButtons();
+          renderAll();
+        });
+      });
+      els.surfaceStrip.querySelectorAll('[data-agent-id]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const aid = btn.getAttribute('data-agent-id');
+          state.focusAgentId = state.focusAgentId === aid ? null : aid;
           renderAll();
         });
       });
@@ -1443,7 +1490,17 @@ html, body {
       pill.style.color = c.status === 'error' ? '#ffffff' : '#090d16';
 
       const ageMs = now - (c.timestamp || now);
-      anim.node.style.opacity = state.autoFollow && ageMs > 10000 ? '0.35' : '1';
+      const dimmedByFilter = state.focusAgentId && c.agentId !== state.focusAgentId;
+      anim.node.style.opacity = dimmedByFilter ? '0.2' : (state.autoFollow && ageMs > 10000 ? '0.35' : '1');
+    }
+
+    const contended = activeCursors.filter((c) => c.contendedWith && c.contendedWith.length > 0);
+    if (contended.length > 0) {
+      els.cursorStatus.style.color = '#f59e0b';
+      els.cursorStatus.textContent = '⚠ Contention (' + contended.map((c) => c.ref || c.agentLabel).join(', ') + ')';
+    } else {
+      els.cursorStatus.style.color = '';
+      els.cursorStatus.textContent = activeCursors.length > 1 ? activeCursors.length + ' active cursors' : 'Zero-Screenshot Geometry';
     }
 
     for (const [id, anim] of cursorAnims.entries()) {

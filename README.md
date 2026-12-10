@@ -170,6 +170,11 @@ pushme run ./examples/hybrid-native-smoke.yaml --app-type native --window-title 
 
 # 6. Multi-view health check + regression gate against a baseline
 pushme audit --name "My App" --views "Home,Settings" --bridge ws://127.0.0.1:19876 --baseline ./reports/baseline.json --fail-on-regression --html ./reports/audit.html
+
+# 7. Real-time zero-screenshot Swarm Viewer (single run or multi-agent hub)
+pushme run ./examples/web-smoke.yaml --url http://localhost:3000 --headless --live 19888 --live-export ./reports/replay.html
+pushme live --port 19888
+pushme run ./examples/web-smoke.yaml --url http://localhost:3000 --headless --live-hub ws://127.0.0.1:19888 --agent-id worker-1 --agent-label "Worker 1"
 ```
 
 See sample flows in [`examples/`](./examples/) — including [`web-smoke.yaml`](./examples/web-smoke.yaml), [`cc-switch-smoke.yaml`](./examples/cc-switch-smoke.yaml), and [`hybrid-native-smoke.yaml`](./examples/hybrid-native-smoke.yaml).
@@ -193,6 +198,7 @@ pushme/
 │   ├── sandbox/      # Clean user-dir sandbox & automatic backup/restore
 │   ├── doctor/       # `pushme doctor` environment check
 │   ├── mcp/          # MCP Server (26 tools)
+│   ├── live/         # Zero-screenshot live viewer, Swarm Cursors & offline replay
 │   └── report/       # Zero-screenshot HTML/Markdown/JSON reports
 ├── crates/
 │   ├── tauri-plugin-pushme/  # Rust bridge crate for macOS/Linux/Windows Tauri

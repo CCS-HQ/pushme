@@ -1,10 +1,14 @@
 import fs from 'node:fs/promises';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { AutoHealer } from '../src/ai/auto-healer.js';
+import { findChromiumBinary } from '../src/cdp/launcher.js';
 import { buildNativeSnapshot } from '../src/drivers/native-common.js';
+import { LiveHubClient, normalizeIngestWsUrl } from '../src/live/live-client.js';
 import { PushmeLiveServer } from '../src/live/live-server.js';
 import { normalizeBoxToOrigin } from '../src/live/replay-export.js';
 import type { LiveViewerServerMessage } from '../src/live/types.js';
@@ -360,4 +364,196 @@ describe('live-viewer (Phase 2)', () => {
       await session.close(false);
     }
   });
+});
+
+describe('live-viewer (Phase 3 — Swarm Hub & Real Headless Tree BBox)', () => {
+  it('normalizes hub ingest URLs flexibly', () => {
+    expect(normalizeIngestWsUrl('http://127.0.0.1:19888')).toBe('ws://127.0.0.1:19888/ws/ingest');
+    expect(normalizeIngestWsUrl('ws://127.0.0.1:19888/ws/ingest')).toBe('ws://127.0.0.1:19888/ws/ingest');
+    expect(normalizeIngestWsUrl('127.0.0.1:19888')).toBe('ws://127.0.0.1:19888/ws/ingest');
+  });
+
+  it('aggregates multiple LiveHubClients with distinct colors, shared surface, contention detection, and clean disconnect', async () => {
+    const hub = new PushmeLiveServer({ port: 0 });
+    const sessionA = new SessionManager();
+    const sessionB = new SessionManager();
+    let clientA: LiveHubClient | null = null;
+    let clientB: LiveHubClient | null = null;
+    let viewerWs: WebSocket | null = null;
+    let detachA = () => {};
+    let detachB = () => {};
+
+    try {
+      const started = await hub.start();
+      const conn = await connectWsClient(started.wsUrl);
+      viewerWs = conn.ws;
+      await waitUntil(() => conn.messages.some((m) => m.type === 'init'));
+
+      clientA = new LiveHubClient(started.url, { agentId: 'agent-a', agentLabel: 'Worker A' });
+      clientB = new LiveHubClient(started.url, { agentId: 'agent-b', agentLabel: 'Worker B' });
+      expect(await clientA.connect()).toBe(true);
+      expect(await clientB.connect()).toBe(true);
+
+      ({ detach: detachA } = clientA.attachSession(sessionA));
+      ({ detach: detachB } = clientB.attachSession(sessionB));
+
+      const sharedSnap = makeMockSnapshot('/dashboard', 'v1');
+      const now = Date.now();
+      sessionA.emitLiveEvent({
+        type: 'snapshot:captured',
+        snapshot: sharedSnap,
+        formatted: formatSemanticSnapshot(sharedSnap),
+        surface: { surfaceId: 'tab-1', kind: 'web', title: 'Shared App', url: sharedSnap.url },
+        agent: sessionA.getLiveAgentMeta('agent'),
+        seq: 1,
+        timestamp: now,
+      });
+
+      sessionA.emitLiveEvent({
+        type: 'action:start',
+        action: 'fill',
+        ref: '@e1',
+        target: 'textbox "Endpoint"',
+        bbox: sharedSnap.elements[0].bbox,
+        center: { x: 200, y: 115 },
+        value: 'alpha',
+        agent: sessionA.getLiveAgentMeta('actuator'),
+        surface: { surfaceId: 'tab-1', kind: 'web', title: 'Shared App', url: sharedSnap.url },
+        timestamp: now + 10,
+      });
+
+      sessionB.emitLiveEvent({
+        type: 'action:start',
+        action: 'click',
+        ref: '@e1',
+        target: 'textbox "Endpoint"',
+        bbox: sharedSnap.elements[0].bbox,
+        center: { x: 200, y: 115 },
+        agent: sessionB.getLiveAgentMeta('actuator'),
+        surface: { surfaceId: 'tab-2', kind: 'web', title: 'Shared App', url: sharedSnap.url },
+        timestamp: now + 20,
+      });
+
+      // Distinct second surface from agent-b (native dialog)
+      sessionB.emitLiveEvent({
+        type: 'snapshot:captured',
+        snapshot: makeMockSnapshot('/native-dialog', 'file.txt'),
+        formatted: 'dialog "Open File"',
+        surface: {
+          surfaceId: 'hwnd-999',
+          kind: 'native',
+          title: 'Open File',
+          originOffset: { x: 100, y: 50 },
+        },
+        agent: sessionB.getLiveAgentMeta('agent'),
+        seq: 2,
+        timestamp: now + 30,
+      });
+
+      await waitUntil(() => conn.messages.filter((m) => m.type === 'frame').length >= 4);
+
+      const state = hub.getHydratedState('live');
+      expect(state.agents.length).toBe(2);
+      expect(state.agents[0].color).not.toBe(state.agents[1].color);
+      expect(Object.keys(state.surfaces).length).toBe(2);
+      expect(state.surfaces['web:http://127.0.0.1:3000/dashboard']).toBeDefined();
+
+      const cursorA = state.cursors['agent-a:actuator'];
+      const cursorB = state.cursors['agent-b:actuator'];
+      expect(cursorA).toBeDefined();
+      expect(cursorB).toBeDefined();
+      expect(cursorA.color).not.toBe(cursorB.color);
+      expect(cursorB.contendedWith).toContain('agent-a');
+
+      const healthRes = await fetch(`${started.url}/health`);
+      const health = (await healthRes.json()) as { ingestClients: number; ingestUrl: string; agents: number };
+      expect(health.ingestClients).toBe(2);
+      expect(health.ingestUrl).toBe(started.ingestUrl);
+
+      detachB();
+      await clientB.close();
+      await waitUntil(() =>
+        conn.messages.some((m) => m.type === 'agent:left' && m.agentId === 'agent-b')
+      );
+      expect(hub.getHydratedState('live').agents.map((a) => a.agentId)).toEqual(['agent-a']);
+    } finally {
+      detachA();
+      detachB();
+      if (clientA) await clientA.close();
+      if (clientB) await clientB.close();
+      if (viewerWs) viewerWs.terminate();
+      await hub.close();
+      await sessionA.close(false);
+      await sessionB.close(false);
+    }
+  });
+
+  it.runIf(Boolean(findChromiumBinary()))(
+    'streams real headless browser snapshots with SemanticTreeNode.bbox and actions without screenshots',
+    async () => {
+      const htmlServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html>
+<body style="margin:0;padding:20px;font-family:sans-serif">
+  <nav aria-label="Primary" style="padding:8px;border:1px solid #ccc">
+    <a href="#home">Home</a>
+  </nav>
+  <main style="margin-top:16px">
+    <h1>Live Probe E2E</h1>
+    <input aria-label="Project Name" placeholder="Enter name" style="width:240px;height:34px" />
+    <button id="go-btn" style="width:100px;height:36px" onclick="document.querySelector('h1').textContent='Submitted'">Submit</button>
+  </main>
+</body>
+</html>`);
+      });
+      await new Promise<void>((resolve) => htmlServer.listen(0, '127.0.0.1', () => resolve()));
+      const appPort = (htmlServer.address() as AddressInfo).port;
+      const appUrl = `http://127.0.0.1:${appPort}`;
+
+      const liveServer = new PushmeLiveServer({ port: 0, agentId: 'e2e-agent', agentLabel: 'E2E Agent' });
+      const session = new SessionManager();
+      let detach = () => {};
+
+      try {
+        await liveServer.start();
+        ({ detach } = liveServer.attachSession(session));
+
+        await session.launch({
+          targetKind: 'web',
+          url: appUrl,
+          headless: true,
+        });
+
+        await session.act({
+          action: 'fill',
+          locator: { role: 'textbox', name: 'Project Name' },
+          value: 'PushMe Live',
+        });
+        await session.act({
+          action: 'click',
+          locator: { role: 'button', name: 'Submit' },
+        });
+
+        const state = liveServer.getHydratedState('live');
+        const surface = Object.values(state.surfaces)[0];
+        expect(surface).toBeDefined();
+        expect(surface.snapshot?.tree.length).toBeGreaterThan(0);
+
+        const navNode = surface.snapshot?.tree.find((n) => n.kind === 'landmark' && n.role === 'navigation');
+        const mainNode = surface.snapshot?.tree.find((n) => n.kind === 'landmark' && n.role === 'main');
+        expect(navNode?.bbox?.width).toBeGreaterThan(0);
+        expect(mainNode?.bbox?.height).toBeGreaterThan(0);
+
+        expect(state.timeline.some((f) => f.kind === 'action:start' && f.cursor?.action === 'fill')).toBe(true);
+        expect(state.timeline.some((f) => f.kind === 'action:end' && f.ok === true && f.cursor?.action === 'click')).toBe(true);
+      } finally {
+        detach();
+        await session.close(true).catch(() => {});
+        await liveServer.close();
+        await new Promise<void>((resolve) => htmlServer.close(() => resolve()));
+      }
+    },
+    30_000
+  );
 });
