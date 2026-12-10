@@ -93,6 +93,8 @@ pnpm link --global
 claude mcp add pushme-tauri -- node /path/to/pushme/dist/cli.js
 ```
 
+> **实时观察台与回放（MCP 模式默认开启）：** 启动 MCP 服务时默认在 `http://127.0.0.1:19888` 提供零截图实时观察台与时间轴回放（若端口已被另一个 PushMe Hub 占用会自动接入同一 Swarm Hub，或自动回退空闲端口）。可通过 `PUSHME_LIVE_PORT=<port>` 指定端口或 `PUSHME_LIVE=false` 关闭。
+
 ### MCP 工具清单（26 Tools）
 
 > 内置 **26 个工具**（下文同义简称：**26 个工具**）。
@@ -172,6 +174,11 @@ pushme run ./examples/hybrid-native-smoke.yaml --app-type native --window-title 
 
 # 6. 多页面健康审计 + 基线回归检查（超出基线返回非 0 退出码）
 pushme audit --name "My App" --views "首页,设置" --bridge ws://127.0.0.1:19876 --baseline ./reports/baseline.json --fail-on-regression --html ./reports/audit.html
+
+# 7. 零截图实时观察台与多 Agent Swarm Cursors（支持离线回放导出）
+pushme run ./examples/web-smoke.yaml --url http://localhost:3000 --headless --live 19888 --live-export ./reports/replay.html
+pushme live --port 19888
+pushme run ./examples/web-smoke.yaml --url http://localhost:3000 --headless --live-hub ws://127.0.0.1:19888 --agent-id worker-1 --agent-label "Worker 1"
 ```
 
 示例 YAML 模板都在 [`examples/`](./examples/) 目录：[`web-smoke.yaml`](./examples/web-smoke.yaml)、[`cc-switch-smoke.yaml`](./examples/cc-switch-smoke.yaml)、[`hybrid-native-smoke.yaml`](./examples/hybrid-native-smoke.yaml)。
@@ -195,6 +202,7 @@ pushme/
 │   ├── sandbox/      # 测试沙盒目录隔离与宿主文件备份还原
 │   ├── doctor/       # `pushme doctor` 环境自检
 │   ├── mcp/          # MCP Server（26 个工具）
+│   ├── live/         # 零截图实时浏览器观察台、Swarm Cursors 与时间轴回放
 │   └── report/       # 零截图 HTML / Markdown / JSON 报告生成
 ├── crates/
 │   ├── tauri-plugin-pushme/  # macOS/Linux/Windows 通用 Tauri Bridge 插件

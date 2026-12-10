@@ -1061,6 +1061,7 @@ export const PROBE_SCRIPT = `(() => {
     const maxElements = options.maxElements || 250;
     const maxTextNodes = options.maxTextNodes ?? 200;
     const includeLayoutAudit = options.includeLayoutAudit !== false;
+    const includeTreeBbox = Boolean(options.includeTreeBbox);
 
     const labelForMap = new Map();
     const labelEls = document.querySelectorAll('label[for]');
@@ -1253,6 +1254,22 @@ export const PROBE_SCRIPT = `(() => {
       return f;
     }
 
+    function roundNodeBox(el, preRect) {
+      if (!includeTreeBbox) return undefined;
+      try {
+        const r = preRect || el.getBoundingClientRect();
+        if (!r || (r.width <= 0.5 && r.height <= 0.5)) return undefined;
+        return {
+          x: Math.round(r.x),
+          y: Math.round(r.y),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        };
+      } catch {
+        return undefined;
+      }
+    }
+
     function shouldEmitTextNode(el, preRect, curClip, inScrollContainer) {
       if (inScrollContainer) {
         const rect = preRect || el.getBoundingClientRect();
@@ -1356,6 +1373,7 @@ export const PROBE_SCRIPT = `(() => {
           ...(item.value !== undefined ? { value: item.value } : {}),
           ...(item.placeholder && item.placeholder !== item.name ? { placeholder: item.placeholder } : {}),
           ...(item.testId ? { testId: item.testId } : {}),
+          ...(includeTreeBbox ? { bbox: item.bbox } : {}),
           ...(nestedChildren.length > 0 ? { children: nestedChildren } : {}),
         }];
       }
@@ -1370,11 +1388,13 @@ export const PROBE_SCRIPT = `(() => {
       if (DIALOG_ROLES.has(role) || el.getAttribute('aria-modal') === 'true') {
         const name = el.getAttribute('aria-label') || getAccessibleName(el, labelForMap);
         const ownText = childNodes.length === 0 ? fastText(el, 160) : '';
+        const box = roundNodeBox(el, preRect);
         return [{
           kind: 'dialog',
           role: role === 'generic' ? 'dialog' : role,
           ...(name ? { name: truncateStr(name, 80) } : {}),
           ...(ownText ? { text: ownText } : {}),
+          ...(box ? { bbox: box } : {}),
           ...(childNodes.length > 0 ? { children: childNodes } : {}),
         }];
       }
@@ -1386,9 +1406,11 @@ export const PROBE_SCRIPT = `(() => {
       ) {
         const text = fastText(el, 160);
         if (!text && childNodes.length === 0) return [];
+        const box = roundNodeBox(el, preRect);
         return [{
           kind: 'alert',
           role: role === 'generic' ? 'alert' : role,
+          ...(box ? { bbox: box } : {}),
           ...(childNodes.length === 0 ? { text } : { children: childNodes }),
         }];
       }
@@ -1397,11 +1419,13 @@ export const PROBE_SCRIPT = `(() => {
         const text = fastText(el, 120);
         if (!text && childNodes.length === 0) return [];
         const level = /^H([1-6])$/.test(tag) ? Number(tag[1]) : Number(el.getAttribute('aria-level') || 2);
+        const box = roundNodeBox(el, preRect);
         return [{
           kind: 'heading',
           role: 'heading',
           level,
           ...(text ? { text } : {}),
+          ...(box ? { bbox: box } : {}),
           ...(childNodes.length > 0 ? { children: childNodes } : {}),
         }];
       }
@@ -1409,10 +1433,12 @@ export const PROBE_SCRIPT = `(() => {
       if (role === 'table' || role === 'grid') {
         const cap = el.querySelector('caption');
         const name = el.getAttribute('aria-label') || (cap && fastText(cap, 80)) || undefined;
+        const box = roundNodeBox(el, preRect);
         return [{
           kind: 'table',
           role,
           ...(name ? { name } : {}),
+          ...(box ? { bbox: box } : {}),
           children: childNodes,
         }];
       }
@@ -1429,15 +1455,18 @@ export const PROBE_SCRIPT = `(() => {
         if (childNodes.length === 0 && !shouldEmitTextNode(el, preRect, curClip, inScrollContainer)) {
           return [];
         }
+        const box = roundNodeBox(el, preRect);
         return [{
           kind: 'row',
           role: 'row',
           ...(cellTexts.length > 0 ? { text: cellTexts.join(' | ') } : {}),
+          ...(box ? { bbox: box } : {}),
           ...(childNodes.length > 0 ? { children: childNodes } : {}),
         }];
       }
 
       if (LANDMARK_ROLES.has(role)) {
+        const box = roundNodeBox(el, preRect);
         if (childNodes.length === 0) {
           const fallbackText = fastText(el, 120);
           if (!fallbackText) return [];
@@ -1445,6 +1474,7 @@ export const PROBE_SCRIPT = `(() => {
             kind: 'landmark',
             role,
             ...(el.getAttribute('aria-label') ? { name: truncateStr(el.getAttribute('aria-label'), 80) } : {}),
+            ...(box ? { bbox: box } : {}),
             text: fallbackText,
           }];
         }
@@ -1452,6 +1482,7 @@ export const PROBE_SCRIPT = `(() => {
           kind: 'landmark',
           role,
           ...(el.getAttribute('aria-label') ? { name: truncateStr(el.getAttribute('aria-label'), 80) } : {}),
+          ...(box ? { bbox: box } : {}),
           children: childNodes,
         }];
       }
@@ -1461,17 +1492,20 @@ export const PROBE_SCRIPT = `(() => {
         if (!shouldEmitTextNode(el, preRect, curClip, inScrollContainer)) {
           return [];
         }
+        const box = roundNodeBox(el, preRect);
         return [{
           kind: 'text',
           role: tag.toLowerCase(),
           text: ownText,
+          ...(box ? { bbox: box } : {}),
         }];
       }
       if (ownText && childNodes.length > 0) {
         if (!shouldEmitTextNode(el, preRect, curClip, inScrollContainer)) {
           return childNodes;
         }
-        return [{ kind: 'text', role: tag.toLowerCase(), text: ownText }, ...childNodes];
+        const box = roundNodeBox(el, preRect);
+        return [{ kind: 'text', role: tag.toLowerCase(), text: ownText, ...(box ? { bbox: box } : {}) }, ...childNodes];
       }
 
       return childNodes;
@@ -2191,6 +2225,7 @@ export const PROBE_SCRIPT = `(() => {
     return {
       snapshot: snapshot({
         includeLayoutAudit: opts.includeLayoutAudit ?? false,
+        includeTreeBbox: Boolean(opts.includeTreeBbox),
         maxElements: opts.maxElements,
       }),
       newIpc: getIpcTraces(opts.beforeIpcId || 0, 50),

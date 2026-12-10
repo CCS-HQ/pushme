@@ -24,7 +24,7 @@ export async function detectProjectType(projectRoot: string): Promise<ProjectTyp
 
 export async function analyzeProject(
   projectRoot: string,
-  options: { saveToFile?: boolean; appType?: 'auto' | 'tauri' | 'electron' | 'web' } = {}
+  options: { saveToFile?: boolean; appType?: 'auto' | 'tauri' | 'electron' | 'web'; detail?: 'compact' | 'full' } = {}
 ): Promise<{ appMap: AppMap; markdownSummary: string; savedPath?: string }> {
   const absRoot = path.resolve(projectRoot);
   const kind =

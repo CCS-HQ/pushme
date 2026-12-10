@@ -102,7 +102,7 @@ async function scanFileBasedRoutes(absRoot: string): Promise<FrontendRouteInfo[]
 
 export async function analyzeWebProject(
   projectRoot: string,
-  options: { saveToFile?: boolean } = {}
+  options: { saveToFile?: boolean; detail?: 'compact' | 'full' } = {}
 ): Promise<{ appMap: AppMap; markdownSummary: string; savedPath?: string }> {
   const absRoot = path.resolve(projectRoot);
   const [pkg, framework, fileRoutes, fe] = await Promise.all([
@@ -158,6 +158,6 @@ export async function analyzeWebProject(
   };
 
   const savedPath = await saveAppMapIfRequested(absRoot, appMap, options.saveToFile);
-  const markdownSummary = formatAppMapMarkdown(appMap);
+  const markdownSummary = formatAppMapMarkdown(appMap, { detail: options.detail ?? 'compact' });
   return { appMap, markdownSummary, savedPath };
 }

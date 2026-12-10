@@ -8,6 +8,8 @@ import { formatAuditMarkdown, runAppAudit } from './audit/app-auditor.js';
 import { compareAuditReports, formatBaselineDiffMarkdown } from './audit/baseline-diff.js';
 import { formatDoctorReport, runDoctor } from './doctor/doctor.js';
 import { parseFlowYaml, replayFlow, type ReplayReport } from './flow/flow-engine.js';
+import { LiveHubClient } from './live/live-client.js';
+import { PushmeLiveServer } from './live/live-server.js';
 import { createPushmeMcpServer } from './mcp/server.js';
 import { disposeOsUiaWorker } from './os/windows-uia.js';
 import { renderAuditHtml, renderFlowSuiteHtml, writeHtmlReport } from './report/html-report.js';
@@ -47,6 +49,244 @@ function parseFlags(argv: string[]): { positional: string[]; flags: Map<string, 
 function getFlag(flags: Map<string, string[]>, name: string): string | undefined {
   const vals = flags.get(name);
   return vals && vals.length > 0 ? vals[vals.length - 1] : undefined;
+}
+
+interface LiveSessionHandle {
+  server: PushmeLiveServer | null;
+  keepOpen: boolean;
+  exportIfConfigured: () => Promise<void>;
+  close: () => Promise<void>;
+}
+
+function isDisabledFlag(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const v = raw.trim().toLowerCase();
+  return v === 'false' || v === '0' || v === 'off' || v === 'no' || v === 'none';
+}
+
+async function probePushmeLiveHealth(port: number): Promise<{ ok: boolean; ingestUrl?: string } | null> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      signal: AbortSignal.timeout(500),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ok?: boolean; ingestUrl?: string };
+    if (data?.ok && data.ingestUrl) {
+      return { ok: true, ingestUrl: data.ingestUrl };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function setupLiveForSession(
+  session: SessionManager,
+  flags: Map<string, string[]>,
+  options: { defaultEnabled?: boolean } = {}
+): Promise<LiveSessionHandle> {
+  const agentId = getFlag(flags, 'agent-id') ?? process.env.PUSHME_AGENT_ID;
+  const agentLabel = getFlag(flags, 'agent-label') ?? process.env.PUSHME_AGENT_LABEL;
+  if (agentId || agentLabel) {
+    session.configureLive({ agentId, agentLabel });
+  }
+
+  const keepOpen = getFlag(flags, 'live-keep-open') === 'true';
+  const exportPath = getFlag(flags, 'live-export');
+  const liveHubUrl = getFlag(flags, 'live-hub') ?? process.env.PUSHME_LIVE_HUB;
+  const liveCliFlag = getFlag(flags, 'live');
+  const liveEnvPort = process.env.PUSHME_LIVE_PORT;
+  const liveEnvToggle = process.env.PUSHME_LIVE;
+  const liveRaw = liveCliFlag ?? liveEnvPort ?? liveEnvToggle;
+
+  const explicitlyDisabled =
+    isDisabledFlag(liveCliFlag) ||
+    (!liveCliFlag && (isDisabledFlag(liveEnvPort) || isDisabledFlag(liveEnvToggle)));
+
+  let hubClient: LiveHubClient | null = null;
+  let detachHub: (() => void) | null = null;
+  if (liveHubUrl && !isDisabledFlag(liveHubUrl)) {
+    hubClient = new LiveHubClient(liveHubUrl, { agentId, agentLabel });
+    const connected = await hubClient.connect();
+    if (connected) {
+      ({ detach: detachHub } = hubClient.attachSession(session));
+      console.error(`[pushme-live] Connected to Swarm Hub at ${hubClient.wsUrl}`);
+    } else {
+      await hubClient.close().catch(() => {});
+      hubClient = null;
+    }
+  }
+
+  const liveEnabled =
+    !explicitlyDisabled &&
+    (Boolean(liveRaw && liveRaw !== 'false') || (Boolean(options.defaultEnabled) && !hubClient));
+
+  if (!liveEnabled && !exportPath) {
+    return {
+      server: null,
+      keepOpen: false,
+      exportIfConfigured: async () => {},
+      close: async () => {
+        detachHub?.();
+        await hubClient?.close().catch(() => {});
+      },
+    };
+  }
+
+  const parsedPort = !liveRaw || liveRaw === 'true' ? 19888 : Number(liveRaw);
+  const preferredPort = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 19888;
+
+  let activeServer: PushmeLiveServer | null = null;
+  let detachServer: (() => void) | null = null;
+  let failoverTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+  let exported = false;
+
+  const exportIfConfigured = async () => {
+    if (exported || !exportPath || !activeServer) return;
+    exported = true;
+    const saved = await activeServer.exportReplayToFile(exportPath);
+    console.error(`[pushme-live] Zero-screenshot replay HTML written to: ${saved}`);
+  };
+
+  const cleanupHubClient = async () => {
+    detachHub?.();
+    detachHub = null;
+    if (hubClient) {
+      const old = hubClient;
+      hubClient = null;
+      await old.close().catch(() => {});
+    }
+  };
+
+  const scheduleFailover = () => {
+    if (disposed || failoverTimer) return;
+    void cleanupHubClient();
+    const delayMs = 150 + Math.floor(Math.random() * 120);
+    failoverTimer = setTimeout(() => {
+      failoverTimer = null;
+      if (disposed) return;
+      void attemptBindOrJoin(true).catch((err) => {
+        console.error(
+          `[pushme-live] Failover live viewer restart failed: ${
+            err instanceof Error ? err.message : err
+          }`
+        );
+      });
+    }, delayMs);
+    failoverTimer.unref();
+  };
+
+  const attemptBindOrJoin = async (isFailover = false): Promise<void> => {
+    if (disposed) return;
+    const candidate = new PushmeLiveServer({
+      port: preferredPort,
+      agentId,
+      agentLabel,
+    });
+    try {
+      const started = await candidate.start();
+      if (disposed) {
+        await candidate.close().catch(() => {});
+        return;
+      }
+      await cleanupHubClient();
+      activeServer = candidate;
+      ({ detach: detachServer } = activeServer.attachSession(session));
+      console.error(
+        `[pushme-live] ${
+          isFailover ? 'Hub disconnected; promoted to Swarm Hub leader at' : 'Zero-screenshot live viewer ready at'
+        } ${started.url}`
+      );
+      return;
+    } catch (err) {
+      await candidate.close().catch(() => {});
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EADDRINUSE' && options.defaultEnabled && preferredPort > 0) {
+        const health = await probePushmeLiveHealth(preferredPort);
+        if (disposed) return;
+        if (health?.ingestUrl) {
+          const joinedHub = new LiveHubClient(health.ingestUrl, {
+            agentId,
+            agentLabel,
+            onDisconnect: scheduleFailover,
+          });
+          if (await joinedHub.connect()) {
+            if (disposed) {
+              await joinedHub.close().catch(() => {});
+              return;
+            }
+            hubClient = joinedHub;
+            ({ detach: detachHub } = joinedHub.attachSession(session));
+            console.error(
+              `[pushme-live] Attached MCP session to existing Swarm Hub at http://127.0.0.1:${preferredPort}`
+            );
+            return;
+          }
+          await joinedHub.close().catch(() => {});
+        }
+        const fallbackServer = new PushmeLiveServer({ port: 0, agentId, agentLabel });
+        const fallback = await fallbackServer.start();
+        if (disposed) {
+          await fallbackServer.close().catch(() => {});
+          return;
+        }
+        activeServer = fallbackServer;
+        ({ detach: detachServer } = activeServer.attachSession(session));
+        console.error(
+          `[pushme-live] Port ${preferredPort} busy; zero-screenshot live viewer ready at ${fallback.url}`
+        );
+        return;
+      }
+      if (options.defaultEnabled) {
+        console.error(
+          `[pushme-live] Failed to start live viewer on port ${preferredPort}: ${
+            err instanceof Error ? err.message : err
+          }`
+        );
+        return;
+      }
+      throw err;
+    }
+  };
+
+  if (liveEnabled) {
+    await attemptBindOrJoin(false);
+  } else if (exportPath) {
+    activeServer = new PushmeLiveServer({ port: preferredPort, agentId, agentLabel });
+    ({ detach: detachServer } = activeServer.attachSession(session));
+  }
+
+  return {
+    server: liveEnabled ? activeServer : null,
+    keepOpen: liveEnabled && keepOpen && Boolean(activeServer),
+    exportIfConfigured,
+    close: async () => {
+      disposed = true;
+      if (failoverTimer) {
+        clearTimeout(failoverTimer);
+        failoverTimer = null;
+      }
+      await exportIfConfigured().catch(() => {});
+      detachServer?.();
+      detachServer = null;
+      if (activeServer) {
+        const srv = activeServer;
+        activeServer = null;
+        await srv.close().catch(() => {});
+      }
+      await cleanupHubClient();
+    },
+  };
+}
+
+async function waitForInterrupt(url: string): Promise<void> {
+  console.error(`[pushme-live] Keeping live viewer open at ${url} (press Ctrl+C to exit)...`);
+  await new Promise<void>((resolve) => {
+    const done = () => resolve();
+    process.once('SIGINT', done);
+    process.once('SIGTERM', done);
+  });
 }
 
 async function waitForHydration(session: SessionManager, timeoutMs = 25_000): Promise<void> {
@@ -184,14 +424,17 @@ async function collectFlowFiles(targetPath: string): Promise<string[]> {
     .sort();
 }
 
-async function runMcpMode(): Promise<void> {
+async function runMcpMode(argv: string[] = []): Promise<void> {
+  const { flags } = parseFlags(argv);
   const { server, session } = createPushmeMcpServer();
+  const live = await setupLiveForSession(session, flags, { defaultEnabled: true });
   const transport = new StdioServerTransport();
 
   let shuttingDown = false;
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    await live.close().catch(() => {});
     await session.close(true).catch(() => {});
     await server.close().catch(() => {});
     process.exit(0);
@@ -250,6 +493,7 @@ async function runFlowsMode(argv: string[]): Promise<void> {
   const captureSnapshots = Boolean(reportHtml) || getFlag(flags, 'snapshots') === 'true';
 
   const session = new SessionManager();
+  const live = await setupLiveForSession(session, flags);
   let launchedByUs = false;
   const reports: ReplayReport[] = [];
 
@@ -291,7 +535,12 @@ async function runFlowsMode(argv: string[]): Promise<void> {
       await fs.writeFile(abs, JSON.stringify(reports, null, 2), 'utf8');
       console.log(`JSON Report written to: ${abs}`);
     }
+    await live.exportIfConfigured();
+    if (live.keepOpen && live.server) {
+      await waitForInterrupt(live.server.url);
+    }
   } finally {
+    await live.close().catch(() => {});
     await session.close(launchedByUs).catch(() => {});
   }
 
@@ -322,6 +571,7 @@ async function runAuditMode(argv: string[]): Promise<void> {
   const allowNewBursts = getFlag(flags, 'allow-new-bursts') === 'true';
 
   const session = new SessionManager();
+  const live = await setupLiveForSession(session, flags);
   let launchedByUs = false;
   let gateFailed = false;
 
@@ -369,7 +619,12 @@ async function runAuditMode(argv: string[]): Promise<void> {
     }
 
     console.log(md);
+    await live.exportIfConfigured();
+    if (live.keepOpen && live.server) {
+      await waitForInterrupt(live.server.url);
+    }
   } finally {
+    await live.close().catch(() => {});
     await session.close(launchedByUs).catch(() => {});
   }
 
@@ -388,6 +643,7 @@ async function runExploreMode(argv: string[]): Promise<void> {
   const jsonPath = getFlag(flags, 'json');
 
   const session = new SessionManager();
+  const live = await setupLiveForSession(session, flags);
   let launchedByUs = false;
 
   try {
@@ -420,7 +676,12 @@ async function runExploreMode(argv: string[]): Promise<void> {
       );
     }
     console.log('\n## Synthesized Smoke YAML\n```yaml\n' + rep.generatedSmokeYaml.trimEnd() + '\n```');
+    await live.exportIfConfigured();
+    if (live.keepOpen && live.server) {
+      await waitForInterrupt(live.server.url);
+    }
   } finally {
+    await live.close().catch(() => {});
     await session.close(launchedByUs).catch(() => {});
   }
 }
@@ -443,11 +704,42 @@ async function runDoctorMode(args: string[]): Promise<void> {
   }
 }
 
+async function runLiveHubMode(argv: string[]): Promise<void> {
+  const { flags } = parseFlags(argv);
+  const portRaw = getFlag(flags, 'port') ?? process.env.PUSHME_LIVE_PORT;
+  const parsedPort = portRaw ? Number(portRaw) : 19888;
+  const port = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 19888;
+  const exportPath = getFlag(flags, 'export') ?? getFlag(flags, 'live-export');
+
+  const server = new PushmeLiveServer({ port });
+  const started = await server.start();
+  console.log(`PushMe Swarm Live Hub running (zero-screenshot):`);
+  console.log(`  Viewer URL : ${started.url}`);
+  console.log(`  Ingest WS  : ${started.ingestUrl}`);
+  console.log('Press Ctrl+C to stop' + (exportPath ? ` and export replay to ${exportPath}` : '') + '.');
+
+  await new Promise<void>((resolve) => {
+    const done = () => resolve();
+    process.once('SIGINT', done);
+    process.once('SIGTERM', done);
+  });
+
+  try {
+    if (exportPath) {
+      const saved = await server.exportReplayToFile(exportPath);
+      console.error(`[pushme-live] Zero-screenshot replay HTML written to: ${saved}`);
+    }
+  } finally {
+    await server.close();
+  }
+}
+
 function printHelp(): void {
   console.log(`PushMe — Zero-Screenshot Semantic AI Testing & UI/UX Audit Platform (Web / Electron / Tauri / Windows UIA)
 
 Usage:
-  pushme [mcp]                                      Start MCP Server on stdio (26 tools)
+  pushme [mcp]                                      Start MCP Server on stdio (26 tools) — live viewer on :19888 by default, --live false to disable
+  pushme live [--port 19888] [--export out.html]    Start persistent Swarm Live Hub for multi-agent viewing
   pushme --version                                  Print PushMe version
   pushme doctor [--json]                            Check local Node / Chromium / Win UIA / macOS AX / Cargo / Mobile readiness
   pushme analyze <project-dir> [--out file]         Scan Web / Electron / Tauri repo (routes, commands/APIs, i18n, nav graph)
@@ -466,6 +758,9 @@ Usage:
     --project <dir>                                 Load AppMap + i18n dictionary for proactive healing
     --sandbox --sandbox-env KEY=DIR --backup <p>  Isolate user dirs, map env subdirs & backup/restore host data
     --report <report.html> --json <report.json>     Write zero-screenshot trace reports
+    --live [port] --live-hub <url>                  Stream zero-screenshot UI + Swarm Cursors to browser viewer
+    --live-export <replay.html> --live-keep-open    Export interactive zero-screenshot replay or keep viewer open
+    --agent-id <id> --agent-label <label>           Identify worker cursor in Swarm Live Hub
     --var KEY=VALUE                                 Pass variable for \${KEY} interpolation
   pushme audit --views "A,B,C" [target opts]        Multi-view semantic/IPC/HTTP/layout audit
     --baseline <prev.json> --fail-on-regression     Compare against baseline & enforce CI gate
@@ -478,7 +773,7 @@ async function main(): Promise<void> {
   const sub = args[0];
 
   if (!sub || sub === 'mcp') {
-    await runMcpMode();
+    await runMcpMode(sub === 'mcp' ? args.slice(1) : args);
     return;
   }
   if (sub === '--help' || sub === '-h' || sub === 'help') {
@@ -491,6 +786,10 @@ async function main(): Promise<void> {
   }
   if (sub === 'doctor') {
     await runDoctorMode(args.slice(1));
+    return;
+  }
+  if (sub === 'live') {
+    await runLiveHubMode(args.slice(1));
     return;
   }
   if (sub === 'analyze') {

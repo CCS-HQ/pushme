@@ -65,6 +65,7 @@ export interface SemanticTreeNode {
   placeholder?: string;
   testId?: string;
   flags?: string[];
+  bbox?: BoundingBox;
   children?: SemanticTreeNode[];
 }
 
@@ -647,18 +648,45 @@ export interface ExplorationTransition {
   errors: string[];
 }
 
+export interface ExplorationDiscoveredView {
+  name: string;
+  pageKey?: string;
+  path?: string;
+  depth?: number;
+  parentView?: string;
+  route: string;
+  interactiveCount: number;
+  keyHeadings: string[];
+  ipcCommands: string[];
+  layoutIssueCount: number;
+  errorCount?: number;
+  uxScore?: number;
+}
+
+export interface ExplorationUnvisitedCandidate {
+  name: string;
+  kind: 'nav' | 'tab' | 'dialog';
+  parentView?: string;
+  reason: string;
+}
+
+export interface ExplorationCoverageSummary {
+  visitedViews: number;
+  maxDepthReached: number;
+  discoveredNavCount: number;
+  visitedNavCount: number;
+  unvisitedNavCount: number;
+  totalErrors: number;
+}
+
 export interface ExplorationReport {
   projectRoot?: string;
   exploredAt: string;
   durationMs: number;
-  discoveredViews: Array<{
-    name: string;
-    route: string;
-    interactiveCount: number;
-    keyHeadings: string[];
-    ipcCommands: string[];
-    layoutIssueCount: number;
-  }>;
+  discoveredViews: ExplorationDiscoveredView[];
   transitions: ExplorationTransition[];
   generatedSmokeYaml: string;
+  unvisitedCandidates?: ExplorationUnvisitedCandidate[];
+  skippedNoise?: string[];
+  coverage?: ExplorationCoverageSummary;
 }

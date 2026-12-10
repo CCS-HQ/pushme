@@ -1,19 +1,30 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
 import { WebSocketServer } from 'ws';
 import { findLocalSemanticCandidate } from '../src/ai/auto-healer.js';
-import { analyzeProject, detectProjectType } from '../src/analyzer/index.js';
+import { exploreApp } from '../src/ai/explorer.js';
+import { analyzeProject, detectProjectType, formatAppMapMarkdown } from '../src/analyzer/index.js';
 import { analyzeTauriProject } from '../src/analyzer/tauri-analyzer.js';
 import { compareAuditReports, formatBaselineDiffMarkdown } from '../src/audit/baseline-diff.js';
 import { BridgeClient } from '../src/bridge/bridge-client.js';
 import {
   filterAndSortCdpTargets,
   findFreePort,
+  inspectTauriBinaryFreshness,
+  parseTauriProjectLaunchMeta,
   resolveTargetKind,
 } from '../src/cdp/launcher.js';
 import { parseFlowYaml, recordedStepsToFlow, serializeFlowYaml } from '../src/flow/flow-engine.js';
+import {
+  extractLogicalPageInfo,
+  isNavNoiseLabel,
+  isTransientLoadingSnapshot,
+} from '../src/live/page-tracker.js';
+import { createPushmeMcpServer, PUSHME_MCP_INSTRUCTIONS } from '../src/mcp/server.js';
 import {
   PROBE_SCRIPT,
 } from '../src/probe/probe-script.js';
@@ -26,7 +37,7 @@ import {
 } from '../src/probe/snapshot-formatter.js';
 import { renderAuditHtml, renderFlowSuiteHtml } from '../src/report/html-report.js';
 import { createSandbox } from '../src/sandbox/sandbox-manager.js';
-import type { AppAuditReport, RawUiSnapshot, RecordedStep } from '../src/types.js';
+import type { AppAuditReport, AppMap, RawUiSnapshot, RecordedStep } from '../src/types.js';
 
 describe('snapshot-formatter', () => {
   const baseSnap: RawUiSnapshot = {
@@ -754,5 +765,589 @@ describe('flow-engine serialization and html-report', () => {
     expect(auditMd).toContain('Score: 88/100');
     expect(auditMd).toContain('light theme');
     expect(auditMd).toContain('low_contrast=1');
+  });
+});
+
+describe('fast tauri launch, compact app_analyze & MCP instructions', () => {
+  it('parses Tauri launch meta, resolves cwd-only targetKind, and tracks Rust-only binary freshness', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pushme-fast-tauri-'));
+    try {
+      const tauriDir = path.join(tmpDir, 'src-tauri');
+      const rustSrcDir = path.join(tauriDir, 'src');
+      const debugDir = path.join(tauriDir, 'target', 'debug');
+      const frontendDir = path.join(tmpDir, 'src');
+      await fs.mkdir(rustSrcDir, { recursive: true });
+      await fs.mkdir(debugDir, { recursive: true });
+      await fs.mkdir(frontendDir, { recursive: true });
+
+      await fs.writeFile(
+        path.join(tauriDir, 'tauri.conf.json'),
+        JSON.stringify({
+          productName: 'Demo App',
+          build: {
+            devUrl: 'http://localhost:3000',
+            beforeDevCommand: 'pnpm run dev:renderer',
+          },
+        }),
+        'utf8'
+      );
+      await fs.writeFile(
+        path.join(tauriDir, 'Cargo.toml'),
+        '[package]\nname = "demo-app"\nversion = "0.1.0"\n',
+        'utf8'
+      );
+      const rustMain = path.join(rustSrcDir, 'main.rs');
+      await fs.writeFile(rustMain, 'fn main() {}', 'utf8');
+
+      expect(await resolveTargetKind({ cwd: tmpDir })).toBe('tauri');
+
+      const meta = await parseTauriProjectLaunchMeta(tmpDir);
+      expect(meta).not.toBeNull();
+      expect(meta!.binName).toBe('demo-app');
+      expect(meta!.devUrl).toBe('http://localhost:3000');
+      expect(meta!.beforeDevCommand).toBe('pnpm run dev:renderer');
+
+      // Missing binary -> fresh=false
+      const missing = await inspectTauriBinaryFreshness(tmpDir, meta!.debugExePath);
+      expect(missing.exists).toBe(false);
+      expect(missing.fresh).toBe(false);
+
+      // Create binary newer than Rust sources
+      const tOld = new Date(Date.now() - 10_000);
+      const tBin = new Date(Date.now() - 4_000);
+      const tFrontend = new Date(Date.now() - 1_000);
+      await fs.utimes(rustMain, tOld, tOld);
+      await fs.utimes(path.join(tauriDir, 'Cargo.toml'), tOld, tOld);
+      await fs.utimes(path.join(tauriDir, 'tauri.conf.json'), tOld, tOld);
+      await fs.writeFile(meta!.debugExePath, 'fake-exe', 'utf8');
+      await fs.utimes(meta!.debugExePath, tBin, tBin);
+
+      // Newer frontend file must NOT mark Rust binary stale
+      const appTsx = path.join(frontendDir, 'App.tsx');
+      await fs.writeFile(appTsx, 'export function App() {}', 'utf8');
+      await fs.utimes(appTsx, tFrontend, tFrontend);
+
+      const freshCheck = await inspectTauriBinaryFreshness(tmpDir, meta!.debugExePath);
+      expect(freshCheck.exists).toBe(true);
+      expect(freshCheck.fresh).toBe(true);
+
+      // Newer Rust source MUST mark binary stale
+      const tNewRust = new Date(Date.now());
+      await fs.utimes(rustMain, tNewRust, tNewRust);
+      const staleCheck = await inspectTauriBinaryFreshness(tmpDir, meta!.debugExePath);
+      expect(staleCheck.exists).toBe(true);
+      expect(staleCheck.fresh).toBe(false);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('formats compact AppMap summary significantly shorter than full mode', () => {
+    const map: AppMap = {
+      projectRoot: 'd:/Projects/demo',
+      scannedAt: '2026-12-10T00:00:00Z',
+      appName: 'Large Demo',
+      projectType: 'tauri',
+      framework: 'tauri-v2',
+      windows: [{ label: 'main', title: 'Main', width: 1000, height: 650 }],
+      commands: Array.from({ length: 100 }, (_, i) => ({
+        name: `cmd_${i}`,
+        kind: 'tauri' as const,
+        file: `src-tauri/src/cmd_${i}.rs`,
+        line: i + 1,
+        params: 'app: AppHandle, state: State<AppState>, payload: LongPayloadStruct',
+      })),
+      routes: Array.from({ length: 40 }, (_, i) => ({
+        path: `/route-${i}`,
+        file: `src/pages/Page${i}.tsx`,
+        component: `Page${i}`,
+      })),
+      pagesAndComponents: [],
+      invokeEdges: Array.from({ length: 30 }, (_, i) => ({
+        command: `cmd_${i}`,
+        file: `src/views/View${i % 18}.tsx`,
+        line: 10,
+      })),
+      testIds: Array.from({ length: 60 }, (_, i) => ({
+        id: `test-id-${i}`,
+        file: `src/views/View${i}.tsx`,
+      })),
+      i18nLocales: ['en', 'zh'],
+      i18nEntries: [{ key: 'save', translations: { en: 'Save', zh: '保存' } }],
+      i18nAliases: { save: ['保存'] },
+      navigationGraph: Array.from({ length: 50 }, (_, i) => ({
+        id: `view:v${i}`,
+        label: `View ${i}`,
+        kind: 'view' as const,
+        file: `src/views/View${i}.tsx`,
+        invokedCommands: ['cmd_0', 'cmd_1', 'cmd_2', 'cmd_3'],
+        triggers: [],
+      })),
+    };
+
+    const compact = formatAppMapMarkdown(map);
+    const full = formatAppMapMarkdown(map, { detail: 'full' });
+
+    expect(compact).toContain('i18n Locales & Bidirectional Aliases');
+    expect(compact).toContain('+80 more');
+    expect(compact).toContain('Compact summary');
+    expect(compact).not.toContain('LongPayloadStruct');
+    expect(full).toContain('LongPayloadStruct');
+    expect(compact.length).toBeLessThan(full.length * 0.55);
+  });
+
+  it('advertises concise Launch-First instructions on PushMe MCP server', async () => {
+    const { server, session } = createPushmeMcpServer();
+    const client = new Client({ name: 'instructions-test', version: '0.1.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    try {
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      const instructions = client.getInstructions();
+      expect(instructions).toBeTruthy();
+      expect(instructions).toBe(PUSHME_MCP_INSTRUCTIONS);
+      expect(instructions).toContain('LAUNCH-FIRST');
+      expect(instructions).toContain('Fast Tauri Launch');
+      expect(instructions).toContain('DEEP COVERAGE');
+    } finally {
+      await client.close().catch(() => {});
+      await server.close().catch(() => {});
+      await session.close(false).catch(() => {});
+    }
+  });
+});
+
+describe('page-tracker & multi-level exploreApp', () => {
+  it('extracts logical SPA page hierarchy, tabs, modals, loading states, and filters nav noise', () => {
+    expect(isNavNoiseLabel('跳到主要内容')).toBe(true);
+    expect(isNavNoiseLabel('收起侧栏')).toBe(true);
+    expect(isNavNoiseLabel('关闭窗口')).toBe(true);
+    expect(isNavNoiseLabel('Claude Code')).toBe(false);
+
+    const topSnap: RawUiSnapshot = {
+      capturedAt: 1,
+      title: 'CC Switch',
+      url: 'http://localhost:3000/',
+      route: '/',
+      viewport: { width: 984, height: 631 },
+      tree: [
+        {
+          kind: 'landmark',
+          role: 'navigation',
+          children: [
+            { kind: 'interactive', role: 'link', ref: '@e1', name: '跳到主要内容' },
+            { kind: 'interactive', role: 'button', ref: '@e2', name: '收起侧栏' },
+            { kind: 'interactive', role: 'button', ref: '@e3', name: 'Claude Code', flags: ['current=page'] },
+            { kind: 'interactive', role: 'button', ref: '@e4', name: '设置' },
+          ],
+        },
+        {
+          kind: 'landmark',
+          role: 'main',
+          children: [{ kind: 'heading', role: 'heading', level: 1, text: 'Claude Code' }],
+        },
+      ],
+      elements: [
+        {
+          ref: '@e1',
+          role: 'link',
+          tag: 'a',
+          name: '跳到主要内容',
+          states: { inViewport: false },
+          bbox: { x: 0, y: 0, width: 10, height: 10 },
+          locator: { role: 'link', name: '跳到主要内容' },
+        },
+        {
+          ref: '@e2',
+          role: 'button',
+          tag: 'button',
+          name: '收起侧栏',
+          states: { inViewport: true },
+          bbox: { x: 10, y: 10, width: 28, height: 28 },
+          locator: { role: 'button', name: '收起侧栏' },
+        },
+        {
+          ref: '@e3',
+          role: 'button',
+          tag: 'button',
+          name: 'Claude Code',
+          states: { inViewport: true, current: 'page' },
+          bbox: { x: 10, y: 48, width: 160, height: 28 },
+          locator: { role: 'button', name: 'Claude Code' },
+        },
+        {
+          ref: '@e4',
+          role: 'button',
+          tag: 'button',
+          name: '设置',
+          states: { inViewport: true },
+          bbox: { x: 10, y: 300, width: 160, height: 28 },
+          locator: { role: 'button', name: '设置' },
+        },
+      ],
+      scrollables: [],
+      layoutIssues: [],
+      stats: { totalInteractive: 4, visibleInteractive: 3, totalNodes: 6 },
+    };
+
+    const topInfo = extractLogicalPageInfo(topSnap);
+    expect(topInfo.title).toBe('Claude Code');
+    expect(topInfo.depth).toBe(0);
+    expect(topInfo.isLoading).toBe(false);
+    expect(topInfo.discoveredNavItems.map((i) => i.name)).toEqual(['Claude Code', '设置']);
+
+    const settingsSubSnap: RawUiSnapshot = {
+      ...topSnap,
+      tree: [
+        {
+          kind: 'landmark',
+          role: 'navigation',
+          children: [
+            { kind: 'interactive', role: 'button', ref: '@e3', name: '返回' },
+            { kind: 'text', role: 'text', text: '设置' },
+            { kind: 'interactive', role: 'button', ref: '@e4', name: '通用' },
+            { kind: 'interactive', role: 'button', ref: '@e5', name: '本地路由', flags: ['current=page'] },
+          ],
+        },
+        {
+          kind: 'landmark',
+          role: 'main',
+          children: [{ kind: 'heading', role: 'heading', level: 1, text: '本地路由' }],
+        },
+      ],
+      elements: [
+        {
+          ref: '@e5',
+          role: 'button',
+          tag: 'button',
+          name: '本地路由',
+          states: { inViewport: true, current: 'page' },
+          bbox: { x: 10, y: 90, width: 160, height: 28 },
+          locator: { role: 'button', name: '本地路由' },
+        },
+      ],
+    };
+    const subInfo = extractLogicalPageInfo(settingsSubSnap);
+    expect(subInfo.title).toBe('设置 > 本地路由');
+    expect(subInfo.depth).toBe(1);
+
+    const skillsTabSnap: RawUiSnapshot = {
+      ...topSnap,
+      tree: [
+        {
+          kind: 'landmark',
+          role: 'navigation',
+          children: [{ kind: 'interactive', role: 'button', ref: '@e3', name: 'Skills', flags: ['current=page'] }],
+        },
+        {
+          kind: 'landmark',
+          role: 'main',
+          children: [
+            { kind: 'heading', role: 'heading', level: 1, text: 'Skills' },
+            {
+              kind: 'landmark',
+              role: 'tablist',
+              children: [
+                { kind: 'interactive', role: 'tab', ref: '@e10', name: '已安装 0' },
+                { kind: 'interactive', role: 'tab', ref: '@e11', name: '仓库', flags: ['selected'] },
+              ],
+            },
+          ],
+        },
+      ],
+      elements: [
+        {
+          ref: '@e11',
+          role: 'tab',
+          tag: 'button',
+          name: '仓库',
+          states: { inViewport: true, selected: true },
+          bbox: { x: 260, y: 120, width: 80, height: 28 },
+          locator: { role: 'tab', name: '仓库' },
+        },
+      ],
+    };
+    const tabInfo = extractLogicalPageInfo(skillsTabSnap);
+    expect(tabInfo.title).toBe('Skills > 仓库');
+    expect(tabInfo.depth).toBe(1);
+
+    const modalSnap: RawUiSnapshot = {
+      ...topSnap,
+      activeTopLayer: { role: 'dialog', name: '欢迎使用 CC Switch' },
+    };
+    const modalInfo = extractLogicalPageInfo(modalSnap);
+    expect(modalInfo.title).toBe('Claude Code > 欢迎使用 CC Switch');
+
+    const loadingSnap: RawUiSnapshot = {
+      ...topSnap,
+      tree: [
+        {
+          kind: 'landmark',
+          role: 'main',
+          children: [{ kind: 'alert', role: 'status', text: '加载中...' }],
+        },
+      ],
+      elements: [],
+      stats: { totalInteractive: 0, visibleInteractive: 0, totalNodes: 3 },
+    };
+    expect(isTransientLoadingSnapshot(loadingSnap)).toBe(true);
+    expect(extractLogicalPageInfo(loadingSnap).isLoading).toBe(true);
+  });
+
+  it('explores balanced sidebar sections, level-2 sub-navs, tabs, loading transients, and modals', async () => {
+    const appItems = Array.from({ length: 8 }, (_, i) => `App-${i + 1}`);
+    let view = 'App-1';
+    let settingsTab = '通用';
+    let skillsTab = '已安装 0';
+    let modalOpen = false;
+    let loadingCounter = 0;
+
+    const makeEl = (
+      ref: string,
+      role: string,
+      name: string,
+      y: number,
+      extra: Partial<RawUiSnapshot['elements'][number]['states']> = {}
+    ): RawUiSnapshot['elements'][number] => ({
+      ref,
+      role,
+      tag: role === 'link' ? 'a' : 'button',
+      name,
+      states: { inViewport: true, ...extra },
+      bbox: { x: 12, y, width: 140, height: 24 },
+      locator: { role, name },
+    });
+
+    const buildSnap = (): RawUiSnapshot => {
+      if (view === 'Skills' && loadingCounter > 0) {
+        loadingCounter--;
+        return {
+          capturedAt: Date.now(),
+          title: 'CC Switch',
+          url: 'http://localhost:3000/',
+          route: '/',
+          viewport: { width: 1000, height: 650 },
+          tree: [
+            {
+              kind: 'landmark',
+              role: 'main',
+              children: [{ kind: 'alert', role: 'status', text: '加载中...' }],
+            },
+          ],
+          elements: [],
+          scrollables: [],
+          layoutIssues: [],
+          stats: { totalInteractive: 0, visibleInteractive: 0, totalNodes: 2 },
+        };
+      }
+
+      if (view === '设置') {
+        const subItems = ['通用', '本地路由', '网络'];
+        const navChildren = [
+          { kind: 'interactive' as const, role: 'button', ref: '@e1', name: '返回' },
+          { kind: 'text' as const, role: 'text', text: '设置' },
+          ...subItems.map((name, idx) => ({
+            kind: 'interactive' as const,
+            role: 'button',
+            ref: `@e${idx + 2}`,
+            name,
+            ...(name === settingsTab ? { flags: ['current=page'] } : {}),
+          })),
+        ];
+        const elements = [
+          makeEl('@e1', 'button', '返回', 40),
+          ...subItems.map((name, idx) =>
+            makeEl(`@e${idx + 2}`, 'button', name, 80 + idx * 30, name === settingsTab ? { current: 'page' } : {})
+          ),
+        ];
+        return {
+          capturedAt: Date.now(),
+          title: 'CC Switch',
+          url: 'http://localhost:3000/',
+          route: '/',
+          viewport: { width: 1000, height: 650 },
+          tree: [
+            { kind: 'landmark', role: 'navigation', children: navChildren },
+            {
+              kind: 'landmark',
+              role: 'main',
+              children: [{ kind: 'heading', role: 'heading', level: 1, text: settingsTab }],
+            },
+          ],
+          elements,
+          scrollables: [],
+          layoutIssues: [],
+          stats: { totalInteractive: elements.length, visibleInteractive: elements.length, totalNodes: 8 },
+        };
+      }
+
+      const navTree: RawUiSnapshot['tree'] = [
+        {
+          kind: 'landmark',
+          role: 'navigation',
+          children: [
+            { kind: 'interactive', role: 'link', ref: '@e1', name: '跳到主要内容' },
+            { kind: 'interactive', role: 'button', ref: '@e2', name: '收起侧栏' },
+            ...appItems.map((name, idx) => ({
+              kind: 'interactive' as const,
+              role: 'button',
+              ref: `@e${10 + idx}`,
+              name,
+              ...(name === view ? { flags: ['current=page'] } : {}),
+            })),
+            {
+              kind: 'interactive',
+              role: 'button',
+              ref: '@e30',
+              name: 'Skills',
+              ...(view === 'Skills' ? { flags: ['current=page'] } : {}),
+            },
+            {
+              kind: 'interactive',
+              role: 'button',
+              ref: '@e31',
+              name: '插件',
+              ...(view === '插件' ? { flags: ['current=page'] } : {}),
+            },
+            { kind: 'interactive', role: 'button', ref: '@e32', name: '设置' },
+          ],
+        },
+      ];
+
+      const elements: RawUiSnapshot['elements'] = [
+        makeEl('@e1', 'link', '跳到主要内容', 0, { inViewport: false }),
+        makeEl('@e2', 'button', '收起侧栏', 10),
+        ...appItems.map((name, idx) =>
+          makeEl(`@e${10 + idx}`, 'button', name, 40 + idx * 28, name === view ? { current: 'page' } : {})
+        ),
+        makeEl('@e30', 'button', 'Skills', 360, view === 'Skills' ? { current: 'page' } : {}),
+        makeEl('@e31', 'button', '插件', 388, view === '插件' ? { current: 'page' } : {}),
+        makeEl('@e32', 'button', '设置', 416),
+      ];
+
+      const mainChildren: NonNullable<RawUiSnapshot['tree'][number]['children']> = [
+        { kind: 'heading', role: 'heading', level: 1, text: view },
+      ];
+
+      if (view === 'Skills') {
+        const tabs = ['已安装 0', '仓库', 'skills.sh'];
+        mainChildren.push({
+          kind: 'landmark',
+          role: 'tablist',
+          children: tabs.map((t, idx) => ({
+            kind: 'interactive' as const,
+            role: 'tab',
+            ref: `@e4${idx}`,
+            name: t,
+            ...(t === skillsTab ? { flags: ['selected'] } : {}),
+          })),
+        });
+        for (const [idx, t] of tabs.entries()) {
+          elements.push(makeEl(`@e4${idx}`, 'tab', t, 140, t === skillsTab ? { selected: true } : {}));
+        }
+      } else if (view === '插件') {
+        mainChildren.push({ kind: 'interactive', role: 'button', ref: '@e50', name: '添加插件' });
+        elements.push(makeEl('@e50', 'button', '添加插件', 140));
+      }
+
+      const tree: RawUiSnapshot['tree'] = [
+        ...navTree,
+        { kind: 'landmark', role: 'main', children: mainChildren },
+      ];
+      if (modalOpen) {
+        tree.push({
+          kind: 'dialog',
+          role: 'dialog',
+          name: '添加插件弹窗',
+          children: [{ kind: 'interactive', role: 'button', ref: '@e60', name: '取消' }],
+        });
+        elements.push(makeEl('@e60', 'button', '取消', 320));
+      }
+
+      return {
+        capturedAt: Date.now(),
+        title: 'CC Switch',
+        url: 'http://localhost:3000/',
+        route: '/',
+        viewport: { width: 1000, height: 650 },
+        ...(modalOpen ? { activeTopLayer: { role: 'dialog', name: '添加插件弹窗' } } : {}),
+        tree,
+        elements,
+        scrollables: [],
+        layoutIssues: [],
+        stats: { totalInteractive: elements.length, visibleInteractive: elements.length - 1, totalNodes: 20 },
+      };
+    };
+
+    const mockSession = {
+      loadedAppMap: null,
+      setRecording: () => {},
+      emitLiveCursor: () => {},
+      getDiagnostics: async () => ({ ipcTraces: [], consoleLogs: [], layoutIssues: [] }),
+      captureSnapshot: async () => {
+        const raw = buildSnap();
+        return { raw, formatted: formatSemanticSnapshot(raw) };
+      },
+      act: async (req: { action: string; locator?: { name?: string }; key?: string }) => {
+        const name = req.locator?.name;
+        if (req.action === 'press_key' && req.key === 'Escape') {
+          modalOpen = false;
+        } else if (name === '取消') {
+          modalOpen = false;
+        } else if (name === '返回') {
+          view = 'App-1';
+        } else if (name === '收起侧栏' || name === '跳到主要内容') {
+          // no-op
+        } else if (name === 'Skills') {
+          view = 'Skills';
+          loadingCounter = 1;
+        } else if (name === '已安装 0' || name === '仓库' || name === 'skills.sh') {
+          skillsTab = name;
+        } else if (name === '添加插件') {
+          modalOpen = true;
+        } else if (name === '通用' || name === '本地路由' || name === '网络') {
+          settingsTab = name;
+        } else if (name) {
+          view = name;
+        }
+        const raw = buildSnap();
+        return {
+          ok: true,
+          snapshot: raw,
+          newIpc: [{ id: 1, cmd: `nav_${name ?? req.key}`, transport: 'tauri', status: 'ok', timestamp: Date.now() }],
+          newErrors: [],
+          diff: {
+            addedElements: [],
+            removedElements: [],
+            changedElements: [],
+            newAlerts: [],
+            newDialogs: modalOpen ? ['添加插件弹窗'] : [],
+            closedDialogs: [],
+            hasChanges: true,
+          },
+        };
+      },
+    };
+
+    const report = await exploreApp(mockSession as never, {
+      maxViews: 15,
+      maxDepth: 2,
+      maxPerGroup: 2,
+      settleMs: 100,
+    });
+
+    const paths = report.discoveredViews.map((v) => v.path);
+    expect(report.skippedNoise).toContain('跳到主要内容');
+    expect(report.skippedNoise).toContain('收起侧栏');
+    // Balanced sampling ensures bottom functional group (Skills, 插件, 设置) is visited despite 8 App-* items
+    expect(paths.some((p) => p?.startsWith('Skills'))).toBe(true);
+    expect(paths).toContain('Skills > 仓库');
+    expect(paths).toContain('插件');
+    expect(paths).toContain('插件 > 添加插件弹窗');
+    expect(paths).toContain('设置 > 本地路由');
+    expect(paths).toContain('设置 > 网络');
+    // Should not record transient "加载中..." as a view
+    expect(paths.every((p) => !p?.includes('加载中'))).toBe(true);
+    expect(report.coverage?.maxDepthReached).toBeGreaterThanOrEqual(1);
+    expect(report.unvisitedCandidates?.some((u) => u.name.startsWith('App-'))).toBe(true);
   });
 });

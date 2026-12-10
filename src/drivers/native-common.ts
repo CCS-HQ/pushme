@@ -137,7 +137,8 @@ function isBoxContained(outer: BoundingBox, inner: BoundingBox): boolean {
 export function buildNativeSnapshot(
   windowInfo: OsWindowInfo,
   controls: OsUiaElement[],
-  includeLayoutAudit = true
+  includeLayoutAudit = true,
+  includeTreeBbox = false
 ): { snapshot: RawUiSnapshot; refToControl: Map<string, OsUiaElement> } {
   const elements: SemanticElement[] = [];
   const refToControl = new Map<string, OsUiaElement>();
@@ -149,6 +150,7 @@ export function buildNativeSnapshot(
     kind: windowInfo.className === '#32770' ? 'dialog' : 'landmark',
     role: windowInfo.className === '#32770' ? 'dialog' : 'region',
     name: windowInfo.title || windowInfo.className || 'Native Window',
+    ...(includeTreeBbox ? { bbox: windowInfo.bbox } : {}),
     children: [],
   };
 
@@ -226,6 +228,7 @@ export function buildNativeSnapshot(
         ...(ctrl.value !== undefined ? { value: ctrl.value } : {}),
         ...(ctrl.automationId ? { testId: ctrl.automationId } : {}),
         ...(flags.length > 0 ? { flags } : {}),
+        ...(includeTreeBbox ? { bbox: ctrl.bbox } : {}),
       };
       parentNode.children.push(node);
       stack.push({ depth: ctrl.depth, node });
@@ -234,12 +237,14 @@ export function buildNativeSnapshot(
         kind: 'text',
         role: 'text',
         text: ctrl.name,
+        ...(includeTreeBbox ? { bbox: ctrl.bbox } : {}),
       });
     } else if (mappedRole === 'table') {
       const node: SemanticTreeNode = {
         kind: 'table',
         role: 'table',
         ...(ctrl.name ? { name: ctrl.name } : {}),
+        ...(includeTreeBbox ? { bbox: ctrl.bbox } : {}),
         children: [],
       };
       parentNode.children.push(node);
@@ -249,6 +254,7 @@ export function buildNativeSnapshot(
         kind: 'row',
         role: 'row',
         ...(ctrl.name ? { text: ctrl.name } : {}),
+        ...(includeTreeBbox ? { bbox: ctrl.bbox } : {}),
         children: [],
       };
       parentNode.children.push(node);
@@ -258,6 +264,7 @@ export function buildNativeSnapshot(
         kind: mappedRole === 'dialog' ? 'dialog' : 'landmark',
         role: mappedRole,
         ...(ctrl.name ? { name: ctrl.name } : {}),
+        ...(includeTreeBbox ? { bbox: ctrl.bbox } : {}),
         children: [],
       };
       parentNode.children.push(node);
