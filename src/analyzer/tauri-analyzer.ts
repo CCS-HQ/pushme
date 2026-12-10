@@ -44,7 +44,7 @@ function parseRustCommands(content: string, relFile: string): ProjectCommandInfo
 
 export async function analyzeTauriProject(
   projectRoot: string,
-  options: { saveToFile?: boolean } = {}
+  options: { saveToFile?: boolean; detail?: 'compact' | 'full' } = {}
 ): Promise<{ appMap: AppMap; markdownSummary: string; savedPath?: string }> {
   const absRoot = path.resolve(projectRoot);
 
@@ -134,6 +134,6 @@ export async function analyzeTauriProject(
   };
 
   const savedPath = await saveAppMapIfRequested(absRoot, appMap, options.saveToFile);
-  const markdownSummary = formatAppMapMarkdown(appMap);
+  const markdownSummary = formatAppMapMarkdown(appMap, { detail: options.detail ?? 'compact' });
   return { appMap, markdownSummary, savedPath };
 }

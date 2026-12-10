@@ -1,19 +1,24 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
 import { WebSocketServer } from 'ws';
 import { findLocalSemanticCandidate } from '../src/ai/auto-healer.js';
-import { analyzeProject, detectProjectType } from '../src/analyzer/index.js';
+import { analyzeProject, detectProjectType, formatAppMapMarkdown } from '../src/analyzer/index.js';
 import { analyzeTauriProject } from '../src/analyzer/tauri-analyzer.js';
 import { compareAuditReports, formatBaselineDiffMarkdown } from '../src/audit/baseline-diff.js';
 import { BridgeClient } from '../src/bridge/bridge-client.js';
 import {
   filterAndSortCdpTargets,
   findFreePort,
+  inspectTauriBinaryFreshness,
+  parseTauriProjectLaunchMeta,
   resolveTargetKind,
 } from '../src/cdp/launcher.js';
 import { parseFlowYaml, recordedStepsToFlow, serializeFlowYaml } from '../src/flow/flow-engine.js';
+import { createPushmeMcpServer, PUSHME_MCP_INSTRUCTIONS } from '../src/mcp/server.js';
 import {
   PROBE_SCRIPT,
 } from '../src/probe/probe-script.js';
@@ -26,7 +31,7 @@ import {
 } from '../src/probe/snapshot-formatter.js';
 import { renderAuditHtml, renderFlowSuiteHtml } from '../src/report/html-report.js';
 import { createSandbox } from '../src/sandbox/sandbox-manager.js';
-import type { AppAuditReport, RawUiSnapshot, RecordedStep } from '../src/types.js';
+import type { AppAuditReport, AppMap, RawUiSnapshot, RecordedStep } from '../src/types.js';
 
 describe('snapshot-formatter', () => {
   const baseSnap: RawUiSnapshot = {
@@ -754,5 +759,152 @@ describe('flow-engine serialization and html-report', () => {
     expect(auditMd).toContain('Score: 88/100');
     expect(auditMd).toContain('light theme');
     expect(auditMd).toContain('low_contrast=1');
+  });
+});
+
+describe('fast tauri launch, compact app_analyze & MCP instructions', () => {
+  it('parses Tauri launch meta, resolves cwd-only targetKind, and tracks Rust-only binary freshness', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pushme-fast-tauri-'));
+    try {
+      const tauriDir = path.join(tmpDir, 'src-tauri');
+      const rustSrcDir = path.join(tauriDir, 'src');
+      const debugDir = path.join(tauriDir, 'target', 'debug');
+      const frontendDir = path.join(tmpDir, 'src');
+      await fs.mkdir(rustSrcDir, { recursive: true });
+      await fs.mkdir(debugDir, { recursive: true });
+      await fs.mkdir(frontendDir, { recursive: true });
+
+      await fs.writeFile(
+        path.join(tauriDir, 'tauri.conf.json'),
+        JSON.stringify({
+          productName: 'Demo App',
+          build: {
+            devUrl: 'http://localhost:3000',
+            beforeDevCommand: 'pnpm run dev:renderer',
+          },
+        }),
+        'utf8'
+      );
+      await fs.writeFile(
+        path.join(tauriDir, 'Cargo.toml'),
+        '[package]\nname = "demo-app"\nversion = "0.1.0"\n',
+        'utf8'
+      );
+      const rustMain = path.join(rustSrcDir, 'main.rs');
+      await fs.writeFile(rustMain, 'fn main() {}', 'utf8');
+
+      expect(await resolveTargetKind({ cwd: tmpDir })).toBe('tauri');
+
+      const meta = await parseTauriProjectLaunchMeta(tmpDir);
+      expect(meta).not.toBeNull();
+      expect(meta!.binName).toBe('demo-app');
+      expect(meta!.devUrl).toBe('http://localhost:3000');
+      expect(meta!.beforeDevCommand).toBe('pnpm run dev:renderer');
+
+      // Missing binary -> fresh=false
+      const missing = await inspectTauriBinaryFreshness(tmpDir, meta!.debugExePath);
+      expect(missing.exists).toBe(false);
+      expect(missing.fresh).toBe(false);
+
+      // Create binary newer than Rust sources
+      const tOld = new Date(Date.now() - 10_000);
+      const tBin = new Date(Date.now() - 4_000);
+      const tFrontend = new Date(Date.now() - 1_000);
+      await fs.utimes(rustMain, tOld, tOld);
+      await fs.utimes(path.join(tauriDir, 'Cargo.toml'), tOld, tOld);
+      await fs.utimes(path.join(tauriDir, 'tauri.conf.json'), tOld, tOld);
+      await fs.writeFile(meta!.debugExePath, 'fake-exe', 'utf8');
+      await fs.utimes(meta!.debugExePath, tBin, tBin);
+
+      // Newer frontend file must NOT mark Rust binary stale
+      const appTsx = path.join(frontendDir, 'App.tsx');
+      await fs.writeFile(appTsx, 'export function App() {}', 'utf8');
+      await fs.utimes(appTsx, tFrontend, tFrontend);
+
+      const freshCheck = await inspectTauriBinaryFreshness(tmpDir, meta!.debugExePath);
+      expect(freshCheck.exists).toBe(true);
+      expect(freshCheck.fresh).toBe(true);
+
+      // Newer Rust source MUST mark binary stale
+      const tNewRust = new Date(Date.now());
+      await fs.utimes(rustMain, tNewRust, tNewRust);
+      const staleCheck = await inspectTauriBinaryFreshness(tmpDir, meta!.debugExePath);
+      expect(staleCheck.exists).toBe(true);
+      expect(staleCheck.fresh).toBe(false);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('formats compact AppMap summary significantly shorter than full mode', () => {
+    const map: AppMap = {
+      projectRoot: 'd:/Projects/demo',
+      scannedAt: '2026-12-10T00:00:00Z',
+      appName: 'Large Demo',
+      projectType: 'tauri',
+      framework: 'tauri-v2',
+      windows: [{ label: 'main', title: 'Main', width: 1000, height: 650 }],
+      commands: Array.from({ length: 100 }, (_, i) => ({
+        name: `cmd_${i}`,
+        kind: 'tauri' as const,
+        file: `src-tauri/src/cmd_${i}.rs`,
+        line: i + 1,
+        params: 'app: AppHandle, state: State<AppState>, payload: LongPayloadStruct',
+      })),
+      routes: Array.from({ length: 40 }, (_, i) => ({
+        path: `/route-${i}`,
+        file: `src/pages/Page${i}.tsx`,
+        component: `Page${i}`,
+      })),
+      pagesAndComponents: [],
+      invokeEdges: Array.from({ length: 30 }, (_, i) => ({
+        command: `cmd_${i}`,
+        file: `src/views/View${i % 18}.tsx`,
+        line: 10,
+      })),
+      testIds: Array.from({ length: 60 }, (_, i) => ({
+        id: `test-id-${i}`,
+        file: `src/views/View${i}.tsx`,
+      })),
+      i18nLocales: ['en', 'zh'],
+      i18nEntries: [{ key: 'save', translations: { en: 'Save', zh: '保存' } }],
+      i18nAliases: { save: ['保存'] },
+      navigationGraph: Array.from({ length: 50 }, (_, i) => ({
+        id: `view:v${i}`,
+        label: `View ${i}`,
+        kind: 'view' as const,
+        file: `src/views/View${i}.tsx`,
+        invokedCommands: ['cmd_0', 'cmd_1', 'cmd_2', 'cmd_3'],
+        triggers: [],
+      })),
+    };
+
+    const compact = formatAppMapMarkdown(map);
+    const full = formatAppMapMarkdown(map, { detail: 'full' });
+
+    expect(compact).toContain('i18n Locales & Bidirectional Aliases');
+    expect(compact).toContain('+80 more');
+    expect(compact).toContain('Compact summary');
+    expect(compact).not.toContain('LongPayloadStruct');
+    expect(full).toContain('LongPayloadStruct');
+    expect(compact.length).toBeLessThan(full.length * 0.55);
+  });
+
+  it('advertises concise Launch-First instructions on PushMe MCP server', async () => {
+    const { server, session } = createPushmeMcpServer();
+    const client = new Client({ name: 'instructions-test', version: '0.1.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    try {
+      await Promise.all([server.connect(st), client.connect(ct)]);
+      const instructions = client.getInstructions();
+      expect(instructions).toBeTruthy();
+      expect(instructions).toBe(PUSHME_MCP_INSTRUCTIONS);
+      expect(instructions).toContain('LAUNCH-FIRST');
+      expect(instructions).toContain('Fast Tauri Launch');
+    } finally {
+      await client.close().catch(() => {});
+      await server.close().catch(() => {});
+      await session.close(false).catch(() => {});
+    }
   });
 });

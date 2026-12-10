@@ -595,7 +595,12 @@ export async function saveAppMapIfRequested(
   return savedPath;
 }
 
-export function formatAppMapMarkdown(map: AppMap): string {
+export function formatAppMapMarkdown(
+  map: AppMap,
+  options: { detail?: 'compact' | 'full' } = {}
+): string {
+  const detail = options.detail ?? 'compact';
+  const isCompact = detail === 'compact';
   const lines: string[] = [];
   const kindLabel =
     map.projectType === 'tauri'
@@ -626,23 +631,32 @@ export function formatAppMapMarkdown(map: AppMap): string {
     }
   }
 
+  const routeLimit = isCompact ? 15 : 40;
   lines.push(`\n## Frontend Routes (${map.routes.length})`);
   if (map.routes.length === 0) {
     lines.push('- (no static routes detected; app uses state/tab navigation — see Navigation Graph below)');
   } else {
-    for (const r of map.routes.slice(0, 40)) {
+    for (const r of map.routes.slice(0, routeLimit)) {
       lines.push(`- \`${r.path}\`${r.component ? ` -> ${r.component}` : ''} (${r.file})`);
+    }
+    if (map.routes.length > routeLimit) {
+      lines.push(`- ... (+${map.routes.length - routeLimit} more routes)`);
     }
   }
 
+  const navLimit = isCompact ? 20 : 45;
+  const navIpcLimit = isCompact ? 3 : 5;
   lines.push(`\n## UI Navigation & Modal Graph (${map.navigationGraph.length})`);
   if (map.navigationGraph.length === 0) {
     lines.push('- (none detected)');
   } else {
-    for (const n of map.navigationGraph.slice(0, 45)) {
+    for (const n of map.navigationGraph.slice(0, navLimit)) {
       const cmds =
-        n.invokedCommands.length > 0 ? ` | IPC: ${n.invokedCommands.slice(0, 5).join(', ')}` : '';
+        n.invokedCommands.length > 0 ? ` | IPC: ${n.invokedCommands.slice(0, navIpcLimit).join(', ')}` : '';
       lines.push(`- [${n.kind}] **${n.label ?? n.id}** (\`${n.file}\`)${cmds}`);
+    }
+    if (map.navigationGraph.length > navLimit) {
+      lines.push(`- ... (+${map.navigationGraph.length - navLimit} more views/modals)`);
     }
   }
 
@@ -662,11 +676,16 @@ export function formatAppMapMarkdown(map: AppMap): string {
       : map.projectType === 'electron'
       ? 'Electron IPC Channels'
       : 'HTTP API Endpoints';
+  const cmdLimit = isCompact ? 20 : 50;
   lines.push(`\n## ${cmdTitle} (${map.commands.length})`);
   if (map.commands.length === 0) {
     lines.push('- (none detected)');
+  } else if (isCompact) {
+    const names = map.commands.slice(0, cmdLimit).map((c) => `\`${c.name}\``);
+    const extra = map.commands.length > cmdLimit ? ` (+${map.commands.length - cmdLimit} more)` : '';
+    lines.push(`- ${names.join(', ')}${extra}`);
   } else {
-    for (const c of map.commands.slice(0, 50)) {
+    for (const c of map.commands.slice(0, cmdLimit)) {
       lines.push(`- \`${c.name}${c.params !== undefined ? `(${c.params})` : ''}\` (${c.file}:${c.line})`);
     }
   }
@@ -678,21 +697,41 @@ export function formatAppMapMarkdown(map: AppMap): string {
     s.add(edge.command);
     byFile.set(edge.file, s);
   }
+  const siteFileLimit = isCompact ? 12 : 35;
+  const siteCmdLimit = isCompact ? 6 : 100;
   if (byFile.size === 0) {
     lines.push('- (no invoke() calls found)');
   } else {
-    for (const [file, cmds] of [...byFile.entries()].slice(0, 35)) {
-      lines.push(`- \`${file}\` -> ${[...cmds].map((c) => `\`${c}\``).join(', ')}`);
+    const entries = [...byFile.entries()];
+    for (const [file, cmds] of entries.slice(0, siteFileLimit)) {
+      const cmdArr = [...cmds];
+      const shown = cmdArr.slice(0, siteCmdLimit).map((c) => `\`${c}\``).join(', ');
+      const extra = cmdArr.length > siteCmdLimit ? `, ... (+${cmdArr.length - siteCmdLimit})` : '';
+      lines.push(`- \`${file}\` -> ${shown}${extra}`);
+    }
+    if (entries.length > siteFileLimit) {
+      lines.push(`- ... (+${entries.length - siteFileLimit} more call-site files)`);
     }
   }
 
+  const testIdLimit = isCompact ? 20 : 50;
   lines.push(`\n## Known data-testid Anchors (${map.testIds.length})`);
   if (map.testIds.length === 0) {
     lines.push('- (none found; AI will use ARIA role + accessible name + i18n aliases)');
+  } else if (isCompact) {
+    const shown = map.testIds.slice(0, testIdLimit).map((t) => `\`${t.id}\``).join(', ');
+    const extra = map.testIds.length > testIdLimit ? ` (+${map.testIds.length - testIdLimit} more)` : '';
+    lines.push(`- ${shown}${extra}`);
   } else {
-    for (const t of map.testIds.slice(0, 50)) {
+    for (const t of map.testIds.slice(0, testIdLimit)) {
       lines.push(`- \`${t.id}\` (${t.file})`);
     }
+  }
+
+  if (isCompact) {
+    lines.push(
+      '\n_Compact summary (full AppMap loaded into session context for i18n/healing). Pass detail="full" or saveToFile=true for full listing._'
+    );
   }
 
   return lines.join('\n');

@@ -39,21 +39,41 @@ function errText(err: unknown) {
   };
 }
 
+export const PUSHME_MCP_INSTRUCTIONS = [
+  'PushMe is a zero-screenshot semantic UI testing and UX auditing server (Web / Electron / Tauri / Win32 UIA / macOS AX).',
+  '',
+  'LAUNCH-FIRST RULE (avoid slow pre-launch exploration):',
+  '1. Launch the target app in turn 1-2 BEFORE reading frontend source files or calling app_analyze.',
+  '2. Do NOT inspect >2 MCP tool JSON schemas up front; use the core tools below directly.',
+  '3. Fast Tauri Launch: call app_launch({ targetKind: "tauri", cwd: "<repo>", sandbox: { isolateUserDirs: true, sandboxEnvDirs: { "<TEST_HOME_VAR>": "home" } } }). Do NOT manually run cargo build or start Vite separately — PushMe automatically checks Rust source freshness (skipping cargo build when debug binary is fresh), starts beforeDevCommand in host env, and launches the debug binary in the isolated sandbox.',
+  '4. Web / Electron / Native quick launches:',
+  '   - Web: app_launch({ targetKind: "web", url: "http://localhost:3000" })',
+  '   - Electron: app_launch({ targetKind: "electron", cwd: "<repo>", command: "npx electron ." })',
+  '   - Native window: app_connect({ targetKind: "native", titleIncludes: "<title>" })',
+  '5. Core loop: app_launch (returns initial @e1..@eN snapshot) -> app_explore or ui_act -> ui_ux_audit / ui_diagnostics -> app_close({ terminateApp: true }).',
+  '6. Live Viewer & Replay: enabled by default at http://127.0.0.1:19888 (check app_status.liveUrl). Avoid ui_screenshot unless visually verifying pixels.',
+].join('\n');
+
 export function createPushmeMcpServer(session = new SessionManager()): {
   server: McpServer;
   session: SessionManager;
 } {
-  const server = new McpServer({
-    name: 'pushme-tauri-mcp',
-    version: PUSHME_VERSION,
-  });
+  const server = new McpServer(
+    {
+      name: 'pushme-tauri-mcp',
+      version: PUSHME_VERSION,
+    },
+    {
+      instructions: PUSHME_MCP_INSTRUCTIONS,
+    }
+  );
 
   // 1. app_launch
   server.registerTool(
     'app_launch',
     {
       description:
-        'Launch a Web/SPA URL (headless Chromium/Edge), Electron app, or Windows Tauri desktop app (.exe or dev command) with CDP debugging and optional isolated test data sandbox.',
+        'Launch a Web/SPA URL (headless Chromium/Edge), Electron app, or Tauri desktop app with CDP debugging and optional isolated test data sandbox. For Tauri repos, passing cwd alone (or command: "pnpm tauri dev") uses Fast Tauri Launch: reuses a fresh debug binary, auto-starts the dev server in host env, and runs the binary in sandbox.',
       inputSchema: {
         targetKind: z
           .enum(['auto', 'tauri', 'electron', 'web', 'cdp', 'native'])
@@ -71,10 +91,20 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         command: z
           .string()
           .optional()
-          .describe('Shell command to start the app, e.g. "pnpm tauri dev" or "npx electron ." (alternative to exePath/url)'),
+          .describe('Shell command to start the app, e.g. "pnpm tauri dev" or "npx electron ." (alternative to exePath/url; optional for Tauri when cwd is set)'),
         args: z.array(z.string()).optional().describe('CLI arguments when using exePath'),
-        cwd: z.string().optional().describe('Working directory for the process'),
+        cwd: z.string().optional().describe('Working directory / project root (sufficient alone for Fast Tauri Launch)'),
         env: z.record(z.string(), z.string()).optional().describe('Additional environment variables'),
+        fastDev: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe('Enable Fast Tauri Launch (reuse fresh debug binary + manage dev server in host env; default: true)'),
+        forceRebuild: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe('Force cargo build in Fast Tauri Launch even when debug binary is newer than Rust sources'),
         sandbox: z
           .object({
             isolateUserDirs: z
@@ -130,6 +160,7 @@ export function createPushmeMcpServer(session = new SessionManager()): {
             `Launched ${res.targetKind} target (pid=${res.pid}, ${endpointLabel}${
               res.sandboxRoot ? `, sandbox=${res.sandboxRoot}` : ''
             })`,
+            ...(res.launchSummary ? [`Launch mode: ${res.launchSummary}`] : []),
             ...(liveLine ? [liveLine] : []),
             `Attached window: "${res.window.title}" (${res.window.id})`,
             `All windows (${res.windows.length}):\n${winList}`,
@@ -659,7 +690,7 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     'app_analyze',
     {
       description:
-        'Statically scan a Web, Electron, or Tauri repository (routes, Rust/Electron IPC/HTTP endpoints, UI navigation/modal graph, bidirectional i18n locale aliases, and data-testid anchors) and load the App Map into session context.',
+        'Statically scan a Web, Electron, or Tauri repository (routes, Rust/Electron IPC/HTTP endpoints, UI navigation/modal graph, bidirectional i18n locale aliases, and data-testid anchors) and load the App Map into session context. Optional — prefer calling after app_launch.',
       inputSchema: {
         projectRoot: z.string().describe('Absolute path to the target project repository root'),
         appType: z
@@ -667,6 +698,11 @@ export function createPushmeMcpServer(session = new SessionManager()): {
           .optional()
           .default('auto')
           .describe('Optional project type override'),
+        detail: z
+          .enum(['compact', 'full'])
+          .optional()
+          .default('compact')
+          .describe('Markdown summary verbosity: "compact" (default, concise) or "full"'),
         saveToFile: z.boolean().optional().default(false),
       },
     },
@@ -675,6 +711,7 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         const res = await analyzeProject(args.projectRoot, {
           saveToFile: args.saveToFile,
           appType: args.appType,
+          detail: args.detail,
         });
         session.loadAppMap(res.appMap);
         const footer = res.savedPath ? `\n\nSaved full JSON App Map to: ${res.savedPath}` : '';

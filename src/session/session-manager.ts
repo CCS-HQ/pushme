@@ -408,6 +408,7 @@ export class SessionManager {
     pid: number;
     cdpPort: number;
     sandboxRoot?: string;
+    launchSummary?: string;
     window: CdpTarget;
     windows: CdpTarget[];
     initialSnapshotText: string;
@@ -469,6 +470,7 @@ export class SessionManager {
       pid: handle.pid,
       cdpPort: handle.cdpPort,
       sandboxRoot: handle.sandboxRoot,
+      launchSummary: handle.launchSummary,
       window: targets[0],
       windows: targets,
       initialSnapshotText: snap.formatted,

@@ -81,7 +81,7 @@ function parseElectronMainFile(
 
 export async function analyzeElectronProject(
   projectRoot: string,
-  options: { saveToFile?: boolean } = {}
+  options: { saveToFile?: boolean; detail?: 'compact' | 'full' } = {}
 ): Promise<{ appMap: AppMap; markdownSummary: string; savedPath?: string }> {
   const absRoot = path.resolve(projectRoot);
   const pkg = await readPackageJson(absRoot);
@@ -141,6 +141,6 @@ export async function analyzeElectronProject(
   };
 
   const savedPath = await saveAppMapIfRequested(absRoot, appMap, options.saveToFile);
-  const markdownSummary = formatAppMapMarkdown(appMap);
+  const markdownSummary = formatAppMapMarkdown(appMap, { detail: options.detail ?? 'compact' });
   return { appMap, markdownSummary, savedPath };
 }

@@ -41,6 +41,10 @@ export interface LaunchOptions {
   startupTimeoutMs?: number;
   /** Optional URL substring filter for initial CDP target matching */
   urlIncludes?: string;
+  /** Fast Tauri launch: reuse fresh debug binary + manage dev server in host env (default: true) */
+  fastDev?: boolean;
+  /** Force cargo build in Fast Tauri launch even when debug binary is newer than Rust sources */
+  forceRebuild?: boolean;
 }
 
 export interface LaunchedAppHandle {
@@ -52,6 +56,7 @@ export interface LaunchedAppHandle {
   process: ChildProcess;
   tempProfileDir?: string;
   sandboxRoot?: string;
+  launchSummary?: string;
   getLogs: () => { stdout: string[]; stderr: string[] };
   terminate: () => Promise<void>;
 }
@@ -314,7 +319,335 @@ export async function resolveTargetKind(
   if (options.cdpPort) {
     return 'cdp';
   }
+  if (options.cwd) {
+    if (
+      (await pathExists(path.join(options.cwd, 'src-tauri', 'tauri.conf.json'))) ||
+      (await pathExists(path.join(options.cwd, 'tauri.conf.json')))
+    ) {
+      return 'tauri';
+    }
+  }
   return 'tauri';
+}
+
+export interface TauriProjectLaunchMeta {
+  projectDir: string;
+  tauriDir: string;
+  cargoManifestPath: string;
+  binName: string;
+  debugExePath: string;
+  devUrl?: string;
+  beforeDevCommand?: string;
+  productName?: string;
+}
+
+function parseCargoBinName(cargoToml: string): string | undefined {
+  const binMatch = /\[\[bin\]\][\s\S]*?\bname\s*=\s*"([^"]+)"/m.exec(cargoToml);
+  if (binMatch?.[1]) return binMatch[1].trim();
+  const pkgMatch = /\[package\][\s\S]*?\bname\s*=\s*"([^"]+)"/m.exec(cargoToml);
+  return pkgMatch?.[1]?.trim();
+}
+
+export async function parseTauriProjectLaunchMeta(
+  projectDir: string
+): Promise<TauriProjectLaunchMeta | null> {
+  const absProject = path.resolve(projectDir);
+  const confCandidates = [
+    path.join(absProject, 'src-tauri', 'tauri.conf.json'),
+    path.join(absProject, 'tauri.conf.json'),
+  ];
+  let tauriConf: Record<string, unknown> | null = null;
+  let tauriDir = path.join(absProject, 'src-tauri');
+
+  for (const candidate of confCandidates) {
+    try {
+      const raw = await fs.readFile(candidate, 'utf8');
+      tauriConf = JSON.parse(raw) as Record<string, unknown>;
+      tauriDir = path.dirname(candidate);
+      break;
+    } catch {
+      // try next
+    }
+  }
+  if (!tauriConf) return null;
+
+  const cargoManifestPath = path.join(tauriDir, 'Cargo.toml');
+  let cargoBin: string | undefined;
+  try {
+    const cargoRaw = await fs.readFile(cargoManifestPath, 'utf8');
+    cargoBin = parseCargoBinName(cargoRaw);
+  } catch {
+    return null;
+  }
+
+  const productName =
+    typeof tauriConf.productName === 'string'
+      ? tauriConf.productName
+      : typeof (tauriConf.package as { productName?: unknown } | undefined)?.productName === 'string'
+      ? ((tauriConf.package as { productName: string }).productName)
+      : undefined;
+
+  const binName = cargoBin || productName || path.basename(absProject);
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  let debugExePath = path.join(tauriDir, 'target', 'debug', `${binName}${ext}`);
+  if (!(await pathExists(debugExePath)) && productName && productName !== binName) {
+    const altExe = path.join(tauriDir, 'target', 'debug', `${productName}${ext}`);
+    if (await pathExists(altExe)) {
+      debugExePath = altExe;
+    }
+  }
+
+  const buildSec = tauriConf.build as { devUrl?: unknown; beforeDevCommand?: unknown } | undefined;
+  const devUrl = typeof buildSec?.devUrl === 'string' ? buildSec.devUrl : undefined;
+  const beforeDevCommand =
+    typeof buildSec?.beforeDevCommand === 'string' ? buildSec.beforeDevCommand : undefined;
+
+  return {
+    projectDir: absProject,
+    tauriDir,
+    cargoManifestPath,
+    binName,
+    debugExePath,
+    devUrl,
+    beforeDevCommand,
+    productName,
+  };
+}
+
+async function newestMtimeInPath(targetPath: string): Promise<number> {
+  let stat;
+  try {
+    stat = await fs.stat(targetPath);
+  } catch {
+    return 0;
+  }
+  if (stat.isFile()) return stat.mtimeMs;
+  if (!stat.isDirectory()) return 0;
+
+  let newest = 0;
+  const stack: string[] = [targetPath];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.name === 'target' || entry.name === 'node_modules' || entry.name === '.git') {
+        continue;
+      }
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile()) {
+        try {
+          const st = await fs.stat(full);
+          if (st.mtimeMs > newest) newest = st.mtimeMs;
+        } catch {}
+      }
+    }
+  }
+  return newest;
+}
+
+export async function inspectTauriBinaryFreshness(
+  projectDir: string,
+  exePath: string
+): Promise<{ exists: boolean; fresh: boolean; exeMtimeMs: number; newestSourceMtimeMs: number }> {
+  let exeMtimeMs = 0;
+  try {
+    const st = await fs.stat(exePath);
+    if (!st.isFile()) {
+      return { exists: false, fresh: false, exeMtimeMs: 0, newestSourceMtimeMs: 0 };
+    }
+    exeMtimeMs = st.mtimeMs;
+  } catch {
+    return { exists: false, fresh: false, exeMtimeMs: 0, newestSourceMtimeMs: 0 };
+  }
+
+  const absProject = path.resolve(projectDir);
+  const tauriDir = (await pathExists(path.join(absProject, 'src-tauri', 'Cargo.toml')))
+    ? path.join(absProject, 'src-tauri')
+    : absProject;
+
+  const watchTargets = [
+    path.join(tauriDir, 'Cargo.toml'),
+    path.join(tauriDir, 'Cargo.lock'),
+    path.join(tauriDir, 'build.rs'),
+    path.join(tauriDir, 'src'),
+    path.join(tauriDir, 'capabilities'),
+  ];
+
+  try {
+    const entries = await fs.readdir(tauriDir, { withFileTypes: true });
+    for (const e of entries) {
+      if (e.isFile() && /^tauri(?:\.[^.]+)?\.conf\.json$/i.test(e.name)) {
+        watchTargets.push(path.join(tauriDir, e.name));
+      }
+    }
+  } catch {}
+
+  const mtimes = await Promise.all(watchTargets.map((p) => newestMtimeInPath(p)));
+  const newestSourceMtimeMs = Math.max(0, ...mtimes);
+
+  return {
+    exists: true,
+    fresh: exeMtimeMs >= newestSourceMtimeMs,
+    exeMtimeMs,
+    newestSourceMtimeMs,
+  };
+}
+
+export async function isHttpEndpointReady(urlStr: string, timeoutMs = 800): Promise<boolean> {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return false;
+  }
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+  const host = parsed.hostname === 'localhost' ? '127.0.0.1' : parsed.hostname;
+  if (!port || Number.isNaN(port)) return false;
+
+  return await new Promise<boolean>((resolve) => {
+    const sock = net.createConnection({ host, port });
+    const done = (ok: boolean) => {
+      sock.removeAllListeners();
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs, () => done(false));
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+  });
+}
+
+async function ensureDevServerReady(
+  projectDir: string,
+  devUrl: string,
+  beforeDevCommand: string | undefined,
+  timeoutMs = 35_000
+): Promise<{ reused: boolean; stop: () => Promise<void> }> {
+  if (await isHttpEndpointReady(devUrl, 500)) {
+    return { reused: true, stop: async () => {} };
+  }
+  if (!beforeDevCommand) {
+    throw new Error(
+      `Dev server at ${devUrl} is not reachable and tauri.conf.json has no build.beforeDevCommand.`
+    );
+  }
+
+  const hostEnv = buildBaseEnv(undefined, undefined);
+  const detached = process.platform !== 'win32';
+  const child = spawn(beforeDevCommand, {
+    cwd: projectDir,
+    env: hostEnv,
+    shell: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+    detached,
+  });
+
+  const logs: string[] = [];
+  const pushLog = (chunk: Buffer) => {
+    for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
+      logs.push(line);
+      if (logs.length > 40) logs.shift();
+    }
+  };
+  child.stdout?.on('data', pushLog);
+  child.stderr?.on('data', pushLog);
+
+  let exitedCode: number | null = null;
+  let spawnErr = null as Error | null;
+  child.once('error', (err) => {
+    spawnErr = err;
+  });
+  child.once('exit', (code) => {
+    exitedCode = code ?? 0;
+  });
+
+  const stop = async () => {
+    if (child.pid && exitedCode === null) {
+      await killProcessTree(child.pid);
+    }
+  };
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (spawnErr) {
+      await stop();
+      throw new Error(`Failed to start dev server (${beforeDevCommand}): ${spawnErr.message}`);
+    }
+    if (exitedCode !== null) {
+      await stop();
+      throw new Error(
+        `Dev server "${beforeDevCommand}" exited with code ${exitedCode} before ${devUrl} became ready.${
+          logs.length ? `\nOutput:\n${logs.slice(-12).join('\n')}` : ''
+        }`
+      );
+    }
+    if (await isHttpEndpointReady(devUrl, 400)) {
+      return { reused: false, stop };
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  await stop();
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for dev server ${devUrl} (${beforeDevCommand}).`);
+}
+
+async function runHostCargoBuild(
+  projectDir: string,
+  manifestPath: string,
+  timeoutMs = 300_000
+): Promise<void> {
+  const hostEnv = buildBaseEnv(undefined, undefined);
+  const child = spawn('cargo', ['build', '--manifest-path', manifestPath], {
+    cwd: projectDir,
+    env: hostEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+
+  const logs: string[] = [];
+  const pushLog = (chunk: Buffer) => {
+    for (const line of chunk.toString('utf8').split(/\r?\n/).filter(Boolean)) {
+      logs.push(line);
+      if (logs.length > 50) logs.shift();
+    }
+  };
+  child.stdout?.on('data', pushLog);
+  child.stderr?.on('data', pushLog);
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (child.pid) void killProcessTree(child.pid);
+      reject(new Error(`cargo build timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref();
+
+    child.once('error', (err) => {
+      clearTimeout(timer);
+      reject(new Error(`Failed to run cargo build: ${err.message}`));
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(
+          new Error(
+            `cargo build failed with exit code ${code}.${
+              logs.length ? `\nOutput:\n${logs.slice(-20).join('\n')}` : ''
+            }`
+          )
+        );
+      }
+    });
+  });
 }
 
 function buildBaseEnv(
@@ -589,8 +922,54 @@ export async function launchElectronApp(options: LaunchOptions): Promise<Launche
 }
 
 export async function launchTauriApp(options: LaunchOptions): Promise<LaunchedAppHandle> {
-  if (!options.exePath && !options.command) {
-    throw new Error('Either exePath or command must be provided to launch the Tauri app.');
+  const isTauriDevCommand = Boolean(
+    options.command && /^(?:pnpm|npm|yarn|bun|cargo)\s+(?:run\s+)?tauri\s+dev\b/i.test(options.command.trim())
+  );
+  const canFastLaunch =
+    options.fastDev !== false && ((!options.exePath && !options.command) || isTauriDevCommand);
+
+  let effectiveExePath = options.exePath;
+  let effectiveCommand = options.command;
+  let devServerStop: (() => Promise<void>) | null = null;
+  let launchSummary: string | undefined;
+
+  if (canFastLaunch) {
+    const projectDir = path.resolve(options.cwd ?? process.cwd());
+    const meta = await parseTauriProjectLaunchMeta(projectDir);
+    if (meta) {
+      const freshness = await inspectTauriBinaryFreshness(projectDir, meta.debugExePath);
+      const needsBuild = !freshness.fresh || Boolean(options.forceRebuild);
+
+      const devPromise = meta.devUrl
+        ? ensureDevServerReady(
+            projectDir,
+            meta.devUrl,
+            meta.beforeDevCommand,
+            Math.min(options.startupTimeoutMs ?? 60_000, 45_000)
+          )
+        : Promise.resolve({ reused: true, stop: async () => {} });
+
+      const buildPromise = needsBuild
+        ? runHostCargoBuild(projectDir, meta.cargoManifestPath, options.startupTimeoutMs ?? 300_000)
+        : Promise.resolve();
+
+      const [devRes] = await Promise.all([devPromise, buildPromise]).catch(async (err) => {
+        const dev = await devPromise.catch(() => null);
+        if (dev) await dev.stop().catch(() => {});
+        throw err;
+      });
+
+      devServerStop = devRes.stop;
+      effectiveExePath = meta.debugExePath;
+      effectiveCommand = undefined;
+      launchSummary = `fast-tauri (${
+        needsBuild ? 'rebuilt debug binary' : 'reused fresh debug binary'
+      }${meta.devUrl ? ` + ${devRes.reused ? 'reused' : 'started'} dev server ${meta.devUrl}` : ''})`;
+    }
+  }
+
+  if (!effectiveExePath && !effectiveCommand) {
+    throw new Error('Either exePath, command, or a Tauri cwd must be provided to launch the Tauri app.');
   }
 
   const host = '127.0.0.1';
@@ -628,22 +1007,40 @@ export async function launchTauriApp(options: LaunchOptions): Promise<LaunchedAp
     baseEnv.WEBVIEW2_USER_DATA_FOLDER = userDataDir;
   }
 
-  const cwd = options.cwd ?? (options.exePath ? path.dirname(options.exePath) : process.cwd());
+  const cwd = options.cwd ?? (effectiveExePath ? path.dirname(effectiveExePath) : process.cwd());
 
-  return await spawnAndMonitorApp({
-    targetKind: 'tauri',
-    host,
-    cdpPort,
-    spawnExe: options.exePath,
-    spawnArgs: options.args ?? [],
-    spawnCommand: options.command,
-    cwd,
-    env: baseEnv,
-    tempProfileDir,
-    sandboxHandle,
-    startupTimeoutMs: options.startupTimeoutMs ?? 25_000,
-    urlIncludes: options.urlIncludes,
-  });
+  let handle: LaunchedAppHandle;
+  try {
+    handle = await spawnAndMonitorApp({
+      targetKind: 'tauri',
+      host,
+      cdpPort,
+      spawnExe: effectiveExePath,
+      spawnArgs: options.args ?? [],
+      spawnCommand: effectiveCommand,
+      cwd,
+      env: baseEnv,
+      tempProfileDir,
+      sandboxHandle,
+      startupTimeoutMs: options.startupTimeoutMs ?? 25_000,
+      urlIncludes: options.urlIncludes,
+    });
+  } catch (err) {
+    if (devServerStop) await devServerStop().catch(() => {});
+    throw err;
+  }
+
+  if (devServerStop) {
+    const origTerminate = handle.terminate;
+    handle.terminate = async () => {
+      await origTerminate();
+      await devServerStop!().catch(() => {});
+    };
+  }
+  if (launchSummary) {
+    handle.launchSummary = launchSummary;
+  }
+  return handle;
 }
 
 export async function launchTarget(options: LaunchOptions): Promise<LaunchedAppHandle> {
