@@ -907,6 +907,10 @@ describe('fast tauri launch, compact app_analyze & MCP instructions', () => {
       expect(instructions).toBe(PUSHME_MCP_INSTRUCTIONS);
       expect(instructions).toContain('LAUNCH-FIRST');
       expect(instructions).toContain('Fast Tauri Launch');
+      expect(instructions).toContain('INTENT-FIRST');
+      expect(instructions).toContain('intent_plan');
+      expect(instructions).toContain('click_point');
+      expect(instructions).toContain('depthMode');
       expect(instructions).toContain('DEEP COVERAGE');
     } finally {
       await client.close().catch(() => {});

@@ -291,14 +291,14 @@ describe('Performance Benchmarks & UI/UX Engine (Real CDP + MCP)', () => {
     }
   });
 
-  it('registers all 26 MCP tools including ui_inspect, ui_ux_audit, ui_viewport, ui_screenshot', async () => {
+  it('registers all 28 MCP tools including ui_inspect, ui_ux_audit, ui_viewport, ui_screenshot, intent_plan, session_seed', async () => {
     if (!edgeBinary) return;
     const { tools } = await mcpClient.listTools();
     const names = tools.map((t) => t.name);
     expect(names).toEqual(
-      expect.arrayContaining(['ui_inspect', 'ui_ux_audit', 'ui_viewport', 'ui_screenshot'])
+      expect.arrayContaining(['ui_inspect', 'ui_ux_audit', 'ui_viewport', 'ui_screenshot', 'intent_plan', 'session_seed'])
     );
-    expect(names.length).toBe(26);
+    expect(names.length).toBe(28);
   });
 
   it('verifies UI/UX inspection, 10-dim UX audit, viewport/theme switching, screenshots, custom select, and UI/UX YAML flows', async () => {

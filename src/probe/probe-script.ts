@@ -4,7 +4,7 @@
  * runs adaptive event-driven waits, deep CSS/WCAG UI/UX audits,
  * Tauri v1/v2 IPC traces & mocks, and editor/scroll helpers.
  */
-export const PROBE_VERSION = '0.4.1';
+export const PROBE_VERSION = '0.5.0';
 
 export const PROBE_SCRIPT = `(() => {
   if (window.__PUSHME__ && window.__PUSHME__.version === ${JSON.stringify(PROBE_VERSION)}) {
@@ -22,6 +22,110 @@ export const PROBE_SCRIPT = `(() => {
   let elToRef = new WeakMap();
   let lastSnapshotElements = [];
   let lastScrollableEls = [];
+
+  // Performance / Core Web Vitals observers
+  const perfMetricsState = {
+    lcpMs: undefined,
+    cls: 0,
+    inpMs: 0,
+    longTaskCount: 0,
+    maxLongTaskMs: 0,
+    totalBlockingTimeMs: 0,
+    observersInstalled: false,
+  };
+
+  function installPerfObservers() {
+    if (perfMetricsState.observersInstalled || typeof PerformanceObserver !== 'function') return;
+    perfMetricsState.observersInstalled = true;
+    const supported = Array.isArray(PerformanceObserver.supportedEntryTypes)
+      ? PerformanceObserver.supportedEntryTypes
+      : [];
+    try {
+      if (supported.includes('largest-contentful-paint')) {
+        new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            const val = Math.round(entry.startTime);
+            if (perfMetricsState.lcpMs === undefined || val > perfMetricsState.lcpMs) {
+              perfMetricsState.lcpMs = val;
+            }
+          }
+        }).observe({ type: 'largest-contentful-paint', buffered: true });
+      }
+    } catch {}
+    try {
+      if (supported.includes('layout-shift')) {
+        new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            if (!entry.hadRecentInput && typeof entry.value === 'number') {
+              perfMetricsState.cls = Math.round((perfMetricsState.cls + entry.value) * 10000) / 10000;
+            }
+          }
+        }).observe({ type: 'layout-shift', buffered: true });
+      }
+    } catch {}
+    try {
+      if (supported.includes('event')) {
+        new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            if (typeof entry.duration === 'number' && entry.duration > perfMetricsState.inpMs) {
+              perfMetricsState.inpMs = Math.round(entry.duration);
+            }
+          }
+        }).observe({ type: 'event', buffered: true, durationThreshold: 16 });
+      }
+    } catch {}
+    try {
+      if (supported.includes('longtask')) {
+        new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            const dur = Math.round(entry.duration || 0);
+            perfMetricsState.longTaskCount++;
+            if (dur > perfMetricsState.maxLongTaskMs) perfMetricsState.maxLongTaskMs = dur;
+            if (dur > 50) perfMetricsState.totalBlockingTimeMs += (dur - 50);
+          }
+        }).observe({ type: 'longtask', buffered: true });
+      }
+    } catch {}
+  }
+  installPerfObservers();
+
+  function getPerformanceSnapshot() {
+    installPerfObservers();
+    let lcpMs = perfMetricsState.lcpMs;
+    try {
+      if (lcpMs === undefined && typeof performance !== 'undefined' && performance.getEntriesByType) {
+        const nav = performance.getEntriesByType('navigation')[0];
+        if (nav && nav.domContentLoadedEventEnd > 0) {
+          lcpMs = Math.round(nav.domContentLoadedEventEnd);
+        }
+      }
+    } catch {}
+    let jsHeapUsedMb;
+    try {
+      if (performance && performance.memory && typeof performance.memory.usedJSHeapSize === 'number') {
+        jsHeapUsedMb = Math.round((performance.memory.usedJSHeapSize / (1024 * 1024)) * 100) / 100;
+      }
+    } catch {}
+    return {
+      lcpMs,
+      cls: perfMetricsState.cls,
+      inpMs: perfMetricsState.inpMs > 0 ? perfMetricsState.inpMs : undefined,
+      longTaskCount: perfMetricsState.longTaskCount,
+      maxLongTaskMs: perfMetricsState.maxLongTaskMs,
+      totalBlockingTimeMs: perfMetricsState.totalBlockingTimeMs,
+      ...(jsHeapUsedMb !== undefined ? { jsHeapUsedMb } : {}),
+      domNodes: document.getElementsByTagName('*').length,
+    };
+  }
+
+  function resetPerformanceMetrics() {
+    perfMetricsState.lcpMs = undefined;
+    perfMetricsState.cls = 0;
+    perfMetricsState.inpMs = 0;
+    perfMetricsState.longTaskCount = 0;
+    perfMetricsState.maxLongTaskMs = 0;
+    perfMetricsState.totalBlockingTimeMs = 0;
+  }
 
   function notifyIpcListeners() {
     for (const fn of ipcListeners) {
@@ -134,10 +238,93 @@ export const PROBE_SCRIPT = `(() => {
         }
         if (!ok) continue;
       }
+      if (typeof m.failureRate === 'number' && m.failureRate >= 0 && m.failureRate < 1) {
+        if (Math.random() > m.failureRate) continue;
+      }
       if (m.once) ipcMocks.splice(i, 1);
       return m;
     }
     return null;
+  }
+
+  function buildSyntheticLargeList(size) {
+    const count = Math.max(1, Math.min(5000, Number(size) || 500));
+    const arr = new Array(count);
+    for (let i = 0; i < count; i++) {
+      arr[i] = {
+        id: i + 1,
+        name: 'Chaos Item #' + (i + 1),
+        title: 'Chaos Item #' + (i + 1),
+        status: i % 2 === 0 ? 'active' : 'pending',
+        value: i * 10,
+        createdAt: '2026-01-01T00:00:00Z',
+      };
+    }
+    return arr;
+  }
+
+  function resolveFaultBehavior(mock) {
+    const fault = mock.fault;
+    if (!fault) {
+      return { mode: 'mock', delayMs: mock.delayMs || 0 };
+    }
+    if (fault === 'offline') {
+      return {
+        mode: 'reject',
+        delayMs: mock.delayMs || 0,
+        errorText: mock.error || 'Simulated offline fault',
+        errName: 'TypeError',
+      };
+    }
+    if (fault === 'timeout') {
+      return {
+        mode: 'reject',
+        delayMs: mock.timeoutMs || mock.delayMs || 8000,
+        errorText: mock.error || 'Simulated timeout fault',
+        errName: 'AbortError',
+      };
+    }
+    if (fault === 'slow_3g') {
+      const hasPayload = mock.response !== undefined || mock.error !== undefined || mock.statusCode !== undefined;
+      return {
+        mode: hasPayload ? 'mock' : 'delay_passthrough',
+        delayMs: mock.delayMs && mock.delayMs > 0 ? mock.delayMs : 1600,
+      };
+    }
+    if (fault === 'http_500') {
+      return {
+        mode: 'mock',
+        delayMs: mock.delayMs || 0,
+        statusCode: mock.statusCode || 500,
+        errorText: mock.error || 'Simulated HTTP 500 fault',
+        response: mock.response !== undefined ? mock.response : { error: mock.error || 'Simulated HTTP 500 fault' },
+      };
+    }
+    if (fault === 'empty_list') {
+      return {
+        mode: 'mock',
+        delayMs: mock.delayMs || 0,
+        statusCode: mock.statusCode || 200,
+        response: [],
+      };
+    }
+    if (fault === 'large_list') {
+      return {
+        mode: 'mock',
+        delayMs: mock.delayMs || 0,
+        statusCode: mock.statusCode || 200,
+        response: buildSyntheticLargeList(mock.listSize || 500),
+      };
+    }
+    if (fault === 'malformed_json') {
+      return {
+        mode: 'mock',
+        delayMs: mock.delayMs || 0,
+        statusCode: mock.statusCode || 200,
+        rawText: '{malformed_json_payload',
+      };
+    }
+    return { mode: 'mock', delayMs: mock.delayMs || 0 };
   }
 
   function setIpcMocks(rules) {
@@ -197,22 +384,68 @@ export const PROBE_SCRIPT = `(() => {
 
       const mock = matchMockRule(cmd, args[1], { transport });
       if (mock) {
+        const fb = resolveFaultBehavior(mock);
+        if (fb.mode === 'delay_passthrough') {
+          return new Promise((resolve, reject) => {
+            setTimeout(() => {
+              try {
+                const res = orig.apply(this, args);
+                Promise.resolve(res).then(
+                  (val) => {
+                    entry.status = 'ok';
+                    entry.durationMs = Math.round(performance.now() - start);
+                    finishTrace();
+                    resolve(val);
+                  },
+                  (err) => {
+                    entry.status = 'error';
+                    entry.durationMs = Math.round(performance.now() - start);
+                    entry.error = truncateStr(err && err.message ? err.message : String(err), 200);
+                    finishTrace();
+                    reject(err);
+                  }
+                );
+              } catch (err) {
+                entry.status = 'error';
+                entry.durationMs = Math.round(performance.now() - start);
+                entry.error = truncateStr(err && err.message ? err.message : String(err), 200);
+                finishTrace();
+                reject(err);
+              }
+            }, fb.delayMs);
+          });
+        }
         entry.mocked = true;
         return new Promise((resolve, reject) => {
           const finish = () => {
             entry.durationMs = Math.round(performance.now() - start);
-            if (mock.error) {
+            if (fb.mode === 'reject') {
               entry.status = 'error';
-              entry.error = truncateStr(mock.error, 200);
+              entry.error = truncateStr(fb.errorText || 'Fault rejected', 200);
               finishTrace();
-              reject(new Error(mock.error));
+              reject(new Error(fb.errorText || 'Fault rejected'));
+              return;
+            }
+            const errMsg = fb.errorText || mock.error;
+            if (errMsg) {
+              entry.status = 'error';
+              entry.error = truncateStr(errMsg, 200);
+              finishTrace();
+              reject(new Error(errMsg));
             } else {
               entry.status = 'ok';
               finishTrace();
-              resolve(mock.response !== undefined ? mock.response : null);
+              const val = fb.rawText !== undefined
+                ? fb.rawText
+                : fb.response !== undefined
+                ? fb.response
+                : mock.response !== undefined
+                ? mock.response
+                : null;
+              resolve(val);
             }
           };
-          if (mock.delayMs && mock.delayMs > 0) setTimeout(finish, mock.delayMs);
+          if (fb.delayMs && fb.delayMs > 0) setTimeout(finish, fb.delayMs);
           else finish();
         });
       }
@@ -375,22 +608,73 @@ export const PROBE_SCRIPT = `(() => {
 
         const mock = matchMockRule(cmd, parsedArgs, { transport: 'tauri' });
         if (mock) {
+          const fb = resolveFaultBehavior(mock);
+          if (fb.mode === 'delay_passthrough') {
+            return new Promise((resolve, reject) => {
+              setTimeout(() => {
+                origFetch(input, init).then(
+                  (res) => {
+                    entry.durationMs = Math.round(performance.now() - start);
+                    const tauriErr = res.headers && res.headers.get && res.headers.get('Tauri-Response');
+                    if (!res.ok || tauriErr === 'error') {
+                      entry.status = 'error';
+                      entry.error = tauriErr === 'error' ? 'Tauri IPC error' : ('HTTP ' + res.status);
+                    } else {
+                      entry.status = 'ok';
+                    }
+                    finishTrace();
+                    resolve(res);
+                  },
+                  (err) => {
+                    entry.status = 'error';
+                    entry.durationMs = Math.round(performance.now() - start);
+                    entry.error = truncateStr(err && err.message ? err.message : String(err), 200);
+                    finishTrace();
+                    reject(err);
+                  }
+                );
+              }, fb.delayMs);
+            });
+          }
           entry.mocked = true;
-          return new Promise((resolve) => {
+          return new Promise((resolve, reject) => {
             const respond = () => {
               entry.durationMs = Math.round(performance.now() - start);
-              const isErr = Boolean(mock.error);
+              if (fb.mode === 'reject') {
+                entry.status = 'error';
+                entry.error = truncateStr(fb.errorText || 'Tauri IPC fault', 200);
+                finishTrace();
+                const err = fb.errName === 'TypeError'
+                  ? new TypeError(fb.errorText || 'Failed to fetch')
+                  : new Error(fb.errorText || 'Tauri IPC timeout');
+                if (fb.errName && fb.errName !== 'TypeError') err.name = fb.errName;
+                reject(err);
+                return;
+              }
+              const effectiveErr = fb.errorText || mock.error;
+              const statusCode = fb.statusCode || mock.statusCode || (effectiveErr ? 400 : 200);
+              const isErr = Boolean(effectiveErr) || statusCode >= 400;
               entry.status = isErr ? 'error' : 'ok';
-              if (isErr) entry.error = truncateStr(mock.error, 200);
-              const payload = JSON.stringify(isErr ? mock.error : mock.response !== undefined ? mock.response : null);
+              if (isErr) entry.error = truncateStr(effectiveErr || ('HTTP ' + statusCode), 200);
+              let payload;
+              if (fb.rawText !== undefined) {
+                payload = fb.rawText;
+              } else {
+                const rawResp = fb.response !== undefined
+                  ? fb.response
+                  : effectiveErr && mock.response === undefined
+                  ? effectiveErr
+                  : (mock.response !== undefined ? mock.response : null);
+                payload = typeof rawResp === 'string' ? rawResp : JSON.stringify(rawResp);
+              }
               const headers = new Headers(Object.assign({
                 'Content-Type': 'application/json',
                 'Tauri-Response': isErr ? 'error' : 'ok',
               }, mock.headers || {}));
               finishTrace();
-              resolve(new Response(payload, { status: mock.statusCode || (isErr ? 400 : 200), headers }));
+              resolve(new Response(payload, { status: statusCode, headers }));
             };
-            if (mock.delayMs && mock.delayMs > 0) setTimeout(respond, mock.delayMs);
+            if (fb.delayMs && fb.delayMs > 0) setTimeout(respond, fb.delayMs);
             else respond();
           });
         }
@@ -463,22 +747,67 @@ export const PROBE_SCRIPT = `(() => {
         url: info.href,
       });
       if (mock) {
+        const fb = resolveFaultBehavior(mock);
+        if (fb.mode === 'delay_passthrough') {
+          return new Promise((resolve, reject) => {
+            setTimeout(() => {
+              origFetch(input, init).then(
+                (res) => {
+                  entry.durationMs = Math.round(performance.now() - start);
+                  entry.statusCode = res.status;
+                  entry.status = res.ok ? 'ok' : 'error';
+                  if (!res.ok) entry.error = 'HTTP ' + res.status;
+                  finishTrace();
+                  resolve(res);
+                },
+                (err) => {
+                  entry.status = 'error';
+                  entry.durationMs = Math.round(performance.now() - start);
+                  entry.error = truncateStr(err && err.message ? err.message : String(err), 200);
+                  finishTrace();
+                  reject(err);
+                }
+              );
+            }, fb.delayMs);
+          });
+        }
         entry.mocked = true;
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
           const respond = () => {
             entry.durationMs = Math.round(performance.now() - start);
-            const isErr = Boolean(mock.error) || (typeof mock.statusCode === 'number' && mock.statusCode >= 400);
-            const statusCode = mock.statusCode || (mock.error ? 500 : 200);
+            if (fb.mode === 'reject') {
+              entry.status = 'error';
+              entry.error = truncateStr(fb.errorText || 'Network error', 200);
+              finishTrace();
+              const err = fb.errName === 'TypeError'
+                ? new TypeError(fb.errorText || 'Failed to fetch')
+                : new Error(fb.errorText || 'Request aborted');
+              if (fb.errName && fb.errName !== 'TypeError') err.name = fb.errName;
+              reject(err);
+              return;
+            }
+            const effectiveErr = fb.errorText || mock.error;
+            const statusCode = fb.statusCode || mock.statusCode || (effectiveErr ? 500 : 200);
+            const isErr = Boolean(effectiveErr) || statusCode >= 400;
             entry.statusCode = statusCode;
             entry.status = isErr ? 'error' : 'ok';
-            if (isErr) entry.error = truncateStr(mock.error || ('HTTP ' + statusCode), 200);
-            const rawResp = mock.error && mock.response === undefined ? { error: mock.error } : (mock.response !== undefined ? mock.response : null);
-            const payload = typeof rawResp === 'string' ? rawResp : JSON.stringify(rawResp);
+            if (isErr) entry.error = truncateStr(effectiveErr || ('HTTP ' + statusCode), 200);
+            let payload;
+            if (fb.rawText !== undefined) {
+              payload = fb.rawText;
+            } else {
+              const rawResp = fb.response !== undefined
+                ? fb.response
+                : effectiveErr && mock.response === undefined
+                ? { error: effectiveErr }
+                : (mock.response !== undefined ? mock.response : null);
+              payload = typeof rawResp === 'string' ? rawResp : JSON.stringify(rawResp);
+            }
             const headers = new Headers(Object.assign({ 'Content-Type': 'application/json' }, mock.headers || {}));
             finishTrace();
             resolve(new Response(payload, { status: statusCode, headers }));
           };
-          if (mock.delayMs && mock.delayMs > 0) setTimeout(respond, mock.delayMs);
+          if (fb.delayMs && fb.delayMs > 0) setTimeout(respond, fb.delayMs);
           else respond();
         });
       }
@@ -586,17 +915,60 @@ export const PROBE_SCRIPT = `(() => {
         url: info.href,
       });
       if (mock) {
+        const fb = resolveFaultBehavior(mock);
+        if (fb.mode === 'delay_passthrough') {
+          const sendArgs = arguments;
+          xhr.addEventListener('loadend', () => {
+            entry.durationMs = Math.round(performance.now() - start);
+            entry.statusCode = xhr.status;
+            entry.status = xhr.status === 0 || xhr.status >= 400 ? 'error' : 'ok';
+            if (entry.status === 'error') entry.error = 'HTTP ' + xhr.status;
+            finishTrace();
+          }, { once: true });
+          setTimeout(() => {
+            try { origSend.apply(xhr, sendArgs); } catch {}
+          }, fb.delayMs);
+          return;
+        }
         entry.mocked = true;
         const respond = () => {
           entry.durationMs = Math.round(performance.now() - start);
-          const isErr = Boolean(mock.error) || (typeof mock.statusCode === 'number' && mock.statusCode >= 400);
-          const statusCode = mock.statusCode || (mock.error ? 500 : 200);
+          if (fb.mode === 'reject') {
+            entry.status = 'error';
+            entry.statusCode = 0;
+            entry.error = truncateStr(fb.errorText || 'XHR network error', 200);
+            try {
+              Object.defineProperty(xhr, 'readyState', { configurable: true, get: () => 4 });
+              Object.defineProperty(xhr, 'status', { configurable: true, get: () => 0 });
+            } catch {}
+            finishTrace();
+            try {
+              xhr.dispatchEvent(new Event('readystatechange'));
+              xhr.dispatchEvent(new ProgressEvent(fb.errName === 'AbortError' ? 'timeout' : 'error'));
+              xhr.dispatchEvent(new ProgressEvent('loadend'));
+            } catch {}
+            return;
+          }
+          const effectiveErr = fb.errorText || mock.error;
+          const statusCode = fb.statusCode || mock.statusCode || (effectiveErr ? 500 : 200);
+          const isErr = Boolean(effectiveErr) || statusCode >= 400;
           entry.statusCode = statusCode;
           entry.status = isErr ? 'error' : 'ok';
-          if (isErr) entry.error = truncateStr(mock.error || ('HTTP ' + statusCode), 200);
-          const rawResp = mock.error && mock.response === undefined ? { error: mock.error } : (mock.response !== undefined ? mock.response : null);
-          const payload = typeof rawResp === 'string' ? rawResp : JSON.stringify(rawResp);
-          const respValue = xhr.responseType === 'json' && typeof rawResp !== 'string' ? rawResp : payload;
+          if (isErr) entry.error = truncateStr(effectiveErr || ('HTTP ' + statusCode), 200);
+          let payload;
+          let respValue;
+          if (fb.rawText !== undefined) {
+            payload = fb.rawText;
+            respValue = fb.rawText;
+          } else {
+            const rawResp = fb.response !== undefined
+              ? fb.response
+              : effectiveErr && mock.response === undefined
+              ? { error: effectiveErr }
+              : (mock.response !== undefined ? mock.response : null);
+            payload = typeof rawResp === 'string' ? rawResp : JSON.stringify(rawResp);
+            respValue = xhr.responseType === 'json' && typeof rawResp !== 'string' ? rawResp : payload;
+          }
           const respHeaders = Object.assign({ 'content-type': 'application/json' }, mock.headers || {});
           const rawHeaderText = Object.entries(respHeaders).map(([k, v]) => k + ': ' + v).join('\\r\\n');
 
@@ -618,7 +990,7 @@ export const PROBE_SCRIPT = `(() => {
             xhr.dispatchEvent(new ProgressEvent('loadend', { loaded: payload.length, total: payload.length, lengthComputable: true }));
           } catch {}
         };
-        setTimeout(respond, mock.delayMs && mock.delayMs > 0 ? mock.delayMs : 0);
+        setTimeout(respond, fb.delayMs && fb.delayMs > 0 ? fb.delayMs : 0);
         return;
       }
 
@@ -1147,6 +1519,8 @@ export const PROBE_SCRIPT = `(() => {
       const selected = selectedAttr === 'true' ? true : selectedAttr === 'false' ? false : undefined;
       const expandedAttr = el.getAttribute('aria-expanded');
       const expanded = expandedAttr === 'true' ? true : expandedAttr === 'false' ? false : undefined;
+      const hasPopupAttr = el.getAttribute('aria-haspopup');
+      const hasPopup = hasPopupAttr && hasPopupAttr !== 'false' ? hasPopupAttr : undefined;
       const pressedAttr = el.getAttribute('aria-pressed');
       const pressed = pressedAttr === 'true' ? true : pressedAttr === 'false' ? false : undefined;
       const current = el.getAttribute('aria-current') || undefined;
@@ -1165,6 +1539,7 @@ export const PROBE_SCRIPT = `(() => {
         ...(checked !== undefined ? { checked } : {}),
         ...(selected !== undefined ? { selected } : {}),
         ...(expanded !== undefined ? { expanded } : {}),
+        ...(hasPopup ? { hasPopup } : {}),
         ...(pressed !== undefined ? { pressed } : {}),
         ...(el.readOnly ? { readonly: true } : {}),
         ...(el.required || el.getAttribute('aria-required') === 'true' ? { required: true } : {}),
@@ -1242,6 +1617,7 @@ export const PROBE_SCRIPT = `(() => {
       if (s.selected === true) f.push('selected');
       if (s.expanded === true) f.push('expanded');
       if (s.expanded === false) f.push('collapsed');
+      if (s.hasPopup) f.push('haspopup=' + s.hasPopup);
       if (s.pressed === true) f.push('pressed');
       if (s.readonly) f.push('readonly');
       if (s.required) f.push('required');
@@ -1561,6 +1937,39 @@ export const PROBE_SCRIPT = `(() => {
     lastSnapshotElements = elements;
     lastScrollableEls = scrollableEls;
 
+    const canvasRegions = [];
+    try {
+      const canvases = document.querySelectorAll('canvas');
+      for (let i = 0; i < canvases.length && canvasRegions.length < 5; i++) {
+        const cv = canvases[i];
+        const r = cv.getBoundingClientRect();
+        if (r.width >= 80 && r.height >= 60 && r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw) {
+          const lbl = cv.getAttribute('aria-label') || cv.id || cv.getAttribute('data-testid') || '';
+          canvasRegions.push({
+            x: Math.round(r.left),
+            y: Math.round(r.top),
+            width: Math.round(r.width),
+            height: Math.round(r.height),
+            tag: 'canvas',
+            ...(lbl ? { label: truncateStr(lbl, 60) } : {}),
+          });
+        }
+      }
+    } catch {}
+
+    let coordinateFallbackHint;
+    if (canvasRegions.length > 0) {
+      coordinateFallbackHint =
+        'Canvas region(s) detected: ' +
+        canvasRegions
+          .map((c) => (c.label || c.tag) + '@(' + c.x + ',' + c.y + ' ' + c.width + 'x' + c.height + ')')
+          .join(', ') +
+        '. Use ui_act click_point/drag_point if semantic controls are not exposed.';
+    } else if (elements.length === 0 && totalNodes > 0) {
+      coordinateFallbackHint =
+        'No interactive semantic controls detected; use ui_act click_point/drag_point with viewport coordinates if targeting custom-rendered UI.';
+    }
+
     const route = (window.location.pathname || '/') + (window.location.hash || '') + (window.location.search || '');
     return {
       capturedAt: Date.now(),
@@ -1579,6 +1988,8 @@ export const PROBE_SCRIPT = `(() => {
         visibleInteractive: elements.filter((e) => e.states.inViewport).length,
         totalNodes,
         ...(omittedTextNodes > 0 ? { omittedTextNodes } : {}),
+        ...(canvasRegions.length > 0 ? { canvasRegions } : {}),
+        ...(coordinateFallbackHint ? { coordinateFallbackHint } : {}),
       },
     };
   }
@@ -1712,6 +2123,21 @@ export const PROBE_SCRIPT = `(() => {
     }
 
     return null;
+  }
+
+  function resolveElementDomNode(target) {
+    if (target && (target.ref || target.locator)) {
+      const found = findByRefOrLocator(target);
+      if (found && found.el) return found.el;
+      if (target.locator && target.locator.css) {
+        try {
+          const direct = document.querySelector(target.locator.css);
+          if (direct) return direct;
+        } catch {}
+      }
+      return null;
+    }
+    return document.querySelector('input[type="file"]');
   }
 
   function prepareForInteraction(target) {
@@ -3017,6 +3443,256 @@ export const PROBE_SCRIPT = `(() => {
     };
   }
 
+  function exportStorageState() {
+    const ls = {};
+    const ss = {};
+    try {
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k !== null) ls[k] = String(window.localStorage.getItem(k) ?? '');
+      }
+    } catch {}
+    try {
+      for (let i = 0; i < window.sessionStorage.length; i++) {
+        const k = window.sessionStorage.key(i);
+        if (k !== null) ss[k] = String(window.sessionStorage.getItem(k) ?? '');
+      }
+    } catch {}
+    return {
+      origin: window.location.origin,
+      url: window.location.href,
+      localStorage: ls,
+      sessionStorage: ss,
+    };
+  }
+
+  function importStorageState(data) {
+    if (!data || typeof data !== 'object') return { ok: false, count: 0 };
+    let count = 0;
+    try {
+      if (data.localStorage && typeof data.localStorage === 'object') {
+        for (const k of Object.keys(data.localStorage)) {
+          window.localStorage.setItem(k, String(data.localStorage[k]));
+          count++;
+        }
+      }
+    } catch {}
+    try {
+      if (data.sessionStorage && typeof data.sessionStorage === 'object') {
+        for (const k of Object.keys(data.sessionStorage)) {
+          window.sessionStorage.setItem(k, String(data.sessionStorage[k]));
+          count++;
+        }
+      }
+    } catch {}
+    return { ok: true, count };
+  }
+
+  function checkResilienceHealth() {
+    const snap = snapshot({ includeLayoutAudit: false, maxElements: 200 });
+    const bodyText = document.body ? fastText(document.body, 500) : '';
+    const visibleTextLength = bodyText.trim().length;
+    const interactiveCount = snap.stats.visibleInteractive;
+    let loadingIndicators = 0;
+    try {
+      const busyEls = document.querySelectorAll(
+        '[aria-busy="true"], [role="progressbar"], .spinner, .loading, [data-loading="true"], [data-testid*="loading"], [data-testid*="spinner"]'
+      );
+      for (let i = 0; i < busyEls.length; i++) {
+        if (isElementVisible(busyEls[i])) loadingIndicators++;
+      }
+    } catch {}
+    const hasLoadingText = /loading|加载中|please wait|正在加载/i.test(bodyText) && visibleTextLength < 80;
+    const whiteScreen = visibleTextLength < 5 && interactiveCount === 0;
+    return {
+      whiteScreen,
+      visibleTextLength,
+      interactiveCount,
+      pendingRequests: pendingIpcCount,
+      loadingActive: loadingIndicators > 0 || hasLoadingText,
+      loadingIndicators,
+    };
+  }
+
+  function focusBodyStart() {
+    try {
+      if (document.activeElement && document.activeElement !== document.body && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+      }
+      if (document.body) {
+        if (!document.body.hasAttribute('tabindex')) {
+          document.body.setAttribute('data-pushme-tmp-tabindex', '1');
+          document.body.setAttribute('tabindex', '-1');
+        }
+        document.body.focus({ preventScroll: true });
+      }
+    } catch {}
+  }
+
+  function cleanupBodyStart() {
+    try {
+      if (document.body && document.body.hasAttribute('data-pushme-tmp-tabindex')) {
+        document.body.removeAttribute('data-pushme-tmp-tabindex');
+        document.body.removeAttribute('tabindex');
+      }
+    } catch {}
+  }
+
+  function getActiveFocusInfo() {
+    const el = document.activeElement;
+    if (!el || el === document.body || el === document.documentElement) {
+      return { isBody: true, key: 'BODY' };
+    }
+    const cs = window.getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    const role = getImplicitRole(el);
+    const name = getAccessibleName(el);
+    const ref = elToRef.get(el);
+    const css = buildCssHint(el);
+    const outlineWidth = parseFloat(cs.outlineWidth || '0') || 0;
+    const hasOutline = cs.outlineStyle !== 'none' && outlineWidth > 0;
+    const hasBoxShadow = Boolean(cs.boxShadow && cs.boxShadow !== 'none');
+    return {
+      isBody: false,
+      key: (ref || css || el.tagName) + '::' + role + '::' + name,
+      ref,
+      tag: el.tagName.toLowerCase(),
+      role: role === 'generic' ? el.tagName.toLowerCase() : role,
+      name,
+      css,
+      bbox: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+      hasFocusVisual: hasOutline || hasBoxShadow,
+      visual: {
+        outline: cs.outline,
+        outlineWidth: cs.outlineWidth,
+        outlineStyle: cs.outlineStyle,
+        boxShadow: cs.boxShadow,
+        borderColor: cs.borderColor,
+        backgroundColor: cs.backgroundColor,
+        color: cs.color,
+      },
+    };
+  }
+
+  function auditKeyboardReachability() {
+    const issues = [];
+    try {
+      const INTERACTIVE_TAGS = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
+      for (let i = 0; i < lastSnapshotElements.length && issues.length < 15; i++) {
+        const item = lastSnapshotElements[i];
+        const el = refMap.get(item.ref);
+        if (!el || item.states.disabled || !item.states.inViewport) continue;
+        const tabIndexAttr = el.getAttribute('tabindex');
+        const isNativeFocusable =
+          (INTERACTIVE_TAGS.has(el.tagName) && (el.tagName !== 'A' || el.hasAttribute('href'))) ||
+          el.isContentEditable;
+        const isUnreachable =
+          tabIndexAttr === '-1' ||
+          (!isNativeFocusable && (tabIndexAttr === null || Number(tabIndexAttr) < 0));
+        if (isUnreachable) {
+          issues.push({
+            type: 'keyboard_unreachable',
+            severity: 'error',
+            ref: item.ref,
+            target: item.role + (item.name ? ' "' + item.name + '"' : ''),
+            detail: 'Interactive <' + el.tagName.toLowerCase() + '> is not keyboard-focusable (tabIndex=' + el.tabIndex + ')',
+            bbox: item.bbox,
+            suggestion: 'Use native <button>/<a> or add tabindex="0" with keyboard Enter/Space handlers.',
+          });
+        }
+      }
+    } catch {}
+    return issues;
+  }
+
+  function auditReducedMotion() {
+    const issues = [];
+    const seen = new Set();
+    try {
+      if (typeof document.getAnimations === 'function') {
+        const anims = document.getAnimations();
+        for (let i = 0; i < anims.length && issues.length < 15; i++) {
+          const anim = anims[i];
+          if (anim.playState !== 'running') continue;
+          const target = anim.effect && anim.effect.target;
+          if (!target || !isElementVisible(target)) continue;
+          const timing = anim.effect.getTiming ? anim.effect.getTiming() : {};
+          const dur = typeof timing.duration === 'number' ? timing.duration : 0;
+          const iters = timing.iterations;
+          if (dur > 10 || iters === Infinity) {
+            seen.add(target);
+            const rect = target.getBoundingClientRect();
+            issues.push({
+              type: 'reduced_motion_violation',
+              severity: 'warning',
+              ref: elToRef.get(target),
+              target: getImplicitRole(target) + (getAccessibleName(target) ? ' "' + getAccessibleName(target) + '"' : '') + ' (' + target.tagName.toLowerCase() + ')',
+              detail: 'Running animation continues under prefers-reduced-motion: reduce (duration=' + dur + 'ms)',
+              bbox: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) },
+              suggestion: 'Wrap animations in @media (prefers-reduced-motion: reduce) { animation: none; transition: none; }.',
+            });
+          }
+        }
+      }
+      const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT);
+      let node = walker.nextNode();
+      let count = 0;
+      while (node && count < 400 && issues.length < 15) {
+        count++;
+        if (!seen.has(node) && isElementVisible(node)) {
+          const cs = window.getComputedStyle(node);
+          const animName = cs.animationName || 'none';
+          const animDur = parseFloat(cs.animationDuration || '0') || 0;
+          if (animName !== 'none' && animDur > 0.05) {
+            seen.add(node);
+            const rect = node.getBoundingClientRect();
+            issues.push({
+              type: 'reduced_motion_violation',
+              severity: 'warning',
+              ref: elToRef.get(node),
+              target: node.tagName.toLowerCase() + (buildCssHint(node) ? ' ' + buildCssHint(node) : ''),
+              detail: 'CSS animation "' + animName + '" (' + cs.animationDuration + ') remains active under prefers-reduced-motion: reduce',
+              bbox: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) },
+              suggestion: 'Disable or shorten animation under @media (prefers-reduced-motion: reduce).',
+            });
+          }
+        }
+        node = walker.nextNode();
+      }
+    } catch {}
+    return issues;
+  }
+
+  function auditHighContrast() {
+    const issues = [];
+    try {
+      for (let i = 0; i < lastSnapshotElements.length && issues.length < 15; i++) {
+        const item = lastSnapshotElements[i];
+        const el = refMap.get(item.ref);
+        if (!el || item.states.disabled || !item.states.inViewport) continue;
+        const cs = window.getComputedStyle(el);
+        const cRes = computeContrastForElement(el, cs);
+        if (cRes && cRes.ratio < 4.5 && !cRes.isLargeText) {
+          issues.push({
+            type: 'high_contrast_failure',
+            severity: 'warning',
+            ref: item.ref,
+            target: item.role + (item.name ? ' "' + item.name + '"' : ''),
+            detail: 'Under high-contrast/forced-colors mode, contrast is ' + cRes.ratio + ':1 (< 4.5:1)',
+            bbox: item.bbox,
+            suggestion: 'Ensure explicit system/high-contrast colors or borders for interactive controls.',
+          });
+        }
+      }
+    } catch {}
+    return issues;
+  }
+
   window.__PUSHME__ = {
     version: ${JSON.stringify(PROBE_VERSION)},
     ensureIpcHook,
@@ -3027,6 +3703,7 @@ export const PROBE_SCRIPT = `(() => {
     snapshot,
     prepareForInteraction,
     prepareAndGetIpc,
+    resolveElementDomNode,
     getEditorContent,
     setEditorContent,
     clearInput,
@@ -3051,5 +3728,16 @@ export const PROBE_SCRIPT = `(() => {
     captureVisualSnapshot,
     inspectElement,
     auditUx,
+    exportStorageState,
+    importStorageState,
+    getPerformanceSnapshot,
+    resetPerformanceMetrics,
+    checkResilienceHealth,
+    focusBodyStart,
+    cleanupBodyStart,
+    getActiveFocusInfo,
+    auditKeyboardReachability,
+    auditReducedMotion,
+    auditHighContrast,
   };
 })();`;

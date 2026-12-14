@@ -10,37 +10,26 @@ import { formatSemanticSnapshot } from '../probe/snapshot-formatter.js';
 import type { SessionManager } from '../session/session-manager.js';
 import type {
   ActionRequest,
+  DrillCandidate,
+  DrillCandidateKind,
+  DrillDownDecision,
   ExplorationDiscoveredView,
   ExplorationReport,
   ExplorationTransition,
   ExplorationUnvisitedCandidate,
   FlowDefinition,
   FlowStep,
+  IntentProfile,
   RawUiSnapshot,
   RecordedStep,
   SemanticElement,
   SemanticTreeNode,
 } from '../types.js';
+import { analyzePageDrillDown } from './drill-analyzer.js';
+import { analyzeTestIntent, evaluateEarlyStop } from './intent-analyzer.js';
 import { createAutoLlmClient, type LlmClient } from './llm-client.js';
 
-const DESTRUCTIVE_RE =
-  /删除|清除|重置|卸载|退出|关闭窗口|注销|销毁|清空|格式化|delete|remove|reset|uninstall|quit|exit|logout|sign out|close window|destroy|wipe/i;
-
-const DIALOG_TRIGGER_RE =
-  /^(添加|新建|创建|导入|配置|设置|编辑|Add|New|Create|Import|Configure|Edit)/i;
-
 const RETURN_OVERLAY_RE = /^(返回.+|Back to .+)$/i;
-
-function isSafeNavCandidate(el: SemanticElement, allowDestructive: boolean): boolean {
-  if (el.states.disabled) return false;
-  if (!el.name || el.name.trim().length === 0) return false;
-  if (isNavNoiseLabel(el.name)) return false;
-  if (!allowDestructive && DESTRUCTIVE_RE.test(el.name)) return false;
-  if (el.role === 'button' || el.role === 'link' || el.role === 'tab' || el.role === 'menuitem') {
-    return true;
-  }
-  return false;
-}
 
 function extractHeadings(snapshotText: string): string[] {
   const headings: string[] = [];
@@ -67,91 +56,6 @@ function collectNavNamesFromTree(tree: SemanticTreeNode[]): Set<string> {
   return navNames;
 }
 
-function collectLandmarkNavElements(
-  snap: RawUiSnapshot,
-  allowDestructive: boolean
-): { items: SemanticElement[]; noise: string[] } {
-  const navOnlyNames = new Set<string>();
-  const walk = (nodes: SemanticTreeNode[], inNav: boolean) => {
-    for (const n of nodes) {
-      const nextInNav = inNav || n.role === 'navigation' || n.role === 'menubar';
-      if (nextInNav && n.kind === 'interactive' && n.name) {
-        navOnlyNames.add(n.name);
-      }
-      if (n.children) walk(n.children, nextInNav);
-    }
-  };
-  walk(snap.tree, false);
-
-  const items: SemanticElement[] = [];
-  const noise: string[] = [];
-  for (const el of snap.elements) {
-    if (!navOnlyNames.has(el.name)) continue;
-    if (el.states.disabled) continue;
-    if (isNavNoiseLabel(el.name)) {
-      noise.push(el.name.trim());
-      continue;
-    }
-    if (isSafeNavCandidate(el, allowDestructive)) {
-      items.push(el);
-    }
-  }
-  return { items, noise };
-}
-
-function orderNavCandidatesBalanced(
-  navElements: SemanticElement[],
-  maxPerGroup: number
-): { ordered: SemanticElement[]; groupCapped: Set<string> } {
-  if (navElements.length === 0) return { ordered: [], groupCapped: new Set() };
-
-  const sorted = [...navElements].sort((a, b) => a.bbox.y - b.bbox.y);
-  const groups: SemanticElement[][] = [];
-  let current: SemanticElement[] = [];
-
-  for (const el of sorted) {
-    if (current.length === 0) {
-      current.push(el);
-      continue;
-    }
-    const prev = current[current.length - 1];
-    const prevVisible = prev.states.inViewport !== false;
-    const currVisible = el.states.inViewport !== false;
-    const yGap = el.bbox.y - (prev.bbox.y + prev.bbox.height);
-    const gapThreshold = Math.max(24, prev.bbox.height * 1.4);
-    if (prevVisible !== currVisible || yGap > gapThreshold) {
-      groups.push(current);
-      current = [el];
-    } else {
-      current.push(el);
-    }
-  }
-  if (current.length > 0) groups.push(current);
-
-  // Interleave smaller distinct functional groups before large homogeneous lists
-  const rankedGroups = [...groups].sort((a, b) => a.length - b.length);
-  const ordered: SemanticElement[] = [];
-  const overflow: SemanticElement[] = [];
-  const groupCapped = new Set<string>();
-
-  for (let idx = 0; idx < maxPerGroup; idx++) {
-    for (const grp of rankedGroups) {
-      if (idx < grp.length) {
-        ordered.push(grp[idx]);
-      }
-    }
-  }
-
-  for (const grp of rankedGroups) {
-    for (let idx = maxPerGroup; idx < grp.length; idx++) {
-      groupCapped.add(grp[idx].name);
-      overflow.push(grp[idx]);
-    }
-  }
-
-  return { ordered: [...ordered, ...overflow], groupCapped };
-}
-
 async function waitForSettledView(session: SessionManager, initialSnap: RawUiSnapshot): Promise<RawUiSnapshot> {
   let snap = initialSnap;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -164,12 +68,21 @@ async function waitForSettledView(session: SessionManager, initialSnap: RawUiSna
   return snap;
 }
 
-function findMatchingElement(snap: RawUiSnapshot, target: SemanticElement): SemanticElement | undefined {
+function findMatchingElement(
+  snap: RawUiSnapshot,
+  target: Pick<SemanticElement, 'role' | 'name' | 'testId'> | DrillCandidate
+): SemanticElement | undefined {
+  const targetTestId =
+    'testId' in target
+      ? target.testId
+      : 'locator' in target
+      ? target.locator?.testId
+      : undefined;
   return snap.elements.find(
     (el) =>
       !el.states.disabled &&
-      ((target.testId && el.testId === target.testId) ||
-        (el.role === target.role && el.name === target.name))
+      ((targetTestId && el.testId === targetTestId) ||
+        (el.role === target.role && el.name.trim() === target.name.trim()))
   );
 }
 
@@ -179,25 +92,54 @@ export async function exploreApp(
     projectRoot?: string;
     maxViews?: number;
     maxDepth?: number;
+    depthMode?: 'auto' | 'fixed';
+    maxDepthBudget?: number;
     settleMs?: number;
     allowDestructive?: boolean;
     includeDialogs?: boolean;
     maxPerGroup?: number;
     auditUx?: boolean;
+    intent?: string;
+    changedFiles?: string[];
+    intentProfile?: IntentProfile | null;
+    mode?: 'autonomous' | 'frontier_only';
+    llm?: LlmClient | null;
   } = {}
 ): Promise<ExplorationReport> {
   const startAll = Date.now();
-  const maxViews = Math.max(1, Math.min(60, options.maxViews ?? 20));
-  const maxDepth = Math.max(1, Math.min(3, options.maxDepth ?? 2));
-  const settleMs = options.settleMs ?? 700;
-  const allowDestructive = options.allowDestructive ?? false;
-  const includeDialogs = options.includeDialogs ?? true;
-  const maxPerGroup = Math.max(1, Math.min(30, options.maxPerGroup ?? 6));
-  const auditUx = options.auditUx ?? false;
-
   if (options.projectRoot && !session.loadedAppMap) {
     await session.analyzeAndLoadContext(options.projectRoot);
   }
+
+  let activeIntent: IntentProfile | null = options.intentProfile ?? null;
+  if (!activeIntent && options.intent) {
+    const plan = await analyzeTestIntent({
+      intent: options.intent,
+      changedFiles: options.changedFiles,
+      appMap: session.loadedAppMap,
+      llm: options.llm,
+    });
+    activeIntent = plan.profile;
+    session.setActiveIntent?.(activeIntent);
+  } else if (!activeIntent) {
+    activeIntent = session.getActiveIntent?.() ?? null;
+  }
+
+  const depthMode = options.depthMode ?? (options.maxDepth !== undefined ? 'fixed' : 'auto');
+  const effectiveDepthBudget =
+    options.maxDepth !== undefined
+      ? Math.max(1, Math.min(12, options.maxDepth))
+      : Math.max(1, Math.min(12, options.maxDepthBudget ?? activeIntent?.drillPolicy.maxDepthBudget ?? 8));
+  const maxViews = Math.max(1, Math.min(80, options.maxViews ?? activeIntent?.drillPolicy.maxViewsBudget ?? 20));
+  const settleMs = options.settleMs ?? 700;
+  const allowDestructive =
+    options.allowDestructive ?? activeIntent?.drillPolicy.allowDestructive ?? false;
+  const includeDialogs =
+    options.includeDialogs ?? activeIntent?.drillPolicy.includeDialogs ?? true;
+  const maxPerGroup = Math.max(1, Math.min(30, options.maxPerGroup ?? 6));
+  const auditUx = options.auditUx ?? activeIntent?.drillPolicy.auditUx ?? false;
+  const exploreMode = options.mode ?? 'autonomous';
+  const llm = options.llm !== undefined ? options.llm : createAutoLlmClient();
 
   const landingInitial = await session.captureSnapshot({ includeLayoutAudit: true });
   const landingRaw = await waitForSettledView(session, landingInitial.raw);
@@ -230,13 +172,17 @@ export async function exploreApp(
   const transitions: ExplorationTransition[] = [];
   const smokeSteps: FlowStep[] = [];
   const skippedNoiseSet = new Set<string>();
+  const drillDecisions: DrillDownDecision[] = [];
+  const prunedByIntent: NonNullable<ExplorationReport['prunedByIntent']> = [];
+  const matchedTargetsHit: string[] = [];
+  const visitedCandidateKeys = new Set<string>();
   const discoveredCandidateMap = new Map<
     string,
-    { name: string; kind: 'nav' | 'tab' | 'dialog'; parentView?: string }
+    { name: string; kind: DrillCandidateKind; parentView?: string }
   >();
 
   const registerDiscoveredNav = (
-    items: Array<{ name: string; kind: 'nav' | 'tab' | 'dialog'; parentView?: string }>
+    items: Array<{ name: string; kind: DrillCandidateKind; parentView?: string }>
   ) => {
     for (const item of items) {
       if (isNavNoiseLabel(item.name)) {
@@ -258,14 +204,6 @@ export async function exploreApp(
 
   const navNames = collectNavNamesFromTree(landingRaw.tree);
   const landingNavNorms = new Set([...navNames].map(normalizePageSegment));
-  const { items: navElements, noise: landingNoise } = collectLandmarkNavElements(
-    landingRaw,
-    allowDestructive
-  );
-  for (const n of landingNoise) skippedNoiseSet.add(n);
-
-  const { ordered: balancedNav, groupCapped } = orderNavCandidatesBalanced(navElements, maxPerGroup);
-  registerDiscoveredNav(balancedNav.map((el) => ({ name: el.name, kind: 'nav' as const })));
   for (const item of landingInfo.discoveredNavItems) {
     registerDiscoveredNav([
       {
@@ -276,26 +214,145 @@ export async function exploreApp(
     ]);
   }
 
-  const nonNavFallback =
-    navElements.length > 0
-      ? []
-      : landingRaw.elements
-          .filter((el) => isSafeNavCandidate(el, allowDestructive))
-          .sort((a, b) => a.bbox.y - b.bbox.y);
-
-  const topCandidates = [...balancedNav, ...nonNavFallback];
   let currentViewName = landingInfo.title || 'Landing View';
   let maxDepthReached = 0;
+  let stopReason = 'completed';
 
-  const closeActiveOverlay = async (priorNavNorms: Set<string>) => {
-    if (currentSnap.activeTopLayer) {
+  const recordDecisionArtifacts = (
+    decision: DrillDownDecision,
+    noiseLabels: string[],
+    parentView?: string
+  ) => {
+    drillDecisions.push(decision);
+    for (const n of noiseLabels) skippedNoiseSet.add(n);
+    for (const skipped of decision.skippedTargets) {
+      if (skipped.reason.startsWith('pruned_by_intent')) {
+        prunedByIntent.push({
+          name: skipped.name,
+          kind: skipped.kind,
+          ...(parentView ? { parentView } : {}),
+          score: skipped.score ?? 0,
+          reason: skipped.reason,
+        });
+      }
+    }
+  };
+
+  const rootDrill = await analyzePageDrillDown({
+    snapshot: landingRaw,
+    pageInfo: landingInfo,
+    depth: 0,
+    maxDepthBudget: effectiveDepthBudget,
+    breadcrumb: [landingInfo.title],
+    landingNavNorms,
+    visitedPageKeys,
+    visitedNavNorms,
+    allowDestructive,
+    includeDialogs,
+    maxPerGroup,
+    intentProfile: activeIntent,
+    llm,
+  });
+  recordDecisionArtifacts(rootDrill.decision, rootDrill.noiseLabels);
+
+  const rootNavs = rootDrill.decision.selectedTargets.filter((c) => c.kind === 'nav');
+  const rootChildren = rootDrill.decision.selectedTargets.filter((c) => c.kind !== 'nav');
+  registerDiscoveredNav(rootNavs.map((c) => ({ name: c.name, kind: 'nav' as const })));
+  registerDiscoveredNav(
+    rootChildren.map((c) => ({ name: c.name, kind: c.kind, parentView: landingInfo.title }))
+  );
+
+  // Frontier-only mode: return ranked targets without executing any clicks
+  if (exploreMode === 'frontier_only') {
+    stopReason = 'frontier_only';
+    const smokeFlow: FlowDefinition = {
+      name: 'auto-explored-smoke',
+      description: 'Frontier-only exploration plan by PushMe Explorer',
+      generatedAt: new Date().toISOString(),
+      steps: [],
+    };
+    return {
+      projectRoot: options.projectRoot,
+      exploredAt: new Date().toISOString(),
+      durationMs: Date.now() - startAll,
+      discoveredViews,
+      transitions,
+      generatedSmokeYaml: YAML.stringify(smokeFlow, { indent: 2 }),
+      unvisitedCandidates: rootDrill.decision.selectedTargets.map((c) => ({
+        name: c.name,
+        kind: c.kind,
+        reason: 'frontier_only',
+      })),
+      skippedNoise: [...skippedNoiseSet],
+      coverage: {
+        visitedViews: discoveredViews.length,
+        maxDepthReached: 0,
+        discoveredNavCount: discoveredCandidateMap.size,
+        visitedNavCount: 0,
+        unvisitedNavCount: discoveredCandidateMap.size,
+        totalErrors: 0,
+      },
+      ...(activeIntent ? { intentSummary: activeIntent.summary } : {}),
+      stopReason,
+      ...(prunedByIntent.length > 0 ? { prunedByIntent } : {}),
+      drillDecisions,
+      frontier: rootDrill.decision.selectedTargets,
+    };
+  }
+
+  // Targeted action short-circuit when direct target is already visible on landing view
+  if (
+    activeIntent?.mode === 'targeted_action' &&
+    !activeIntent.drillPolicy.exploreNeeded &&
+    rootDrill.decision.selectedTargets.some((c) => c.intentScore >= 0.75)
+  ) {
+    stopReason = 'targeted_action_direct_match';
+    const smokeFlow: FlowDefinition = {
+      name: 'targeted-intent-smoke',
+      description: 'Short-circuited targeted intent workflow',
+      generatedAt: new Date().toISOString(),
+      steps: [],
+    };
+    return {
+      projectRoot: options.projectRoot,
+      exploredAt: new Date().toISOString(),
+      durationMs: Date.now() - startAll,
+      discoveredViews,
+      transitions,
+      generatedSmokeYaml: YAML.stringify(smokeFlow, { indent: 2 }),
+      unvisitedCandidates: [],
+      skippedNoise: [...skippedNoiseSet],
+      coverage: {
+        visitedViews: discoveredViews.length,
+        maxDepthReached: 0,
+        discoveredNavCount: discoveredCandidateMap.size,
+        visitedNavCount: 0,
+        unvisitedNavCount: 0,
+        totalErrors: 0,
+      },
+      intentSummary: activeIntent.summary,
+      stopReason,
+      ...(prunedByIntent.length > 0 ? { prunedByIntent } : {}),
+      drillDecisions,
+      frontier: rootDrill.decision.selectedTargets,
+    };
+  }
+
+  const closeActiveOverlay = async (priorNavNorms: Set<string>, expectedMinElements?: number) => {
+    const isOverlayActive = () =>
+      Boolean(currentSnap.activeTopLayer) ||
+      (expectedMinElements !== undefined &&
+        expectedMinElements >= 15 &&
+        currentSnap.elements.length <= 8);
+
+    if (isOverlayActive()) {
       const escRes = await session
         .act({ action: 'press_key', key: 'Escape', settleMs: 250, quietMs: 40 })
         .catch(() => null);
       if (escRes) currentSnap = escRes.snapshot;
     }
 
-    if (currentSnap.activeTopLayer) {
+    if (isOverlayActive()) {
       for (const cancelLabel of ['取消', 'Cancel', 'Close']) {
         const cancelRes = await session
           .act({
@@ -307,9 +364,17 @@ export async function exploreApp(
           .catch(() => null);
         if (cancelRes?.ok) {
           currentSnap = cancelRes.snapshot;
-          if (!currentSnap.activeTopLayer) break;
+          if (!isOverlayActive()) break;
         }
       }
+    }
+
+    // Radix menus / popovers that ignore Escape when unfocused dismiss cleanly on outside click_point
+    if (isOverlayActive()) {
+      const outRes = await session
+        .act({ action: 'click_point', x: 4, y: 4, settleMs: 250, quietMs: 40 })
+        .catch(() => null);
+      if (outRes?.ok) currentSnap = outRes.snapshot;
     }
 
     const returnOverlayBtn = currentSnap.elements.find(
@@ -327,12 +392,35 @@ export async function exploreApp(
     }
   };
 
+  const checkEarlyStopNow = (): boolean => {
+    if (!activeIntent) return false;
+    const totalErrs = transitions.reduce((sum, t) => sum + t.errors.length, 0);
+    const early = evaluateEarlyStop(activeIntent, {
+      visitedTitles: discoveredViews.map((v) => v.path || v.name),
+      matchedTargetsHit,
+      totalSteps: transitions.length,
+      errorsFound: totalErrs,
+    });
+    if (early.shouldStop) {
+      stopReason = early.reason || 'intent_early_stop';
+      return true;
+    }
+    return false;
+  };
+
   const clickAndRecord = async (
-    cand: SemanticElement,
+    cand: DrillCandidate,
     depth: number,
     parentView?: string
-  ): Promise<{ entered: boolean; settledSnap?: RawUiSnapshot; info?: ReturnType<typeof extractLogicalPageInfo> }> => {
-    if (discoveredViews.length >= maxViews) return { entered: false };
+  ): Promise<{
+    entered: boolean;
+    settledSnap?: RawUiSnapshot;
+    info?: ReturnType<typeof extractLogicalPageInfo>;
+  }> => {
+    if (discoveredViews.length >= maxViews) {
+      stopReason = 'max_views_reached';
+      return { entered: false };
+    }
 
     const freshCand = findMatchingElement(currentSnap, cand);
     if (!freshCand) return { entered: false };
@@ -382,13 +470,26 @@ export async function exploreApp(
       ]);
     }
 
+    const isDisclosureOrPopup = cand.kind === 'disclosure' || cand.kind === 'popup';
+    const expandedMutated =
+      isDisclosureOrPopup &&
+      (actRes.diff.addedElements.length >= 1 ||
+        actRes.diff.changedElements.length >= 1 ||
+        actRes.diff.newDialogs.length > 0);
+
     const changed =
       afterInfo.pageKey !== beforeInfo.pageKey ||
       settledSnap.route !== beforeSnap.route ||
       actRes.diff.newDialogs.length > 0 ||
-      actRes.diff.addedElements.length >= 3;
+      actRes.diff.addedElements.length >= 3 ||
+      expandedMutated;
 
-    if (!changed || visitedPageKeys.has(afterInfo.pageKey)) {
+    const effectivePageKey =
+      expandedMutated && afterInfo.pageKey === beforeInfo.pageKey
+        ? `${afterInfo.pageKey}::${cand.kind}:${normalizePageSegment(freshCand.name)}`
+        : afterInfo.pageKey;
+
+    if (!changed || visitedPageKeys.has(effectivePageKey)) {
       session.emitLiveCursor({
         role: 'explorer',
         ref: freshCand.ref,
@@ -399,10 +500,14 @@ export async function exploreApp(
       return { entered: false, settledSnap, info: afterInfo };
     }
 
-    visitedPageKeys.add(afterInfo.pageKey);
+    visitedPageKeys.add(effectivePageKey);
     visitedNavNorms.add(normalizePageSegment(freshCand.name));
+    visitedCandidateKeys.add(`${cand.kind}::${normalizePageSegment(freshCand.name)}`);
     for (const seg of afterInfo.segments) {
       visitedNavNorms.add(normalizePageSegment(seg));
+    }
+    if (cand.intentScore >= 0.75 && !matchedTargetsHit.includes(freshCand.name)) {
+      matchedTargetsHit.push(freshCand.name);
     }
     maxDepthReached = Math.max(maxDepthReached, depth);
 
@@ -429,7 +534,10 @@ export async function exploreApp(
     ];
     const formattedSnap = formatSemanticSnapshot(settledSnap, { includeLayoutAudit: true });
     const headings = extractHeadings(formattedSnap);
-    const viewLabel = afterInfo.title || freshCand.name;
+    const viewLabel =
+      expandedMutated && afterInfo.title === beforeInfo.title
+        ? `${afterInfo.title} > ${freshCand.name}`
+        : afterInfo.title || freshCand.name;
 
     transitions.push({
       fromView: currentViewName,
@@ -442,7 +550,7 @@ export async function exploreApp(
 
     discoveredViews.push({
       name: freshCand.name,
-      pageKey: afterInfo.pageKey,
+      pageKey: effectivePageKey,
       path: viewLabel,
       depth,
       ...(parentView ? { parentView } : {}),
@@ -470,128 +578,173 @@ export async function exploreApp(
     }
 
     currentViewName = viewLabel;
-    return { entered: true, settledSnap, info: afterInfo };
+    return {
+      entered: true,
+      settledSnap,
+      info: { ...afterInfo, pageKey: effectivePageKey, title: viewLabel },
+    };
   };
 
-  const exploreViewChildren = async (
-    viewSnap: RawUiSnapshot,
-    viewInfo: ReturnType<typeof extractLogicalPageInfo>,
-    depth: number
+  const restoreParentContext = async (
+    parentSnap: RawUiSnapshot,
+    parentInfo: ReturnType<typeof extractLogicalPageInfo>
   ) => {
-    if (depth >= maxDepth || discoveredViews.length >= maxViews) return;
-    if (viewSnap.activeTopLayer) return;
+    if (currentSnap.activeTopLayer) {
+      await closeActiveOverlay(landingNavNorms);
+    }
 
-    const childDepth = depth + 1;
-    const parentLabel = viewInfo.title;
-
-    // 1. Dynamic sub-navigation (e.g. Settings sub-sidebar replacing main sidebar)
-    const { items: currentNavEls } = collectLandmarkNavElements(viewSnap, allowDestructive);
-    const dynamicSubNavs = currentNavEls.filter(
-      (el) => !landingNavNorms.has(normalizePageSegment(el.name))
-    );
-    const hasDynamicBack = viewSnap.elements.some(
+    // Prefer dynamic Back button introduced below landing nav
+    const backBtn = currentSnap.elements.find(
       (el) =>
         el.role === 'button' &&
+        !el.states.disabled &&
         /^(返回|back)$/i.test(el.name.trim()) &&
         !landingNavNorms.has(normalizePageSegment(el.name))
     );
+    if (backBtn && (currentSnap.route !== parentSnap.route || extractLogicalPageInfo(currentSnap).pageKey !== parentInfo.pageKey)) {
+      const backRes = await session
+        .act({ action: 'click', locator: backBtn.locator, settleMs: 300, quietMs: 50 })
+        .catch(() => null);
+      if (backRes?.ok) {
+        currentSnap = await waitForSettledView(session, backRes.snapshot);
+        return;
+      }
+    }
 
-    if (dynamicSubNavs.length > 0) {
-      registerDiscoveredNav(
-        dynamicSubNavs.map((el) => ({
-          name: el.name,
-          kind: 'nav' as const,
-          parentView: parentLabel,
-        }))
-      );
-      for (const subCand of dynamicSubNavs) {
-        if (discoveredViews.length >= maxViews) break;
-        const subRes = await clickAndRecord(subCand, childDepth, parentLabel);
-        if (subRes.entered && subRes.settledSnap && subRes.info) {
-          if (subRes.settledSnap.activeTopLayer) {
-            await closeActiveOverlay(landingNavNorms);
-          } else if (childDepth < maxDepth) {
-            await exploreInPageTabsAndDialogs(subRes.settledSnap, subRes.info, childDepth);
-          }
-        }
-      }
-      if (hasDynamicBack) {
-        const backBtn = currentSnap.elements.find(
-          (el) => el.role === 'button' && !el.states.disabled && /^(返回|back)$/i.test(el.name.trim())
+    // If still on a different view/tab than parent, only restore via tab or navigation landmark (never arbitrary row/action buttons)
+    const nowInfo = extractLogicalPageInfo(currentSnap);
+    if (nowInfo.pageKey !== parentInfo.pageKey) {
+      const parentSeg = parentInfo.selectedTab || parentInfo.navActive;
+      if (parentSeg) {
+        const currentNavNames = collectNavNamesFromTree(currentSnap.tree);
+        const restoreEl = currentSnap.elements.find(
+          (el) =>
+            !el.states.disabled &&
+            (el.role === 'tab' || currentNavNames.has(el.name)) &&
+            normalizePageSegment(el.name) === normalizePageSegment(parentSeg)
         );
-        if (backBtn) {
-          const backRes = await session
-            .act({ action: 'click', locator: backBtn.locator, settleMs: 350, quietMs: 50 })
+        if (restoreEl) {
+          const rRes = await session
+            .act({ action: 'click', locator: restoreEl.locator, settleMs: 300, quietMs: 50 })
             .catch(() => null);
-          if (backRes?.ok) {
-            currentSnap = await waitForSettledView(session, backRes.snapshot);
+          if (rRes?.ok) {
+            currentSnap = await waitForSettledView(session, rRes.snapshot);
           }
         }
       }
+    }
+  };
+
+  const exploreBranch = async (
+    viewSnap: RawUiSnapshot,
+    viewInfo: ReturnType<typeof extractLogicalPageInfo>,
+    branchDepth: number,
+    breadcrumb: string[]
+  ): Promise<void> => {
+    if (branchDepth >= effectiveDepthBudget || discoveredViews.length >= maxViews) {
+      if (discoveredViews.length >= maxViews) stopReason = 'max_views_reached';
+      return;
+    }
+    if (checkEarlyStopNow()) return;
+
+    const { decision, noiseLabels } = await analyzePageDrillDown({
+      snapshot: viewSnap,
+      pageInfo: viewInfo,
+      depth: branchDepth,
+      maxDepthBudget: effectiveDepthBudget,
+      breadcrumb,
+      landingNavNorms,
+      visitedPageKeys,
+      visitedNavNorms,
+      allowDestructive,
+      includeDialogs,
+      maxPerGroup,
+      intentProfile: activeIntent,
+      llm,
+    });
+    recordDecisionArtifacts(decision, noiseLabels, viewInfo.title);
+
+    if (!decision.shouldDrillDown || decision.selectedTargets.length === 0) {
       return;
     }
 
-    await exploreInPageTabsAndDialogs(viewSnap, viewInfo, depth);
-  };
+    registerDiscoveredNav(
+      decision.selectedTargets.map((c) => ({
+        name: c.name,
+        kind: c.kind,
+        parentView: viewInfo.title,
+      }))
+    );
 
-  const exploreInPageTabsAndDialogs = async (
-    viewSnap: RawUiSnapshot,
-    viewInfo: ReturnType<typeof extractLogicalPageInfo>,
-    depth: number
-  ) => {
-    if (depth >= maxDepth || discoveredViews.length >= maxViews) return;
-    const childDepth = depth + 1;
-    const parentLabel = viewInfo.title;
+    const hasSubNavBatch = decision.selectedTargets.some((c) => c.kind === 'sub_nav');
 
-    // 2. In-page tablist tabs
-    const tabs = viewSnap.elements
-      .filter(
-        (el) =>
-          el.role === 'tab' &&
-          !el.states.selected &&
-          isSafeNavCandidate(el, allowDestructive)
-      )
-      .slice(0, 5);
-    if (tabs.length > 0) {
-      registerDiscoveredNav(
-        tabs.map((el) => ({
-          name: el.name,
-          kind: 'tab' as const,
-          parentView: parentLabel,
-        }))
-      );
-      for (const tabCand of tabs) {
-        if (discoveredViews.length >= maxViews) break;
-        const tabRes = await clickAndRecord(tabCand, childDepth, parentLabel);
-        if (tabRes.entered && tabRes.settledSnap?.activeTopLayer) {
-          await closeActiveOverlay(landingNavNorms);
+    for (const cand of decision.selectedTargets) {
+      if (discoveredViews.length >= maxViews) {
+        stopReason = 'max_views_reached';
+        break;
+      }
+      if (checkEarlyStopNow()) break;
+
+      const candKey = `${cand.kind}::${normalizePageSegment(cand.name)}`;
+      if (visitedCandidateKeys.has(candKey) && cand.kind !== 'nav') continue;
+
+      if (!findMatchingElement(currentSnap, cand)) {
+        await restoreParentContext(viewSnap, viewInfo);
+        if (!findMatchingElement(currentSnap, cand)) continue;
+      }
+
+      const beforeCount = currentSnap.elements.length;
+      const res = await clickAndRecord(cand, branchDepth, viewInfo.title);
+      if (checkEarlyStopNow()) {
+        if (currentSnap.activeTopLayer || cand.kind === 'popup' || cand.kind === 'dialog') {
+          await closeActiveOverlay(landingNavNorms, beforeCount);
         }
+        break;
+      }
+
+      if (res.entered && res.settledSnap && res.info) {
+        if (res.settledSnap.activeTopLayer || cand.kind === 'popup' || cand.kind === 'dialog') {
+          if (branchDepth + 1 < effectiveDepthBudget && discoveredViews.length < maxViews) {
+            await exploreBranch(
+              res.settledSnap,
+              res.info,
+              branchDepth + 1,
+              [...breadcrumb, res.info.title]
+            );
+          }
+          await closeActiveOverlay(landingNavNorms, beforeCount);
+        } else if (branchDepth + 1 < effectiveDepthBudget && discoveredViews.length < maxViews) {
+          await exploreBranch(
+            res.settledSnap,
+            res.info,
+            branchDepth + 1,
+            [...breadcrumb, res.info.title]
+          );
+          if (!hasSubNavBatch || cand.kind !== 'sub_nav') {
+            await restoreParentContext(viewSnap, viewInfo);
+          }
+        } else if (!hasSubNavBatch && cand.kind !== 'tab' && cand.kind !== 'disclosure') {
+          await restoreParentContext(viewSnap, viewInfo);
+        }
+      } else if (currentSnap.activeTopLayer || cand.kind === 'popup' || cand.kind === 'dialog') {
+        await closeActiveOverlay(landingNavNorms, beforeCount);
       }
     }
 
-    // 3. Safe dialog / overlay sub-view probing
-    if (includeDialogs && discoveredViews.length < maxViews) {
-      const currentNavNames = collectNavNamesFromTree(viewSnap.tree);
-      const dialogTriggers = viewSnap.elements
-        .filter(
-          (el) =>
-            el.role === 'button' &&
-            !currentNavNames.has(el.name) &&
-            isSafeNavCandidate(el, allowDestructive) &&
-            DIALOG_TRIGGER_RE.test(el.name.trim())
-        )
-        .slice(0, 2);
-
-      for (const trig of dialogTriggers) {
-        if (discoveredViews.length >= maxViews) break;
-        const beforeTriggerSnap = currentSnap;
-        const trigRes = await clickAndRecord(trig, childDepth, parentLabel);
-        if (trigRes.entered) {
-          await closeActiveOverlay(landingNavNorms);
-          // Ensure overlay/dialog closed cleanly; if still stuck in a non-modal overlay, check back button
-          if (currentSnap === beforeTriggerSnap) continue;
-        } else if (currentSnap.activeTopLayer) {
-          await closeActiveOverlay(landingNavNorms);
+    if (hasSubNavBatch) {
+      const backBtn = currentSnap.elements.find(
+        (el) =>
+          el.role === 'button' &&
+          !el.states.disabled &&
+          /^(返回|back)$/i.test(el.name.trim()) &&
+          !landingNavNorms.has(normalizePageSegment(el.name))
+      );
+      if (backBtn) {
+        const backRes = await session
+          .act({ action: 'click', locator: backBtn.locator, settleMs: 350, quietMs: 50 })
+          .catch(() => null);
+        if (backRes?.ok) {
+          currentSnap = await waitForSettledView(session, backRes.snapshot);
         }
       }
     }
@@ -601,20 +754,45 @@ export async function exploreApp(
 
   session.setRecording(false);
   try {
-    // Explore depth-2 children of landing view if landing already has tabs/sub-views
-    if (maxDepth >= 2 && !landingRaw.activeTopLayer) {
-      await exploreInPageTabsAndDialogs(landingRaw, landingInfo, 0);
+    // Explore depth-1 children of landing view if landing already exposes tabs/disclosures/dialogs
+    if (effectiveDepthBudget >= 2 && !landingRaw.activeTopLayer && rootChildren.length > 0) {
+      for (const childCand of rootChildren) {
+        if (discoveredViews.length >= maxViews || checkEarlyStopNow()) break;
+        if (!findMatchingElement(currentSnap, childCand)) continue;
+        const beforeCount = currentSnap.elements.length;
+        const cRes = await clickAndRecord(childCand, 1, landingInfo.title);
+        if (cRes.entered && cRes.settledSnap && cRes.info) {
+          if (cRes.settledSnap.activeTopLayer || childCand.kind === 'popup' || childCand.kind === 'dialog') {
+            if (effectiveDepthBudget >= 3) {
+              await exploreBranch(cRes.settledSnap, cRes.info, 2, [landingInfo.title, cRes.info.title]);
+            }
+            await closeActiveOverlay(landingNavNorms, beforeCount);
+          } else if (effectiveDepthBudget >= 3 && discoveredViews.length < maxViews) {
+            await exploreBranch(cRes.settledSnap, cRes.info, 2, [landingInfo.title, cRes.info.title]);
+          }
+        } else if (currentSnap.activeTopLayer || childCand.kind === 'popup' || childCand.kind === 'dialog') {
+          await closeActiveOverlay(landingNavNorms, beforeCount);
+        }
+      }
     }
 
-    for (const cand of topCandidates) {
-      if (discoveredViews.length >= maxViews) break;
-      const candNorm = normalizePageSegment(cand.name);
+    for (const cand of rootNavs) {
+      if (discoveredViews.length >= maxViews) {
+        stopReason = 'max_views_reached';
+        break;
+      }
+      if (checkEarlyStopNow()) break;
       if (visitedTopNames.has(cand.name)) continue;
       visitedTopNames.add(cand.name);
 
       if (!findMatchingElement(currentSnap, cand)) continue;
 
       const res = await clickAndRecord(cand, 0);
+      if (checkEarlyStopNow()) {
+        if (currentSnap.activeTopLayer) await closeActiveOverlay(landingNavNorms);
+        break;
+      }
+
       if (!res.entered || !res.settledSnap || !res.info) {
         if (currentSnap.activeTopLayer) {
           await closeActiveOverlay(landingNavNorms);
@@ -624,11 +802,9 @@ export async function exploreApp(
 
       if (res.settledSnap.activeTopLayer) {
         await closeActiveOverlay(landingNavNorms);
-      } else if (maxDepth >= 2 && discoveredViews.length < maxViews) {
-        await exploreViewChildren(res.settledSnap, res.info, 0);
+      } else if (effectiveDepthBudget >= 2 && discoveredViews.length < maxViews) {
+        await exploreBranch(res.settledSnap, res.info, 1, [landingInfo.title, res.info.title]);
       }
-
-      void candNorm;
     }
   } finally {
     session.setRecording(true);
@@ -642,7 +818,11 @@ export async function exploreApp(
       name: cand.name,
       kind: cand.kind,
       ...(cand.parentView ? { parentView: cand.parentView } : {}),
-      reason: groupCapped.has(cand.name) ? 'group_cap' : 'max_views_reached',
+      reason: rootDrill.groupCapped.has(cand.name)
+        ? 'group_cap'
+        : stopReason !== 'completed'
+        ? stopReason
+        : 'max_views_reached',
     });
   }
 
@@ -656,7 +836,7 @@ export async function exploreApp(
 
   const smokeFlow: FlowDefinition = {
     name: 'auto-explored-smoke',
-    description: 'Autonomously generated multi-level smoke workflow by PushMe Explorer',
+    description: `Autonomously generated dynamic-depth (${depthMode}) smoke workflow by PushMe Explorer`,
     generatedAt: new Date().toISOString(),
     steps: smokeSteps,
   };
@@ -678,6 +858,10 @@ export async function exploreApp(
       unvisitedNavCount: unvisitedCandidates.length,
       totalErrors,
     },
+    ...(activeIntent ? { intentSummary: activeIntent.summary } : {}),
+    stopReason,
+    ...(prunedByIntent.length > 0 ? { prunedByIntent } : {}),
+    drillDecisions,
   };
 }
 
@@ -760,6 +944,8 @@ export async function executeGoalStep(
   const llm = options.llm !== undefined ? options.llm : createAutoLlmClient();
   const executedSteps: RecordedStep[] = [];
   const history: string[] = [];
+  let lastNoOpSig = '';
+  let consecutiveNoOps = 0;
 
   for (let step = 1; step <= maxSteps; step++) {
     const snap = await session.captureSnapshot({ includeLayoutAudit: false });
@@ -767,20 +953,26 @@ export async function executeGoalStep(
     if (llm) {
       const appMap = session.loadedAppMap;
       const appCtx = appMap ? formatAppMapMarkdown(appMap).slice(0, 2000) : '';
+      const activeIntent = session.getActiveIntent?.();
       const sys = [
-        'You are an autonomous desktop UI test agent controlling a Tauri app via zero-screenshot semantic UI trees.',
-        'Given the user goal, history of actions already taken, and the current semantic UI tree, decide either:',
+        'You are an autonomous zero-screenshot Computer Use UI agent controlling Web, Electron, Tauri, or Native desktop apps via semantic UI trees.',
+        'Prefer semantic refs (@eN / @osN) and structured actions (click, fill, type, select_option, press_key, scroll, navigate, go_back, upload_file).',
+        'Only use coordinate fallback (click_point / drag_point with x,y) when targeting <canvas> or custom widgets without semantic controls.',
+        'Given the goal, history of actions already taken, and the current semantic UI tree, decide either:',
         '1) {"done": true, "success": boolean, "summary": string}',
-        '2) {"done": false, "action": {"action":"click"|"fill"|"type"|"select_option"|"press_key"|"scroll", "ref":"@eN", "value"?: "...", "key"?: "..."}, "thought": string}',
+        '2) {"done": false, "action": {"action":"click"|"dblclick"|"right_click"|"hover"|"fill"|"type"|"select_option"|"press_key"|"scroll"|"navigate"|"go_back"|"upload_file"|"click_point"|"drag_point", "ref"?: "@eN", "url"?: "...", "files"?: ["..."], "x"?: number, "y"?: number, "toX"?: number, "toY"?: number, "value"?: "...", "key"?: "..."}, "thought": string}',
       ].join(' ');
       const user = [
         `Goal: ${goalText}`,
+        activeIntent ? `Active Intent: ${activeIntent.summary}` : '',
         `History (${history.length}): ${history.join(' -> ') || '(none)'}`,
         '',
         'Current Semantic UI Tree:',
         snap.formatted.slice(0, 6000),
         appCtx ? `\nApp Context:\n${appCtx}` : '',
-      ].join('\n');
+      ]
+        .filter(Boolean)
+        .join('\n');
 
       const plan = await llm.completeJson<{
         done?: boolean;
@@ -816,17 +1008,43 @@ export async function executeGoalStep(
         action: plan.action.action,
         targetDescription: res.target,
         locator: targetEl?.locator ?? plan.action.locator,
+        ...(plan.action.url !== undefined ? { url: plan.action.url } : {}),
+        ...(plan.action.files !== undefined ? { files: plan.action.files } : {}),
+        ...(plan.action.x !== undefined ? { x: plan.action.x } : {}),
+        ...(plan.action.y !== undefined ? { y: plan.action.y } : {}),
+        ...(plan.action.toX !== undefined ? { toX: plan.action.toX } : {}),
+        ...(plan.action.toY !== undefined ? { toY: plan.action.toY } : {}),
+        ...(plan.action.button !== undefined ? { button: plan.action.button } : {}),
+        ...(plan.action.clickCount !== undefined ? { clickCount: plan.action.clickCount } : {}),
         value: plan.action.value,
         key: plan.action.key,
         modifiers: plan.action.modifiers,
       });
-      history.push(`${plan.action.action}(${res.target ?? plan.action.key ?? ''})`);
+      history.push(`${plan.action.action}(${res.target ?? plan.action.url ?? plan.action.key ?? ''})`);
       if (!res.ok) {
         return {
           ok: false,
           summary: `Goal step failed: ${res.error}`,
           executedSteps,
         };
+      }
+
+      const sig = `${snap.raw.route}|${plan.action.action}|${plan.action.ref ?? ''}|${
+        plan.action.x ?? ''
+      },${plan.action.y ?? ''}|${plan.action.value ?? ''}|${plan.action.key ?? ''}`;
+      if (!res.diff.hasChanges && res.newIpc.length === 0) {
+        consecutiveNoOps = sig === lastNoOpSig ? consecutiveNoOps + 1 : 1;
+        lastNoOpSig = sig;
+        if (consecutiveNoOps >= 2) {
+          return {
+            ok: false,
+            summary: `Aborted goal loop: action "${plan.action.action}" repeated twice consecutively with no observable UI or IPC changes.`,
+            executedSteps,
+          };
+        }
+      } else {
+        consecutiveNoOps = 0;
+        lastNoOpSig = '';
       }
       continue;
     }

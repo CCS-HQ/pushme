@@ -1,7 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import YAML from 'yaml';
-import { AutoHealer } from '../ai/auto-healer.js';
+import {
+  AutoHealer,
+  buildStepHealUnifiedDiff,
+  formatHealReviewMarkdown,
+  type HealAttemptResult,
+} from '../ai/auto-healer.js';
 import { executeGoalStep } from '../ai/explorer.js';
 import { formatSemanticSnapshot } from '../probe/snapshot-formatter.js';
 import type { SessionManager } from '../session/session-manager.js';
@@ -10,6 +15,10 @@ import type {
   ElementStyleInspection,
   FlowDefinition,
   FlowStep,
+  HealPolicy,
+  HealReviewEntry,
+  HealRiskCategory,
+  HealRiskLevel,
   IpcTraceEntry,
   LayoutIssue,
   RecordedStep,
@@ -29,6 +38,14 @@ export function recordedStepsToFlow(
     if (s.targetLocator) step.targetLocator = s.targetLocator;
     if (s.offsetX !== undefined) step.offsetX = s.offsetX;
     if (s.offsetY !== undefined) step.offsetY = s.offsetY;
+    if (s.url !== undefined) step.url = s.url;
+    if (s.files !== undefined) step.files = s.files;
+    if (s.x !== undefined) step.x = s.x;
+    if (s.y !== undefined) step.y = s.y;
+    if (s.toX !== undefined) step.toX = s.toX;
+    if (s.toY !== undefined) step.toY = s.toY;
+    if (s.button !== undefined) step.button = s.button;
+    if (s.clickCount !== undefined) step.clickCount = s.clickCount;
     if (s.value !== undefined) step.value = s.value;
     if (s.text !== undefined) step.text = s.text;
     if (s.key !== undefined) step.key = s.key;
@@ -144,6 +161,8 @@ export interface ReplayStepOutcome {
   healed?: boolean;
   healReason?: string;
   healedLocator?: SemanticLocator;
+  healRisk?: HealRiskLevel;
+  healCategory?: HealRiskCategory;
   diffText?: string;
   ipcTraces?: IpcTraceEntry[];
   consoleErrors?: ConsoleLogEntry[];
@@ -159,12 +178,53 @@ export interface ReplayReport {
   completedSteps: number;
   totalSteps: number;
   healedStepsCount: number;
+  highRiskHealsCount?: number;
+  healReviews?: HealReviewEntry[];
+  healDiffText?: string;
+  healDiffPath?: string;
   healedYamlPath?: string;
   lockedYamlPath?: string;
   durationMs: number;
   outcomes: ReplayStepOutcome[];
   failedAtStep?: number;
   failureSnapshotText?: string;
+}
+
+function recordAndCheckHealPolicy(params: {
+  healPolicy: HealPolicy;
+  stepIndex: number;
+  stepName: string;
+  step: FlowStep;
+  heal: HealAttemptResult;
+  healReviews: HealReviewEntry[];
+}): { allowed: boolean; entry: HealReviewEntry } {
+  const risk: HealRiskLevel = params.heal.risk ?? 'high_risk';
+  const category: HealRiskCategory = params.heal.riskCategory ?? 'semantic_drift';
+  const allowed =
+    params.healPolicy === 'auto' || (params.healPolicy === 'safe_only' && risk === 'safe');
+  const unifiedDiff = buildStepHealUnifiedDiff(
+    params.stepIndex,
+    params.step.locator,
+    params.heal.healedLocator,
+    params.stepName
+  );
+  const entry: HealReviewEntry = {
+    stepIndex: params.stepIndex,
+    stepName: params.stepName,
+    action: params.step.action,
+    layer: params.heal.layer ?? 'local-fuzzy',
+    risk,
+    category,
+    confidence: params.heal.confidence ?? 0.5,
+    applied: allowed,
+    reason: params.heal.reason ?? 'Auto-healed locator',
+    riskRationale: params.heal.riskRationale ?? 'Locator updated during replay.',
+    originalLocator: params.step.locator,
+    healedLocator: params.heal.healedLocator,
+    unifiedDiff,
+  };
+  params.healReviews.push(entry);
+  return { allowed, entry };
 }
 
 export async function replayFlow(
@@ -176,11 +236,15 @@ export async function replayFlow(
     captureStepSnapshots?: boolean;
     sourceFilePath?: string;
     healedOutputPath?: string;
+    healDiffOutputPath?: string;
+    healPolicy?: HealPolicy;
+    seedPath?: string;
     healer?: AutoHealer;
   } = {}
 ): Promise<ReplayReport> {
   const stopOnFailure = options.stopOnFailure ?? true;
   const captureStepSnapshots = options.captureStepSnapshots ?? false;
+  const healPolicy: HealPolicy = options.healPolicy ?? 'auto';
   const healer = options.healer ?? new AutoHealer();
 
   const vars: Record<string, string> = {
@@ -191,6 +255,7 @@ export async function replayFlow(
   const startedAt = new Date().toISOString();
   const startAll = Date.now();
   const outcomes: ReplayStepOutcome[] = [];
+  const healReviews: HealReviewEntry[] = [];
   let failedAtStep: number | undefined;
   let failureSnapshotText: string | undefined;
 
@@ -204,11 +269,17 @@ export async function replayFlow(
   // Pause session recording during replay so replay doesn't pollute user session history
   session.setRecording(false);
   try {
+    const initialSeed = interpolateString(options.seedPath ?? flow.seedPath, vars);
+    if (initialSeed && session.status.activeSurfaceKind === 'web' && session.isConnected) {
+      await session.loadSessionSeed(initialSeed, { reloadAfter: true });
+    }
     for (let i = 0; i < flow.steps.length; i++) {
       const rawStep = flow.steps[i];
       const step: FlowStep = {
         ...rawStep,
         name: interpolateString(rawStep.name, vars),
+        url: interpolateString(rawStep.url, vars),
+        files: rawStep.files?.map((f) => interpolateString(f, vars) ?? f),
         value: interpolateString(rawStep.value, vars),
         text: interpolateString(rawStep.text, vars),
         goal: interpolateString(rawStep.goal, vars),
@@ -289,6 +360,96 @@ export async function replayFlow(
             ok: true,
             durationMs: Date.now() - stepStart,
             detail: `cleared mocks (remaining=${res.activeCount})`,
+          });
+        } else if (step.action === 'save_seed') {
+          const seedTarget = interpolateString(step.seedPath ?? step.value ?? './pushme-seed.json', vars)!;
+          const saved = await session.saveSessionSeed(seedTarget, { name: flow.name });
+          outcomes.push({
+            stepIndex: i + 1,
+            name: label,
+            action: step.action,
+            ok: true,
+            durationMs: Date.now() - stepStart,
+            detail: `saved seed (${saved.bundle.cookies.length} cookies, ${saved.bundle.origins.length} origin) -> ${saved.savedPath}`,
+          });
+        } else if (step.action === 'load_seed') {
+          const seedTarget = interpolateString(step.seedPath ?? step.value, vars);
+          if (!seedTarget) throw new Error('load_seed requires seedPath.');
+          const loaded = await session.loadSessionSeed(seedTarget, { reloadAfter: true });
+          outcomes.push({
+            stepIndex: i + 1,
+            name: label,
+            action: step.action,
+            ok: true,
+            durationMs: Date.now() - stepStart,
+            detail: `loaded seed (${loaded.appliedCookies} cookies, ${loaded.appliedOrigins} origin)`,
+          });
+        } else if (step.action === 'fault_inject') {
+          let detailParts: string[] = [];
+          if (step.networkProfile) {
+            await session.setNetworkProfile(step.networkProfile);
+            detailParts.push(`network=${step.networkProfile}`);
+          }
+          if (step.mock || step.command) {
+            const rule = step.mock ?? { command: step.command ?? '*' };
+            const res = await session.mockIpc(rule);
+            detailParts.push(`fault=${rule.fault ?? 'mock'} cmd="${rule.command}" (active=${res.activeCount})`);
+          }
+          if (detailParts.length === 0) {
+            throw new Error('fault_inject requires networkProfile, mock, or command.');
+          }
+          outcomes.push({
+            stepIndex: i + 1,
+            name: label,
+            action: step.action,
+            ok: true,
+            durationMs: Date.now() - stepStart,
+            detail: detailParts.join(' | '),
+          });
+        } else if (step.action === 'assert_resilience') {
+          const res = await session.checkResilienceHealth({
+            loadingStuckThresholdMs: step.loadingStuckThresholdMs ?? 1200,
+          });
+          if (!res.healthy) {
+            throw new Error(`Resilience health check failed: ${res.issues.join('; ')}`);
+          }
+          outcomes.push({
+            stepIndex: i + 1,
+            name: label,
+            action: step.action,
+            ok: true,
+            durationMs: Date.now() - stepStart,
+            detail: `healthy (textLen=${res.visibleTextLength}, interactive=${res.interactiveCount})`,
+          });
+        } else if (step.action === 'assert_a11y') {
+          const ux = await session.auditUx({ includeA11yDeep: step.includeA11yDeep ?? true });
+          const a11yTypes = new Set([
+            'focus_trap',
+            'missing_focus_indicator',
+            'keyboard_unreachable',
+            'reduced_motion_violation',
+            'high_contrast_failure',
+            'low_contrast',
+          ]);
+          const relevant = step.failOnTypes?.length
+            ? ux.issues.filter((iss) => step.failOnTypes!.includes(iss.type))
+            : ux.issues.filter((iss) => a11yTypes.has(iss.type));
+          const maxIssues = step.maxUxIssues ?? 0;
+          if (relevant.length > maxIssues) {
+            throw new Error(
+              `WCAG 2.2 AA check found ${relevant.length} issue(s) (budget <= ${maxIssues}): ${relevant
+                .slice(0, 4)
+                .map((iss) => `[${iss.type}] ${iss.target}: ${iss.detail}`)
+                .join('; ')}`
+            );
+          }
+          outcomes.push({
+            stepIndex: i + 1,
+            name: label,
+            action: step.action,
+            ok: true,
+            durationMs: Date.now() - stepStart,
+            detail: `WCAG 2.2 AA OK (tabStops=${ux.a11y?.tabOrderCount ?? 0}, issues=${relevant.length})`,
           });
         } else if (step.action === 'goal') {
           const goalText = step.goal ?? step.expected ?? step.value ?? step.name ?? '';
@@ -407,12 +568,27 @@ export async function replayFlow(
           let healed = false;
           let healReason: string | undefined;
           let healedLocator: SemanticLocator | undefined;
+          let healRisk: HealRiskLevel | undefined;
+          let healCategory: HealRiskCategory | undefined;
 
           // Proactive auto-heal if element not found directly
           if (res.total === 0) {
             const snap = await session.captureSnapshot({ includeLayoutAudit: false });
             const heal = await healer.attemptHeal(session, step, snap.formatted, snap.raw);
             if (heal.healed && heal.healedLocator) {
+              const policyCheck = recordAndCheckHealPolicy({
+                healPolicy,
+                stepIndex: i + 1,
+                stepName: label,
+                step,
+                heal,
+                healReviews,
+              });
+              if (!policyCheck.allowed) {
+                throw new Error(
+                  `[HEAL BLOCKED (${policyCheck.entry.risk.toUpperCase()}/${policyCheck.entry.category})]: ${policyCheck.entry.riskRationale}`
+                );
+              }
               res = await session.queryElements({
                 role: heal.healedLocator.role,
                 text: heal.healedLocator.name,
@@ -423,6 +599,8 @@ export async function replayFlow(
                 healed = true;
                 healReason = heal.reason;
                 healedLocator = heal.healedLocator;
+                healRisk = policyCheck.entry.risk;
+                healCategory = policyCheck.entry.category;
                 anyHealed = true;
                 updatedSteps[i] = { ...updatedSteps[i], locator: heal.healedLocator };
               }
@@ -467,7 +645,9 @@ export async function replayFlow(
             healed,
             healReason,
             healedLocator,
-            detail: `${healed ? `[AUTO-HEALED: ${healReason}] ` : ''}matched ${target.ref} ${target.role} "${target.name}"`,
+            healRisk,
+            healCategory,
+            detail: `${healed ? `[AUTO-HEALED(${healRisk ?? 'safe'}): ${healReason}] ` : ''}matched ${target.ref} ${target.role} "${target.name}"`,
           });
         } else if (step.action === 'assert_ipc') {
           const cmd = step.command ?? step.expected ?? step.value ?? '';
@@ -628,7 +808,7 @@ export async function replayFlow(
             });
           }
         } else if (step.action === 'assert_ux') {
-          const ux = await session.auditUx();
+          const ux = await session.auditUx({ includeA11yDeep: step.includeA11yDeep });
           const relevant = step.failOnTypes?.length
             ? ux.issues.filter((iss) => step.failOnTypes!.includes(iss.type))
             : ux.issues;
@@ -658,6 +838,14 @@ export async function replayFlow(
             targetLocator: step.targetLocator,
             offsetX: step.offsetX,
             offsetY: step.offsetY,
+            url: step.url,
+            files: step.files,
+            x: step.x,
+            y: step.y,
+            toX: step.toX,
+            toY: step.toY,
+            button: step.button,
+            clickCount: step.clickCount,
             value: step.value,
             text: step.text,
             key: step.key,
@@ -671,11 +859,26 @@ export async function replayFlow(
           let healed = false;
           let healReason: string | undefined;
           let healedLocator: SemanticLocator | undefined;
+          let healRisk: HealRiskLevel | undefined;
+          let healCategory: HealRiskCategory | undefined;
 
           if (!actRes.ok && actRes.error?.includes('Target element not found')) {
             const snap = await session.captureSnapshot({ includeLayoutAudit: false });
             const heal = await healer.attemptHeal(session, step, snap.formatted, snap.raw);
             if (heal.healed && (heal.healedRef || heal.healedLocator)) {
+              const policyCheck = recordAndCheckHealPolicy({
+                healPolicy,
+                stepIndex: i + 1,
+                stepName: label,
+                step,
+                heal,
+                healReviews,
+              });
+              if (!policyCheck.allowed) {
+                throw new Error(
+                  `[HEAL BLOCKED (${policyCheck.entry.risk.toUpperCase()}/${policyCheck.entry.category})]: ${policyCheck.entry.riskRationale}`
+                );
+              }
               if (heal.preActions) {
                 for (const pre of heal.preActions) {
                   await session.act(pre).catch(() => null);
@@ -688,6 +891,14 @@ export async function replayFlow(
                 targetLocator: step.targetLocator,
                 offsetX: step.offsetX,
                 offsetY: step.offsetY,
+                url: step.url,
+                files: step.files,
+                x: step.x,
+                y: step.y,
+                toX: step.toX,
+                toY: step.toY,
+                button: step.button,
+                clickCount: step.clickCount,
                 value: step.value,
                 text: step.text,
                 key: step.key,
@@ -701,6 +912,8 @@ export async function replayFlow(
                 healed = true;
                 healReason = heal.reason;
                 healedLocator = heal.healedLocator;
+                healRisk = policyCheck.entry.risk;
+                healCategory = policyCheck.entry.category;
                 anyHealed = true;
                 if (heal.healedLocator) {
                   updatedSteps[i] = { ...updatedSteps[i], locator: heal.healedLocator };
@@ -727,7 +940,9 @@ export async function replayFlow(
             healed,
             healReason,
             healedLocator,
-            detail: `${healed ? `[AUTO-HEALED: ${healReason}] ` : ''}${actRes.diffText.split('\n')[0]}`,
+            healRisk,
+            healCategory,
+            detail: `${healed ? `[AUTO-HEALED(${healRisk ?? 'safe'}): ${healReason}] ` : ''}${actRes.diffText.split('\n')[0]}`,
             diffText: actRes.diffText,
             ipcTraces: actRes.newIpc,
             consoleErrors: actRes.newErrors,
@@ -773,6 +988,15 @@ export async function replayFlow(
 
   let healedYamlPath: string | undefined;
   let lockedYamlPath: string | undefined;
+  let healDiffPath: string | undefined;
+  const healDiffText = healReviews.length > 0 ? formatHealReviewMarkdown(healReviews) : undefined;
+
+  if (healDiffText && options.healDiffOutputPath) {
+    const absDiff = path.resolve(options.healDiffOutputPath);
+    await fs.mkdir(path.dirname(absDiff), { recursive: true });
+    await fs.writeFile(absDiff, healDiffText, 'utf8');
+    healDiffPath = absDiff;
+  }
 
   if (anyHealed) {
     const targetOut =
@@ -812,6 +1036,10 @@ export async function replayFlow(
     completedSteps: outcomes.filter((o) => o.ok).length,
     totalSteps: flow.steps.length,
     healedStepsCount: outcomes.filter((o) => o.healed).length,
+    highRiskHealsCount: healReviews.filter((r) => r.risk === 'high_risk').length,
+    healReviews,
+    ...(healDiffText ? { healDiffText } : {}),
+    ...(healDiffPath ? { healDiffPath } : {}),
     healedYamlPath,
     lockedYamlPath,
     durationMs: Date.now() - startAll,

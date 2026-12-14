@@ -6,6 +6,7 @@ import type {
   BoundingBox,
   CdpTarget,
   ElementStyleInspection,
+  LayoutIssue,
   RawUiSnapshot,
   ScreenshotOptions,
   ScreenshotResult,
@@ -13,6 +14,7 @@ import type {
   SemanticLocator,
   SurfaceCapabilities,
   SurfaceInfo,
+  UxA11yAuditSummary,
   UxAuditReport,
 } from '../types.js';
 import type { DriverActionResult, SurfaceDriver, SurfaceSelector } from './types.js';
@@ -187,14 +189,194 @@ export class WebSurfaceDriver implements SurfaceDriver {
     return info;
   }
 
-  async auditUx(options: { scope?: string; preferTopLayer?: boolean } = {}): Promise<UxAuditReport> {
-    return await this.bridge.evalProbe<UxAuditReport>(
+  async auditUx(
+    options: {
+      scope?: string;
+      preferTopLayer?: boolean;
+      includeA11yDeep?: boolean;
+      maxTabSteps?: number;
+    } = {}
+  ): Promise<UxAuditReport> {
+    const report = await this.bridge.evalProbe<UxAuditReport>(
       `window.__PUSHME__.auditUx(${JSON.stringify({
         scope: options.scope,
         preferTopLayer: options.preferTopLayer,
       })})`,
       false
     );
+
+    if (!options.includeA11yDeep) {
+      return report;
+    }
+
+    const transport = this.bridge.getTransport();
+    const maxTabSteps = Math.max(4, Math.min(50, options.maxTabSteps ?? 20));
+    const deepIssues: LayoutIssue[] = [];
+    const tabOrderSample: string[] = [];
+    const visitedKeys = new Set<string>();
+    const stepKeys: string[] = [];
+    const focusTrapElements: string[] = [];
+    let focusTrapDetected = false;
+    let missingFocusIndicatorCount = 0;
+
+    // 1. Keyboard reachability check (non-focusable interactive elements / tabindex=-1)
+    const unreachableIssues = await this.bridge
+      .evalProbe<LayoutIssue[]>('window.__PUSHME__.auditKeyboardReachability()', false)
+      .catch(() => [] as LayoutIssue[]);
+    deepIssues.push(...unreachableIssues);
+
+    // 2. Real Tab traversal for focus-trap & focus-indicator check
+    if (transport && transport.connected) {
+      try {
+        const snapBefore = await this.snapshot({ includeLayoutAudit: false }).catch(() => null);
+        const inModal = Boolean(snapBefore?.activeTopLayer);
+        await this.bridge.evalProbe('window.__PUSHME__.focusBodyStart()', false).catch(() => {});
+
+        let consecutiveSame = 0;
+        let lastKey = '';
+        for (let step = 0; step < maxTabSteps; step++) {
+          await transport.dispatchKey('Tab');
+          await new Promise((r) => setTimeout(r, 15));
+          const info = await this.bridge
+            .evalProbe<{
+              isBody: boolean;
+              key: string;
+              ref?: string;
+              tag?: string;
+              role?: string;
+              name?: string;
+              css?: string;
+              bbox?: BoundingBox;
+              hasFocusVisual?: boolean;
+            }>('window.__PUSHME__.getActiveFocusInfo()', false)
+            .catch(() => null);
+          if (!info || info.isBody) {
+            break;
+          }
+
+          stepKeys.push(info.key);
+          if (!inModal) {
+            if (info.key === lastKey) {
+              consecutiveSame++;
+              if (consecutiveSame >= 2) {
+                focusTrapDetected = true;
+                const desc = `${info.role ?? info.tag ?? 'element'}${info.name ? ` "${info.name}"` : ''}`;
+                if (!focusTrapElements.includes(desc)) focusTrapElements.push(desc);
+              }
+            } else {
+              consecutiveSame = 0;
+            }
+          }
+          lastKey = info.key;
+
+          if (!visitedKeys.has(info.key)) {
+            visitedKeys.add(info.key);
+            const label = `${info.role ?? info.tag ?? 'el'}${info.name ? ` "${info.name}"` : ''}${
+              info.ref ? ` (${info.ref})` : ''
+            }`;
+            if (tabOrderSample.length < 25) tabOrderSample.push(label);
+
+            if (!info.hasFocusVisual) {
+              missingFocusIndicatorCount++;
+              deepIssues.push({
+                type: 'missing_focus_indicator',
+                severity: 'warning',
+                ref: info.ref,
+                target: label,
+                detail: 'Element receives keyboard focus without a visible outline or box-shadow indicator',
+                bbox: info.bbox,
+                suggestion: 'Add a visible :focus-visible outline or ring style meeting WCAG 2.2 AA.',
+              });
+            }
+          } else if (step >= 3 && visitedKeys.size <= 2 && !inModal) {
+            const visibleEnabledCount =
+              snapBefore?.elements.filter((e) => !e.states.disabled && e.states.inViewport).length ?? 0;
+            if (visibleEnabledCount > visitedKeys.size + 1) {
+              focusTrapDetected = true;
+              const desc = `${info.role ?? info.tag ?? 'element'}${info.name ? ` "${info.name}"` : ''}`;
+              if (!focusTrapElements.includes(desc)) focusTrapElements.push(desc);
+              break;
+            }
+          }
+        }
+
+        if (focusTrapDetected) {
+          deepIssues.push({
+            type: 'focus_trap',
+            severity: 'error',
+            target: focusTrapElements.join(', ') || 'document',
+            detail: `Keyboard Tab focus trapped in non-modal region (${focusTrapElements.join(', ') || 'repeated cycle'})`,
+            suggestion: 'Allow Tab / Shift+Tab / Escape to leave the widget cleanly.',
+          });
+        }
+      } finally {
+        await this.bridge.evalProbe('window.__PUSHME__.cleanupBodyStart()', false).catch(() => {});
+      }
+    }
+
+    // 3. Emulated prefers-reduced-motion & forced-colors / high-contrast checks
+    let reducedMotionViolations = 0;
+    let highContrastViolations = 0;
+    if (transport?.setEmulatedMedia) {
+      try {
+        await transport.setEmulatedMedia({ reducedMotion: 'reduce' });
+        await new Promise((r) => setTimeout(r, 25));
+        const motionIssues = await this.bridge
+          .evalProbe<LayoutIssue[]>('window.__PUSHME__.auditReducedMotion()', false)
+          .catch(() => [] as LayoutIssue[]);
+        reducedMotionViolations = motionIssues.length;
+        deepIssues.push(...motionIssues);
+      } finally {
+        await transport.setEmulatedMedia({ reducedMotion: 'no-preference' }).catch(() => {});
+      }
+
+      try {
+        await transport.setEmulatedMedia({ forcedColors: 'active', prefersContrast: 'more' });
+        await new Promise((r) => setTimeout(r, 25));
+        const hcIssues = await this.bridge
+          .evalProbe<LayoutIssue[]>('window.__PUSHME__.auditHighContrast()', false)
+          .catch(() => [] as LayoutIssue[]);
+        highContrastViolations = hcIssues.length;
+        deepIssues.push(...hcIssues);
+      } finally {
+        await transport
+          .setEmulatedMedia({ forcedColors: 'none', prefersContrast: 'no-preference' })
+          .catch(() => {});
+      }
+    }
+
+    for (const iss of deepIssues) {
+      report.issues.push(iss);
+      report.issueCounts[iss.type] = (report.issueCounts[iss.type] ?? 0) + 1;
+    }
+
+    if (deepIssues.length > 0) {
+      const extraPenalty = Math.min(
+        35,
+        deepIssues.reduce((acc, iss) => acc + (iss.severity === 'error' ? 8 : 3), 0)
+      );
+      report.score = Math.max(0, report.score - extraPenalty);
+    }
+
+    const a11y: UxA11yAuditSummary = {
+      tabOrderCount: visitedKeys.size,
+      tabOrderSample,
+      focusTrapDetected,
+      focusTrapElements,
+      missingFocusIndicatorCount,
+      keyboardUnreachableCount: unreachableIssues.length,
+      reducedMotionViolations,
+      highContrastViolations,
+      wcag22AaPassed:
+        !focusTrapDetected &&
+        missingFocusIndicatorCount === 0 &&
+        unreachableIssues.length === 0 &&
+        reducedMotionViolations === 0 &&
+        highContrastViolations === 0 &&
+        report.summary.lowContrastCount === 0,
+    };
+    report.a11y = a11y;
+    return report;
   }
 
   async screenshot(options: ScreenshotOptions = {}): Promise<ScreenshotResult> {

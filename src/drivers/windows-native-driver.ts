@@ -176,6 +176,7 @@ export class WindowsNativeDriver implements SurfaceDriver {
 
   async snapshot(
     options: {
+      scope?: string;
       maxElements?: number;
       maxTextNodes?: number;
       includeLayoutAudit?: boolean;
@@ -186,10 +187,23 @@ export class WindowsNativeDriver implements SurfaceDriver {
     if (!this.activeWindow) {
       throw new Error('No active Windows native surface connected.');
     }
+    const rawScope = options.scope?.trim();
+    const scopeAutomationId = rawScope?.startsWith('automationId:')
+      ? rawScope.slice('automationId:'.length).trim()
+      : rawScope && !rawScope.startsWith('name:')
+      ? rawScope
+      : undefined;
+    const scopeName = rawScope?.startsWith('name:')
+      ? rawScope.slice('name:'.length).trim()
+      : undefined;
+
     const res = await inspectOsWindow({
       handle: this.activeWindow.handle,
       maxElements: options.maxElements ?? 180,
       maxDepth: options.maxDepth ?? 8,
+      ...(scopeAutomationId ? { scopeAutomationId } : {}),
+      ...(scopeName ? { scopeName } : {}),
+      adaptiveDepth: options.maxDepth === undefined,
     });
     this.activeWindow = res.window;
     const built = buildNativeSnapshot(
@@ -255,6 +269,98 @@ export class WindowsNativeDriver implements SurfaceDriver {
     const snap = this.lastSnapshot ?? (await this.snapshot({ includeLayoutAudit: false }));
     const loc = resolvedLocator ?? req.locator;
 
+    if (req.action === 'click_point') {
+      if (typeof req.x !== 'number' || typeof req.y !== 'number') {
+        throw new Error('Action "click_point" requires numeric "x" and "y".');
+      }
+      await actOsControl({
+        handle: this.activeWindow.handle,
+        action: 'click_point',
+        x: req.x,
+        y: req.y,
+        button: req.button ?? 'left',
+        clickCount: req.clickCount ?? 1,
+        coordSpace: 'window',
+      });
+      await new Promise((r) => setTimeout(r, req.settleMs ?? 25));
+      return await this.safePostActionResult(
+        `point(${req.x},${req.y})`,
+        undefined,
+        req.includeLayoutAudit ?? false
+      );
+    }
+
+    if (req.action === 'drag_point') {
+      if (
+        typeof req.x !== 'number' ||
+        typeof req.y !== 'number' ||
+        typeof req.toX !== 'number' ||
+        typeof req.toY !== 'number'
+      ) {
+        throw new Error('Action "drag_point" requires numeric "x", "y", "toX", and "toY".');
+      }
+      await actOsControl({
+        handle: this.activeWindow.handle,
+        action: 'drag_point',
+        x: req.x,
+        y: req.y,
+        toX: req.toX,
+        toY: req.toY,
+        coordSpace: 'window',
+      });
+      await new Promise((r) => setTimeout(r, req.settleMs ?? 25));
+      return await this.safePostActionResult(
+        `drag(${req.x},${req.y}->${req.toX},${req.toY})`,
+        undefined,
+        req.includeLayoutAudit ?? false
+      );
+    }
+
+    if (req.action === 'scroll_until_visible') {
+      const maxScrolls = req.maxScrolls ?? 15;
+      const dir = req.direction ?? 'down';
+      const searchLocator = req.targetLocator ?? loc;
+      const searchText = req.text ?? req.value;
+      if (!searchLocator && !searchText) {
+        throw new Error('scroll_until_visible requires targetLocator/locator or text.');
+      }
+      const containerEl = req.ref || loc ? resolveNativeElement(snap, { ref: req.ref, locator: loc }) : null;
+      const containerCtrl = containerEl ? this.lastRefMap.get(containerEl.ref) : undefined;
+      let curSnap = snap;
+      for (let s = 0; s <= maxScrolls; s++) {
+        const hit = searchLocator
+          ? resolveNativeElement(curSnap, { locator: searchLocator })
+          : curSnap.elements.find((e) =>
+              e.name.toLowerCase().includes((searchText ?? '').toLowerCase())
+            );
+        if (hit && hit.states.inViewport) {
+          return {
+            ok: true,
+            target: `${hit.role}${hit.name ? ` "${hit.name}"` : ''}`,
+            locator: hit.locator,
+            newIpc: [],
+            snapshot: curSnap,
+          };
+        }
+        await actOsControl({
+          handle: this.activeWindow.handle,
+          automationId: containerCtrl?.automationId || undefined,
+          name: !containerCtrl?.automationId ? containerCtrl?.name || undefined : undefined,
+          controlType: containerCtrl?.controlType,
+          action: 'scroll',
+          direction: dir,
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        curSnap = await this.snapshot({ includeLayoutAudit: false });
+      }
+      return {
+        ok: false,
+        error: `Target did not become visible after scrolling (${searchText ?? JSON.stringify(searchLocator)}).`,
+        newIpc: [],
+        snapshot: curSnap,
+      };
+    }
+
     if (req.action === 'press_key') {
       if (!req.key) throw new Error('Action "press_key" requires "key".');
       const targetEl = req.ref || loc ? resolveNativeElement(snap, { ref: req.ref, locator: loc }) : null;
@@ -266,6 +372,7 @@ export class WindowsNativeDriver implements SurfaceDriver {
         controlType: ctrl?.controlType,
         action: 'post_key',
         value: req.key,
+        modifiers: req.modifiers,
       });
       await new Promise((r) => setTimeout(r, req.settleMs ?? 25));
       return await this.safePostActionResult(
@@ -286,7 +393,7 @@ export class WindowsNativeDriver implements SurfaceDriver {
       };
     }
 
-    if (targetEl.states.disabled) {
+    if (targetEl.states.disabled && req.action !== 'hover' && req.action !== 'scroll') {
       return {
         ok: false,
         target: `${targetEl.role} "${targetEl.name}"`,
@@ -305,12 +412,55 @@ export class WindowsNativeDriver implements SurfaceDriver {
       index: loc?.index,
     };
 
+    if (req.action === 'drag_and_drop') {
+      const fromX = Math.round(targetEl.bbox.x + targetEl.bbox.width / 2);
+      const fromY = Math.round(targetEl.bbox.y + targetEl.bbox.height / 2);
+      let toX = fromX + (req.offsetX ?? 0);
+      let toY = fromY + (req.offsetY ?? 0);
+      if (req.targetRef || req.targetLocator) {
+        const destEl = resolveNativeElement(snap, { ref: req.targetRef, locator: req.targetLocator });
+        if (!destEl) {
+          return {
+            ok: false,
+            error: `Drag target not found (${req.targetRef ?? JSON.stringify(req.targetLocator)}).`,
+            newIpc: [],
+            snapshot: snap,
+          };
+        }
+        toX = Math.round(destEl.bbox.x + destEl.bbox.width / 2);
+        toY = Math.round(destEl.bbox.y + destEl.bbox.height / 2);
+      } else if (req.offsetX === undefined && req.offsetY === undefined) {
+        throw new Error('drag_and_drop requires targetRef/targetLocator or offsetX/offsetY.');
+      }
+      await actOsControl({
+        handle: this.activeWindow.handle,
+        action: 'drag_point',
+        x: fromX,
+        y: fromY,
+        toX,
+        toY,
+        coordSpace: 'screen',
+      });
+      await new Promise((r) => setTimeout(r, req.settleMs ?? 25));
+      return await this.safePostActionResult(
+        `${targetEl.role}${targetEl.name ? ` "${targetEl.name}"` : ''}`,
+        targetEl.locator,
+        req.includeLayoutAudit ?? false
+      );
+    }
+
     let osAction: OsActAction;
     let value: string | undefined = req.value;
     switch (req.action) {
       case 'click':
       case 'dblclick':
         osAction = 'click';
+        break;
+      case 'right_click':
+        osAction = 'right_click';
+        break;
+      case 'hover':
+        osAction = 'hover';
         break;
       case 'fill':
       case 'type':
@@ -341,19 +491,49 @@ export class WindowsNativeDriver implements SurfaceDriver {
         throw new Error(`Action "${req.action}" is not supported on Windows native UIA driver.`);
     }
 
-    await actOsControl({
-      ...osLookup,
-      action: osAction,
-      direction: req.direction,
-      value,
-    });
+    let fallbackWarning: string | undefined;
+    try {
+      await actOsControl({
+        ...osLookup,
+        action: osAction,
+        direction: req.direction,
+        value,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        (req.action === 'click' || req.action === 'dblclick') &&
+        msg.includes('does not support focus-free UIA click patterns') &&
+        targetEl.bbox.width > 0 &&
+        targetEl.bbox.height > 0
+      ) {
+        const cx = Math.round(targetEl.bbox.x + targetEl.bbox.width / 2);
+        const cy = Math.round(targetEl.bbox.y + targetEl.bbox.height / 2);
+        await actOsControl({
+          handle: this.activeWindow.handle,
+          action: 'click_point',
+          x: cx,
+          y: cy,
+          button: 'left',
+          clickCount: req.action === 'dblclick' ? 2 : 1,
+          coordSpace: 'screen',
+        });
+        fallbackWarning = 'Used focus-free coordinate fallback click_point for custom native control.';
+      } else {
+        throw err;
+      }
+    }
 
     await new Promise((r) => setTimeout(r, req.settleMs ?? 25));
-    return await this.safePostActionResult(
+    const result = await this.safePostActionResult(
       `${targetEl.role}${targetEl.name ? ` "${targetEl.name}"` : ''}`,
       targetEl.locator,
       req.includeLayoutAudit ?? false
     );
+    if (fallbackWarning) {
+      result.warning = result.warning ? `${result.warning} | ${fallbackWarning}` : fallbackWarning;
+    }
+    return result;
   }
 
   async queryElements(query: {

@@ -3,19 +3,29 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { exploreApp } from './ai/explorer.js';
+import { analyzeTestIntent, formatIntentPlanMarkdown } from './ai/intent-analyzer.js';
 import { analyzeProject } from './analyzer/index.js';
 import { formatAuditMarkdown, runAppAudit } from './audit/app-auditor.js';
 import { compareAuditReports, formatBaselineDiffMarkdown } from './audit/baseline-diff.js';
 import { formatDoctorReport, runDoctor } from './doctor/doctor.js';
-import { parseFlowYaml, replayFlow, type ReplayReport } from './flow/flow-engine.js';
+import { parseFlowYaml, replayFlow, serializeFlowYaml, type ReplayReport } from './flow/flow-engine.js';
+import { exportFlowToPlaywright, exportFlowToPlaywrightFile } from './flow/playwright-exporter.js';
 import { LiveHubClient } from './live/live-client.js';
 import { PushmeLiveServer } from './live/live-server.js';
 import { createPushmeMcpServer } from './mcp/server.js';
 import { disposeOsUiaWorker } from './os/windows-uia.js';
 import { renderAuditHtml, renderFlowSuiteHtml, writeHtmlReport } from './report/html-report.js';
+import { generatePrCommentMarkdown, getGitChangedFiles } from './report/pr-comment.js';
 import { SessionManager } from './session/session-manager.js';
 import { PUSHME_VERSION } from './version.js';
-import type { AppAuditReport, AuditBaselineDiff, SandboxConfig, TargetKind } from './types.js';
+import type {
+  AppAuditReport,
+  AuditBaselineDiff,
+  ExplorationReport,
+  HealPolicy,
+  SandboxConfig,
+  TargetKind,
+} from './types.js';
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Map<string, string[]> } {
   const positional: string[] = [];
@@ -326,6 +336,8 @@ async function openTargetSession(session: SessionManager, flags: Map<string, str
     await session.analyzeAndLoadContext(projectRoot, analyzeKind);
   }
 
+  const seedPath = getFlag(flags, 'seed');
+
   const bridgeUrl = getFlag(flags, 'bridge');
   if (bridgeUrl) {
     await session.connectBridge({
@@ -333,6 +345,9 @@ async function openTargetSession(session: SessionManager, flags: Map<string, str
       windowLabel: getFlag(flags, 'window'),
       timeoutMs: Number(getFlag(flags, 'timeout') ?? 15000),
     });
+    if (seedPath) {
+      await session.loadSessionSeed(seedPath, { reloadAfter: true });
+    }
     return false;
   }
 
@@ -383,6 +398,7 @@ async function openTargetSession(session: SessionManager, flags: Map<string, str
       titleIncludes: windowTitle,
       startupTimeoutMs: timeoutMs,
       isolateProfile: isolate,
+      seedPath,
     });
     if (session.status.activeSurfaceKind === 'web') {
       await waitForHydration(session);
@@ -396,6 +412,9 @@ async function openTargetSession(session: SessionManager, flags: Map<string, str
       urlIncludes,
       timeoutMs,
     });
+    if (seedPath) {
+      await session.loadSessionSeed(seedPath, { reloadAfter: true });
+    }
     return false;
   }
 
@@ -491,6 +510,14 @@ async function runFlowsMode(argv: string[]): Promise<void> {
   const reportHtml = getFlag(flags, 'report');
   const reportJson = getFlag(flags, 'json');
   const captureSnapshots = Boolean(reportHtml) || getFlag(flags, 'snapshots') === 'true';
+  const healPolicyRaw = getFlag(flags, 'heal-policy');
+  const healPolicy: HealPolicy =
+    healPolicyRaw === 'safe_only' || healPolicyRaw === 'review_all' ? healPolicyRaw : 'auto';
+  const healDiffPath = getFlag(flags, 'heal-diff');
+  const saveSeedPath = getFlag(flags, 'save-seed');
+  const prCommentPath = getFlag(flags, 'pr-comment');
+  const gitBase = getFlag(flags, 'git-base');
+  const projectRoot = getFlag(flags, 'project') ?? getFlag(flags, 'cwd');
 
   const session = new SessionManager();
   const live = await setupLiveForSession(session, flags);
@@ -509,22 +536,29 @@ async function runFlowsMode(argv: string[]): Promise<void> {
         variables,
         captureStepSnapshots: captureSnapshots,
         sourceFilePath: file,
+        healPolicy,
+        healDiffOutputPath: healDiffPath,
       });
       reports.push(rep);
       console.log(
-        `  ${rep.passed ? 'PASS' : 'FAIL'} (${rep.completedSteps}/${rep.totalSteps} steps, healed=${rep.healedStepsCount}, ${rep.durationMs}ms)`
+        `  ${rep.passed ? 'PASS' : 'FAIL'} (${rep.completedSteps}/${rep.totalSteps} steps, healed=${rep.healedStepsCount}, highRiskHeals=${rep.highRiskHealsCount}, ${rep.durationMs}ms)`
       );
       if (rep.healedYamlPath) console.log(`  Auto-healed YAML written to: ${rep.healedYamlPath}`);
+      if (rep.healDiffPath) console.log(`  Heal-as-Diff review written to: ${rep.healDiffPath}`);
       if (rep.lockedYamlPath) console.log(`  Goal-locked YAML written to: ${rep.lockedYamlPath}`);
       for (const o of rep.outcomes) {
         console.log(
           `    ${o.ok ? '✓' : '✗'} #${o.stepIndex} [${o.action}] ${o.name} (${o.durationMs}ms)${
-            o.healed ? ' [AUTO-HEALED]' : ''
+            o.healed ? ` [AUTO-HEALED:${o.healRisk ?? 'safe'}]` : ''
           }${o.error ? ` -> ${o.error}` : ''}`
         );
       }
     }
 
+    if (saveSeedPath) {
+      const seedRes = await session.saveSessionSeed(saveSeedPath);
+      console.log(`Session Seed saved to: ${seedRes.savedPath}`);
+    }
     if (reportHtml) {
       const saved = await writeHtmlReport(reportHtml, renderFlowSuiteHtml(reports));
       console.log(`\nHTML Trace Report written to: ${saved}`);
@@ -534,6 +568,20 @@ async function runFlowsMode(argv: string[]): Promise<void> {
       await fs.mkdir(path.dirname(abs), { recursive: true });
       await fs.writeFile(abs, JSON.stringify(reports, null, 2), 'utf8');
       console.log(`JSON Report written to: ${abs}`);
+    }
+    if (prCommentPath) {
+      const cwd = projectRoot ?? process.cwd();
+      const changedFiles = await getGitChangedFiles(cwd, { gitBase });
+      const md = await generatePrCommentMarkdown({
+        gitBase,
+        changedFiles,
+        appMap: session.loadedAppMap,
+        flowReports: reports,
+      });
+      const abs = path.resolve(prCommentPath);
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, md, 'utf8');
+      console.log(`PR Comment Markdown written to: ${abs}`);
     }
     await live.exportIfConfigured();
     if (live.keepOpen && live.server) {
@@ -569,6 +617,14 @@ async function runAuditMode(argv: string[]): Promise<void> {
   const failOnRegression = getFlag(flags, 'fail-on-regression') === 'true';
   const maxIpcIncreasePct = getFlag(flags, 'max-ipc-increase-pct');
   const allowNewBursts = getFlag(flags, 'allow-new-bursts') === 'true';
+  const maxLcpMs = getFlag(flags, 'max-lcp-ms');
+  const maxCls = getFlag(flags, 'max-cls');
+  const maxHeapGrowthMb = getFlag(flags, 'max-heap-growth-mb');
+  const maxIpcP95Ms = getFlag(flags, 'max-ipc-p95-ms');
+  const includeA11yDeep = getFlag(flags, 'a11y-deep') === 'true';
+  const prCommentPath = getFlag(flags, 'pr-comment');
+  const gitBase = getFlag(flags, 'git-base');
+  const projectRoot = getFlag(flags, 'project') ?? getFlag(flags, 'cwd');
 
   const session = new SessionManager();
   const live = await setupLiveForSession(session, flags);
@@ -577,7 +633,12 @@ async function runAuditMode(argv: string[]): Promise<void> {
 
   try {
     launchedByUs = await openTargetSession(session, flags);
-    const report = await runAppAudit(session, { targetName, views, settleMs });
+    const report = await runAppAudit(session, {
+      targetName,
+      views,
+      settleMs,
+      includeA11yDeep,
+    });
 
     let baselineDiff: AuditBaselineDiff | undefined;
     if (baselinePath) {
@@ -586,6 +647,10 @@ async function runAuditMode(argv: string[]): Promise<void> {
       baselineDiff = compareAuditReports(baseReport, report, {
         maxStartupIpcIncreasePct: maxIpcIncreasePct ? Number(maxIpcIncreasePct) : 15,
         failOnNewDuplicateBursts: !allowNewBursts,
+        ...(maxLcpMs ? { maxLcpMs: Number(maxLcpMs) } : {}),
+        ...(maxCls ? { maxCls: Number(maxCls) } : {}),
+        ...(maxHeapGrowthMb ? { maxHeapGrowthMb: Number(maxHeapGrowthMb) } : {}),
+        ...(maxIpcP95Ms ? { maxIpcP95Ms: Number(maxIpcP95Ms) } : {}),
       });
       if (failOnRegression && !baselineDiff.gatePassed) {
         gateFailed = true;
@@ -617,6 +682,21 @@ async function runAuditMode(argv: string[]): Promise<void> {
       );
       console.error(`JSON audit report written to: ${abs}`);
     }
+    if (prCommentPath) {
+      const cwd = projectRoot ?? process.cwd();
+      const changedFiles = await getGitChangedFiles(cwd, { gitBase });
+      const prMd = await generatePrCommentMarkdown({
+        gitBase,
+        changedFiles,
+        appMap: session.loadedAppMap,
+        auditReport: report,
+        baselineDiff: baselineDiff ?? null,
+      });
+      const abs = path.resolve(prCommentPath);
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, prMd, 'utf8');
+      console.error(`PR Comment Markdown written to: ${abs}`);
+    }
 
     console.log(md);
     await live.exportIfConfigured();
@@ -640,7 +720,26 @@ async function runExploreMode(argv: string[]): Promise<void> {
   const settleMs = Number(getFlag(flags, 'settle-ms') ?? 700);
   const allowDestructive = getFlag(flags, 'allow-destructive') === 'true';
   const outFlow = getFlag(flags, 'out-flow');
+  const outPlaywright = getFlag(flags, 'out-playwright');
+  const saveSeedPath = getFlag(flags, 'save-seed');
+  const prCommentPath = getFlag(flags, 'pr-comment');
+  const gitBase = getFlag(flags, 'git-base');
   const jsonPath = getFlag(flags, 'json');
+  const intent = getFlag(flags, 'intent');
+  const changedRaw = getFlag(flags, 'changed');
+  const changedFiles = changedRaw
+    ? changedRaw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+
+  const depthModeRaw = getFlag(flags, 'depth-mode');
+  const depthMode = depthModeRaw === 'fixed' ? 'fixed' : 'auto';
+  const maxDepthBudgetRaw = getFlag(flags, 'max-depth-budget');
+  const maxDepthBudget = maxDepthBudgetRaw ? Number(maxDepthBudgetRaw) : undefined;
+  const exploreModeRaw = getFlag(flags, 'explore-mode');
+  const mode = exploreModeRaw === 'frontier_only' ? 'frontier_only' : 'autonomous';
 
   const session = new SessionManager();
   const live = await setupLiveForSession(session, flags);
@@ -648,11 +747,28 @@ async function runExploreMode(argv: string[]): Promise<void> {
 
   try {
     launchedByUs = await openTargetSession(session, flags);
+    if (intent) {
+      if (projectRoot && !session.loadedAppMap) {
+        await session.analyzeAndLoadContext(projectRoot);
+      }
+      const initialSnap = await session.captureSnapshot({ includeLayoutAudit: false }).catch(() => null);
+      const plan = await analyzeTestIntent({
+        intent,
+        changedFiles,
+        appMap: session.loadedAppMap,
+        snapshot: initialSnap?.raw ?? null,
+      });
+      session.setActiveIntent(plan.profile);
+      console.error(`[pushme-intent] ${plan.profile.summary}`);
+    }
     const rep = await exploreApp(session, {
       projectRoot,
       maxViews,
       settleMs,
       allowDestructive,
+      depthMode,
+      ...(maxDepthBudget !== undefined ? { maxDepthBudget } : {}),
+      mode,
     });
 
     if (outFlow) {
@@ -660,6 +776,32 @@ async function runExploreMode(argv: string[]): Promise<void> {
       await fs.mkdir(path.dirname(abs), { recursive: true });
       await fs.writeFile(abs, rep.generatedSmokeYaml, 'utf8');
       console.error(`Generated smoke YAML written to: ${abs}`);
+    }
+    if (outPlaywright) {
+      const flowDef = parseFlowYaml(rep.generatedSmokeYaml);
+      const pw = await exportFlowToPlaywrightFile(flowDef, outPlaywright, {
+        baseUrl: getFlag(flags, 'base-url') ?? getFlag(flags, 'url'),
+        seedPath: getFlag(flags, 'seed'),
+      });
+      console.error(`Generated Playwright test written to: ${pw.savedPath}`);
+    }
+    if (saveSeedPath) {
+      const seedRes = await session.saveSessionSeed(saveSeedPath);
+      console.error(`Session Seed written to: ${seedRes.savedPath}`);
+    }
+    if (prCommentPath) {
+      const cwd = projectRoot ?? process.cwd();
+      const changedFiles = await getGitChangedFiles(cwd, { gitBase });
+      const prMd = await generatePrCommentMarkdown({
+        gitBase,
+        changedFiles,
+        appMap: session.loadedAppMap,
+        exploration: rep,
+      });
+      const abs = path.resolve(prCommentPath);
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, prMd, 'utf8');
+      console.error(`PR Comment Markdown written to: ${abs}`);
     }
     if (jsonPath) {
       const abs = path.resolve(jsonPath);
@@ -669,6 +811,10 @@ async function runExploreMode(argv: string[]): Promise<void> {
     }
 
     console.log(`# PushMe Autonomous Exploration Report (${rep.durationMs}ms)`);
+    if (rep.stopReason) console.log(`Stop reason: ${rep.stopReason}`);
+    if (rep.prunedByIntent && rep.prunedByIntent.length > 0) {
+      console.log(`Pruned by intent: ${rep.prunedByIntent.length} branch(es)`);
+    }
     console.log(`Discovered ${rep.discoveredViews.length} view(s):\n`);
     for (const v of rep.discoveredViews) {
       console.log(
@@ -683,6 +829,41 @@ async function runExploreMode(argv: string[]): Promise<void> {
   } finally {
     await live.close().catch(() => {});
     await session.close(launchedByUs).catch(() => {});
+  }
+}
+
+async function runPlanMode(argv: string[]): Promise<void> {
+  const { positional, flags } = parseFlags(argv);
+  const intent = getFlag(flags, 'intent') ?? positional.join(' ').trim();
+  if (!intent) {
+    throw new Error(
+      'Usage: pushme plan --intent "<goal>" [--project <dir>] [--changed "file1,file2"] [--json]'
+    );
+  }
+  const projectRoot = getFlag(flags, 'project') ?? getFlag(flags, 'cwd');
+  const appTypeRaw = parseAppTypeFlag(getFlag(flags, 'app-type'));
+  const appType =
+    appTypeRaw === 'tauri' || appTypeRaw === 'electron' || appTypeRaw === 'web' || appTypeRaw === 'auto'
+      ? appTypeRaw
+      : undefined;
+  const changedRaw = getFlag(flags, 'changed');
+  const changedFiles = changedRaw
+    ? changedRaw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  const asJson = getFlag(flags, 'json') === 'true';
+
+  const appMap = projectRoot
+    ? (await analyzeProject(projectRoot, { saveToFile: false, appType })).appMap
+    : null;
+  const plan = await analyzeTestIntent({ intent, changedFiles, appMap });
+
+  if (asJson) {
+    console.log(JSON.stringify(plan, null, 2));
+  } else {
+    console.log(formatIntentPlanMarkdown(plan));
   }
 }
 
@@ -734,19 +915,120 @@ async function runLiveHubMode(argv: string[]): Promise<void> {
   }
 }
 
+async function runExportMode(argv: string[]): Promise<void> {
+  const { positional, flags } = parseFlags(argv);
+  const inputPath = positional[0];
+  if (!inputPath) {
+    throw new Error(
+      'Usage: pushme export <flow.yaml> [--format playwright|yaml] [--out <file>] [--base-url <url>] [--seed <seed.json>]'
+    );
+  }
+  const format = getFlag(flags, 'format') ?? 'playwright';
+  const outPath = getFlag(flags, 'out');
+  const baseUrl = getFlag(flags, 'base-url');
+  const seedPath = getFlag(flags, 'seed');
+
+  const rawYaml = await fs.readFile(path.resolve(inputPath), 'utf8');
+  const flow = parseFlowYaml(rawYaml);
+
+  if (format === 'yaml') {
+    const yamlText = serializeFlowYaml(flow);
+    if (outPath) {
+      const abs = path.resolve(outPath);
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, yamlText, 'utf8');
+      console.error(`Exported YAML to: ${abs}`);
+    } else {
+      console.log(yamlText);
+    }
+    return;
+  }
+
+  if (outPath) {
+    const res = await exportFlowToPlaywrightFile(flow, outPath, { baseUrl, seedPath });
+    console.error(`Exported Playwright spec to: ${res.savedPath}`);
+  } else {
+    console.log(exportFlowToPlaywright(flow, { baseUrl, seedPath }));
+  }
+}
+
+async function runPrCommentMode(argv: string[]): Promise<void> {
+  const { flags } = parseFlags(argv);
+  const cwd = getFlag(flags, 'cwd') ?? getFlag(flags, 'project') ?? process.cwd();
+  const gitBase = getFlag(flags, 'git-base');
+  const projectRoot = getFlag(flags, 'project');
+  const auditJsonPath = getFlag(flags, 'audit-json');
+  const flowJsonPath = getFlag(flags, 'flow-json');
+  const exploreJsonPath = getFlag(flags, 'explore-json');
+  const outPath = getFlag(flags, 'out');
+
+  const changedFiles = await getGitChangedFiles(cwd, { gitBase });
+  const appMap = projectRoot
+    ? (await analyzeProject(projectRoot, { saveToFile: false })).appMap
+    : null;
+
+  let auditReport: AppAuditReport | null = null;
+  let baselineDiff: AuditBaselineDiff | null = null;
+  if (auditJsonPath) {
+    const raw = JSON.parse(await fs.readFile(path.resolve(auditJsonPath), 'utf8')) as
+      | AppAuditReport
+      | { report: AppAuditReport; baselineDiff?: AuditBaselineDiff };
+    if ('report' in raw && raw.report) {
+      auditReport = raw.report;
+      baselineDiff = raw.baselineDiff ?? null;
+    } else {
+      auditReport = raw as AppAuditReport;
+    }
+  }
+
+  let flowReports: ReplayReport[] | undefined;
+  if (flowJsonPath) {
+    const raw = JSON.parse(await fs.readFile(path.resolve(flowJsonPath), 'utf8')) as
+      | ReplayReport
+      | ReplayReport[];
+    flowReports = Array.isArray(raw) ? raw : [raw];
+  }
+
+  let exploration: ExplorationReport | null = null;
+  if (exploreJsonPath) {
+    exploration = JSON.parse(await fs.readFile(path.resolve(exploreJsonPath), 'utf8')) as ExplorationReport;
+  }
+
+  const md = await generatePrCommentMarkdown({
+    gitBase,
+    changedFiles,
+    appMap,
+    exploration,
+    flowReports,
+    auditReport,
+    baselineDiff,
+  });
+
+  if (outPath) {
+    const abs = path.resolve(outPath);
+    await fs.mkdir(path.dirname(abs), { recursive: true });
+    await fs.writeFile(abs, md, 'utf8');
+    console.error(`PR comment written to: ${abs}`);
+  } else {
+    console.log(md);
+  }
+}
+
 function printHelp(): void {
   console.log(`PushMe — Zero-Screenshot Semantic AI Testing & UI/UX Audit Platform (Web / Electron / Tauri / Windows UIA)
 
 Usage:
-  pushme [mcp]                                      Start MCP Server on stdio (26 tools) — live viewer on :19888 by default, --live false to disable
+  pushme [mcp]                                      Start MCP Server on stdio (28 tools) — live viewer on :19888 by default, --live false to disable
   pushme live [--port 19888] [--export out.html]    Start persistent Swarm Live Hub for multi-agent viewing
   pushme --version                                  Print PushMe version
   pushme doctor [--json]                            Check local Node / Chromium / Win UIA / macOS AX / Cargo / Mobile readiness
   pushme analyze <project-dir> [--out file]         Scan Web / Electron / Tauri repo (routes, commands/APIs, i18n, nav graph)
     --app-type <auto|web|electron|tauri>
-  pushme explore [target opts]                      Autonomously explore app & generate smoke YAML
-    --project <dir> --max-views <12> --out-flow <smoke.yaml>
-  pushme run <flow.yaml|dir> [target opts]          Replay YAML flow (proactive auto-healing built-in)
+  pushme plan --intent "<goal>" [--project <dir>]   Analyze test intent, affected modules, and early-stop rules
+    --changed "a.tsx,b.rs" [--json]
+  pushme explore [target opts]                      Autonomously explore app & generate smoke YAML / Playwright spec
+    --project <dir> --intent "<goal>" --changed "a,b" --max-views <12> --out-flow <smoke.yaml> [--out-playwright <smoke.spec.ts>]
+  pushme run <flow.yaml|dir> [target opts]          Replay YAML flow (Heal-as-Diff & Auth Seed supported)
     --url <http://localhost:3000> [--headless]      Launch Web/SPA target in headless Chromium/Edge
     --command "pnpm dev" --cwd <dir>                Launch via dev command (Tauri / Electron)
     --exe <path/to/app.exe>                         Launch packaged Tauri, Electron, or Native binary
@@ -756,15 +1038,19 @@ Usage:
     --port <9222>                                   Attach to running CDP port
     --bridge <ws://127.0.0.1:19876>                 Attach to cross-platform tauri-plugin-pushme
     --project <dir>                                 Load AppMap + i18n dictionary for proactive healing
+    --seed <seed.json> --save-seed <seed.json>      Restore or save Auth/Session Seed (cookies + storage + sandbox)
+    --heal-policy <auto|safe_only|review_all>       Control Heal-as-Diff risk policy (--heal-diff <diff.md>)
     --sandbox --sandbox-env KEY=DIR --backup <p>  Isolate user dirs, map env subdirs & backup/restore host data
     --report <report.html> --json <report.json>     Write zero-screenshot trace reports
     --live [port] --live-hub <url>                  Stream zero-screenshot UI + Swarm Cursors to browser viewer
     --live-export <replay.html> --live-keep-open    Export interactive zero-screenshot replay or keep viewer open
     --agent-id <id> --agent-label <label>           Identify worker cursor in Swarm Live Hub
     --var KEY=VALUE                                 Pass variable for \${KEY} interpolation
-  pushme audit --views "A,B,C" [target opts]        Multi-view semantic/IPC/HTTP/layout audit
-    --baseline <prev.json> --fail-on-regression     Compare against baseline & enforce CI gate
-    --html <audit.html> --md <audit.md> --json <audit.json>
+  pushme audit --views "A,B,C" [target opts]        Multi-view semantic/IPC/HTTP/perf/memory/WCAG 2.2 AA audit
+    --baseline <prev.json> --fail-on-regression     Compare against baseline & enforce CI gate (--max-lcp-ms, --max-heap-growth-mb, --a11y-deep)
+    --html <audit.html> --md <audit.md> --json <audit.json> [--pr-comment <pr.md>]
+  pushme export <flow.yaml> [--format playwright]   Export YAML flow to standard Playwright .spec.ts (--out, --base-url, --seed)
+  pushme pr-comment [--git-base origin/main]        Generate Git PR Diff Coverage & Regression Comment Markdown
 `);
 }
 
@@ -796,6 +1082,10 @@ async function main(): Promise<void> {
     await runAnalyzeMode(args.slice(1));
     return;
   }
+  if (sub === 'plan') {
+    await runPlanMode(args.slice(1));
+    return;
+  }
   if (sub === 'explore') {
     await runExploreMode(args.slice(1));
     return;
@@ -806,6 +1096,14 @@ async function main(): Promise<void> {
   }
   if (sub === 'audit') {
     await runAuditMode(args.slice(1));
+    return;
+  }
+  if (sub === 'export') {
+    await runExportMode(args.slice(1));
+    return;
+  }
+  if (sub === 'pr-comment') {
+    await runPrCommentMode(args.slice(1));
     return;
   }
 

@@ -5,11 +5,11 @@
 **Let AI test and control your apps in the background — no screenshots, no stealing your mouse or focus.**
 
 Works with **Web / SPA** · **Electron** · **Tauri** · **Windows & macOS Native Apps**  
-Comes as both an **MCP Server (26 Tools)** for AI coding agents and a **Standalone CLI**
+Comes as both an **MCP Server (28 Tools)** for AI coding agents and a **Standalone CLI**
 
 English | [简体中文](./README_ZH.md)
 
-[![MCP](https://img.shields.io/badge/MCP-26%20Tools-6E56CF)](https://modelcontextprotocol.io/)
+[![MCP](https://img.shields.io/badge/MCP-28%20Tools-6E56CF)](https://modelcontextprotocol.io/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563)](#what-it-works-with)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](./LICENSE)
 
@@ -95,18 +95,18 @@ claude mcp add pushme-tauri -- node /path/to/pushme/dist/cli.js
 
 > **Real-time Viewer & Replay (On by default in MCP mode):** Starting PushMe in MCP mode automatically serves a zero-screenshot Live Swarm Viewer & Replay at `http://127.0.0.1:19888` (if busy, it joins the existing PushMe hub or picks a free port). Override with `PUSHME_LIVE_PORT=<port>` or disable with `PUSHME_LIVE=false`.
 
-### MCP Tool Reference (26 Tools)
+### MCP Tool Reference (28 Tools)
 
 | Category | Tools | What it does |
 | :--- | :--- | :--- |
-| **Start & Connect** | `app_launch`, `app_connect`, `app_connect_bridge`, `app_close`, `app_status` | Launch Web/Electron/Tauri/Native apps (with optional clean sandbox & backup/restore) or attach to an open window |
+| **Start & Connect** | `app_launch`, `app_connect`, `app_connect_bridge`, `app_close`, `app_status`, `session_seed` | Launch Web/Electron/Tauri/Native apps (with optional clean sandbox & backup/restore), attach to an open window, or save/restore Auth/Session Seeds |
 | **Windows & Surfaces** | `window_list`, `window_switch` | List and switch between WebView windows and native OS windows in the same session |
-| **Read UI & Logs** | `ui_snapshot`, `ui_query`, `ui_editor_get`, `ui_diagnostics` | Read the compact UI tree (`@e1..@eN`), search controls, read code editors, or check IPC/API & console errors |
-| **UI/UX Check & Visuals** | `ui_inspect`, `ui_ux_audit`, `ui_viewport`, `ui_screenshot` | Check spacing/contrast/hover/focus styles, score page UX (0–100), resize viewport/theme, or take a screenshot when needed |
-| **Act & Wait** | `ui_act`, `ui_wait` | Click, type, shortcuts, drag-and-drop, scroll-to-find, edit code, and wait for UI/API updates |
-| **API / IPC Mocking** | `ipc_mock`, `ipc_mock_clear` | Fake backend/IPC responses, errors, or slow latency without changing app code |
-| **Auto Explore & Map** | `app_analyze`, `app_explore` | Scan source code (routes, commands, i18n translations) and auto-crawl an app to generate YAML tests |
-| **Reusable YAML Flows** | `flow_export`, `flow_replay` | Export recorded steps to YAML and replay them with automatic locator self-healing |
+| **Read UI & Logs** | `ui_snapshot`, `ui_query`, `ui_editor_get`, `ui_diagnostics` | Read the compact UI tree (`@e1..@eN`), search controls, read code editors, or check IPC/API, console errors, CWV/heap performance & resilience health |
+| **UI/UX Check & Visuals** | `ui_inspect`, `ui_ux_audit`, `ui_viewport`, `ui_screenshot` | Check spacing/contrast/hover/focus styles, score page UX & WCAG 2.2 AA (Tab traversal, focus traps, reduced motion, forced colors), resize viewport/theme, or take a screenshot when needed |
+| **Act & Wait** | `ui_act`, `ui_wait` | Click, type, shortcuts, browser navigation (`navigate`/`go_back`/`reload`), zero-dialog `upload_file`, drag-and-drop, scroll-to-find, edit code, and coordinate fallback (`click_point`/`drag_point`) for `<canvas>`/custom widgets |
+| **API / IPC & Chaos** | `ipc_mock`, `ipc_mock_clear` | Fake backend/IPC responses, inject chaos faults (`offline`, `slow_3g`, `http_500`, `timeout`, `empty_list`, `large_list`), or verify resilience |
+| **Auto Explore & Map** | `app_analyze`, `intent_plan`, `app_explore` | Scan source code, plan minimal test scope by intent with early-stop, cluster isomorphic lists, and dynamically decide drill-down depth from live UI elements |
+| **Reusable Flows & Export** | `flow_export`, `flow_replay` | Export recorded steps to YAML or standard Playwright `.spec.ts`, and replay with Heal-as-Diff risk review |
 | **OS Native Controls** | `os_window_list`, `os_ui_snapshot`, `os_ui_act` | Directly inspect and control Windows/macOS native windows, trays, and `#32770` file dialogs |
 
 ### Example Prompts
@@ -158,8 +158,9 @@ Set `PUSHME_LLM_API_KEY` (or `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_AP
 # 1. Check local tools & OS accessibility readiness
 pushme doctor
 
-# 2. Launch an Electron or Tauri app, explore it, and generate a YAML smoke test
-pushme explore --project /path/to/app --command "pnpm tauri dev" --cwd /path/to/app --app-type auto --out-flow ./reports/smoke.yaml
+# 2. Plan minimal test scope by intent, or explore dynamically without fixed depth
+pushme plan --intent "Verify proxy settings" --project /path/to/app --changed "src/pages/ProxySettings.tsx"
+pushme explore --project /path/to/app --intent "Verify settings" --depth-mode auto --command "pnpm tauri dev" --cwd /path/to/app --app-type auto --out-flow ./reports/smoke.yaml
 
 # 3. Run a YAML test on a headless website (with HTML report)
 pushme run ./examples/web-smoke.yaml --url http://localhost:3000 --headless --project /path/to/web-app --report ./reports/smoke.html
@@ -199,7 +200,7 @@ pushme/
 │   ├── audit/        # Multi-view auditor & baseline regression comparison
 │   ├── sandbox/      # Clean user-dir sandbox & automatic backup/restore
 │   ├── doctor/       # `pushme doctor` environment check
-│   ├── mcp/          # MCP Server (26 tools)
+│   ├── mcp/          # MCP Server (27 tools)
 │   ├── live/         # Zero-screenshot live viewer, Swarm Cursors & offline replay
 │   └── report/       # Zero-screenshot HTML/Markdown/JSON reports
 ├── crates/

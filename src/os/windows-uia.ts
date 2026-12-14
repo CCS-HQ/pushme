@@ -77,8 +77,17 @@ if (-not ('PushmeWin32' -as [type])) {
 using System;
 using System.Runtime.InteropServices;
 public static class PushmeWin32 {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct POINT {
+    public int X;
+    public int Y;
+  }
   [DllImport("user32.dll")]
   public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")]
+  public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+  [DllImport("user32.dll")]
+  public static extern IntPtr ChildWindowFromPointEx(IntPtr hwndParent, POINT pt, uint uFlags);
   [DllImport("user32.dll")]
   public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -222,12 +231,33 @@ function Invoke-PushmeInspect($argsObj) {
 
   $maxEl = if ($argsObj.maxElements) { [int]$argsObj.maxElements } else { 150 }
   $maxDepth = if ($argsObj.maxDepth) { [int]$argsObj.maxDepth } else { 8 }
+  $adaptiveDepth = if ($null -ne $argsObj.adaptiveDepth) { [bool]$argsObj.adaptiveDepth } else { $true }
+  $script:curMaxDepth = $maxDepth
+  $script:hitDepthLimit = $false
   $script:els = @()
   $containerTypes = @('Window','Pane','Group','ToolBar','Menu','MenuBar','Tab','TabItem','List','Tree','TreeItem','Table','DataGrid','Custom','TitleBar','Document','ComboBox','Header','StatusBar')
+
+  $walkTarget = $target
+  if ($argsObj.scopeAutomationId -or $argsObj.scopeName) {
+    $sConds = @()
+    if ($argsObj.scopeAutomationId) {
+      $sConds += New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, [string]$argsObj.scopeAutomationId)
+    }
+    if ($argsObj.scopeName) {
+      $sConds += New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, [string]$argsObj.scopeName)
+    }
+    $sFinal = if ($sConds.Count -eq 1) { $sConds[0] } else { New-Object System.Windows.Automation.AndCondition($sConds) }
+    $foundScope = $target.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $sFinal)
+    if ($null -eq $foundScope) {
+      throw "OS UIA scope container not found (id=$($argsObj.scopeAutomationId), name=$($argsObj.scopeName))."
+    }
+    $walkTarget = $foundScope
+  }
 
   $scope = $cr.Activate()
   try {
     $cachedRoot = $target.GetUpdatedCache($cr)
+    $cachedWalkRoot = if ($walkTarget -eq $target) { $cachedRoot } else { $walkTarget.GetUpdatedCache($cr) }
     $curW = $cachedRoot.Cached
     $wRect = $curW.BoundingRectangle
     $wCt = if ($curW.ControlType) { $curW.ControlType.ProgrammaticName -replace '^ControlType\\.', '' } else { '' }
@@ -246,7 +276,7 @@ function Invoke-PushmeInspect($argsObj) {
     }
 
     function Walk-Uia($el, $depth) {
-      if ($script:els.Count -ge $maxEl -or $depth -gt $maxDepth) { return }
+      if ($script:els.Count -ge $maxEl -or $depth -gt $script:curMaxDepth) { return }
       $kids = $el.CachedChildren
       for ($i = 0; $i -lt $kids.Count -and $script:els.Count -lt $maxEl; $i++) {
         $child = $kids.Item($i)
@@ -332,17 +362,25 @@ function Invoke-PushmeInspect($argsObj) {
             $script:els += [pscustomobject]$itemObj
           }
 
-          if ($depth -lt $maxDepth -and $script:els.Count -lt $maxEl -and $c.ClassName -ne 'Chrome_RenderWidgetHostHWND' -and ($containerTypes -contains $ct)) {
+          if ($depth -lt $script:curMaxDepth -and $script:els.Count -lt $maxEl -and $c.ClassName -ne 'Chrome_RenderWidgetHostHWND' -and ($containerTypes -contains $ct)) {
             $sub = $child.GetUpdatedCache($cr)
             if ($sub.CachedChildren.Count -gt 0) {
               Walk-Uia $sub ($depth + 1)
             }
+          } elseif ($depth -ge $script:curMaxDepth -and $c.ClassName -ne 'Chrome_RenderWidgetHostHWND' -and ($containerTypes -contains $ct)) {
+            $script:hitDepthLimit = $true
           }
         } catch {}
       }
     }
 
-    Walk-Uia $cachedRoot 0
+    Walk-Uia $cachedWalkRoot 0
+    if ($adaptiveDepth -and $script:hitDepthLimit -and $script:els.Count -lt 10 -and $script:curMaxDepth -lt 24) {
+      $script:els = @()
+      $script:hitDepthLimit = $false
+      $script:curMaxDepth = [Math]::Min(24, $maxDepth + 6)
+      Walk-Uia $cachedWalkRoot 0
+    }
   } finally {
     $scope.Dispose()
   }
@@ -350,6 +388,39 @@ function Invoke-PushmeInspect($argsObj) {
   return [pscustomobject]@{
     window = $winInfo
     elements = @($script:els)
+  }
+}
+
+function Make-PushmeLParam([int]$x, [int]$y) {
+  $val = (([long]($y -band 0xFFFF)) -shl 16) -bor ([long]($x -band 0xFFFF))
+  return [IntPtr]$val
+}
+
+function Resolve-PushmeClientPoint($rootHwnd, $winRect, [double]$x, [double]$y, [string]$coordSpace) {
+  $sx = if ($coordSpace -eq 'screen') { [int][Math]::Round($x) } else { [int][Math]::Round($winRect.X + $x) }
+  $sy = if ($coordSpace -eq 'screen') { [int][Math]::Round($y) } else { [int][Math]::Round($winRect.Y + $y) }
+  $curHwnd = $rootHwnd
+  $curPt = New-Object PushmeWin32+POINT
+  $curPt.X = $sx
+  $curPt.Y = $sy
+  [PushmeWin32]::ScreenToClient($curHwnd, [ref]$curPt) | Out-Null
+
+  for ($hop = 0; $hop -lt 6; $hop++) {
+    $child = [PushmeWin32]::ChildWindowFromPointEx($curHwnd, $curPt, 3)
+    if ($child -eq [IntPtr]::Zero -or $child -eq $curHwnd) { break }
+    $curHwnd = $child
+    $nextPt = New-Object PushmeWin32+POINT
+    $nextPt.X = $sx
+    $nextPt.Y = $sy
+    [PushmeWin32]::ScreenToClient($curHwnd, [ref]$nextPt) | Out-Null
+    $curPt = $nextPt
+  }
+
+  return [pscustomobject]@{
+    hwnd = $curHwnd
+    lParam = (Make-PushmeLParam $curPt.X $curPt.Y)
+    clientX = $curPt.X
+    clientY = $curPt.Y
   }
 }
 
@@ -642,12 +713,111 @@ function Invoke-PushmeAct($argsObj) {
     'post_key' {
       $hwnd = [IntPtr]$target.Current.NativeWindowHandle
       if ($hwnd -eq [IntPtr]::Zero) { $hwnd = [IntPtr]$win.Current.NativeWindowHandle }
-      $vkMap = @{ 'Enter' = 0x0D; 'Escape' = 0x1B; 'Tab' = 0x09; 'Space' = 0x20; ' ' = 0x20 }
+      $vkMap = @{
+        'Enter' = 0x0D; 'Escape' = 0x1B; 'Tab' = 0x09; 'Backspace' = 0x08; 'Delete' = 0x2E;
+        'Space' = 0x20; ' ' = 0x20; 'ArrowUp' = 0x26; 'ArrowDown' = 0x28; 'ArrowLeft' = 0x25; 'ArrowRight' = 0x27;
+        'Home' = 0x24; 'End' = 0x23; 'PageUp' = 0x21; 'PageDown' = 0x22;
+        'F1' = 0x70; 'F2' = 0x71; 'F3' = 0x72; 'F4' = 0x73; 'F5' = 0x74; 'F6' = 0x75;
+        'F7' = 0x76; 'F8' = 0x77; 'F9' = 0x78; 'F10' = 0x79; 'F11' = 0x7A; 'F12' = 0x7B
+      }
+      $modMap = @{ 'Control' = 0x11; 'Alt' = 0x12; 'Shift' = 0x10; 'Meta' = 0x5B }
+      $modVks = @()
+      if ($argsObj.modifiers) {
+        foreach ($m in $argsObj.modifiers) {
+          if ($modMap.ContainsKey([string]$m)) { $modVks += $modMap[[string]$m] }
+        }
+      }
       $k = [string]$argsObj.value
       $vk = if ($vkMap.ContainsKey($k)) { $vkMap[$k] } elseif ($k.Length -eq 1) { [int][char]$k.ToUpper() } else { 0x0D }
+      foreach ($mvk in $modVks) {
+        [PushmeWin32]::PostMessage($hwnd, 0x0100, [IntPtr]$mvk, [IntPtr]::Zero) | Out-Null
+      }
       [PushmeWin32]::PostMessage($hwnd, 0x0100, [IntPtr]$vk, [IntPtr]::Zero) | Out-Null
       [PushmeWin32]::PostMessage($hwnd, 0x0101, [IntPtr]$vk, [IntPtr]::Zero) | Out-Null
-      $detail = "Posted key '$k' (WM_KEYDOWN/UP, focus-free)"
+      for ($mi = $modVks.Count - 1; $mi -ge 0; $mi--) {
+        [PushmeWin32]::PostMessage($hwnd, 0x0101, [IntPtr]$modVks[$mi], [IntPtr]::Zero) | Out-Null
+      }
+      $modLabel = if ($modVks.Count -gt 0) { ($argsObj.modifiers -join '+') + '+' } else { '' }
+      $detail = "Posted key '$modLabel$k' (WM_KEYDOWN/UP, focus-free)"
+    }
+    'hover' {
+      $rootHwnd = [IntPtr]$win.Current.NativeWindowHandle
+      $wRect = $win.Current.BoundingRectangle
+      $coordSpace = if ($argsObj.coordSpace) { [string]$argsObj.coordSpace } else { 'screen' }
+      if ($null -ne $argsObj.x -and $null -ne $argsObj.y) {
+        $px = [double]$argsObj.x
+        $py = [double]$argsObj.y
+      } else {
+        $tRect = $target.Current.BoundingRectangle
+        $px = $tRect.X + $tRect.Width / 2
+        $py = $tRect.Y + $tRect.Height / 2
+        $coordSpace = 'screen'
+      }
+      $pt = Resolve-PushmeClientPoint $rootHwnd $wRect $px $py $coordSpace
+      [PushmeWin32]::PostMessage($pt.hwnd, 0x0200, [IntPtr]::Zero, $pt.lParam) | Out-Null
+      $detail = "Hovered at client ($($pt.clientX), $($pt.clientY)) via WM_MOUSEMOVE (focus-free)"
+    }
+    'right_click' {
+      $rootHwnd = [IntPtr]$win.Current.NativeWindowHandle
+      $wRect = $win.Current.BoundingRectangle
+      $coordSpace = if ($argsObj.coordSpace) { [string]$argsObj.coordSpace } else { 'screen' }
+      if ($null -ne $argsObj.x -and $null -ne $argsObj.y) {
+        $px = [double]$argsObj.x
+        $py = [double]$argsObj.y
+      } else {
+        $tRect = $target.Current.BoundingRectangle
+        $px = $tRect.X + $tRect.Width / 2
+        $py = $tRect.Y + $tRect.Height / 2
+        $coordSpace = 'screen'
+      }
+      $pt = Resolve-PushmeClientPoint $rootHwnd $wRect $px $py $coordSpace
+      [PushmeWin32]::PostMessage($pt.hwnd, 0x0200, [IntPtr]::Zero, $pt.lParam) | Out-Null
+      [PushmeWin32]::PostMessage($pt.hwnd, 0x0204, [IntPtr]2, $pt.lParam) | Out-Null
+      [PushmeWin32]::PostMessage($pt.hwnd, 0x0205, [IntPtr]::Zero, $pt.lParam) | Out-Null
+      $detail = "Right-clicked at client ($($pt.clientX), $($pt.clientY)) via WM_RBUTTONDOWN/UP (focus-free)"
+    }
+    'click_point' {
+      if ($null -eq $argsObj.x -or $null -eq $argsObj.y) { throw "click_point requires x and y." }
+      $rootHwnd = [IntPtr]$win.Current.NativeWindowHandle
+      $wRect = $win.Current.BoundingRectangle
+      $coordSpace = if ($argsObj.coordSpace) { [string]$argsObj.coordSpace } else { 'window' }
+      $btn = if ($argsObj.button) { [string]$argsObj.button } else { 'left' }
+      $clicks = if ($argsObj.clickCount) { [Math]::Max(1, [int]$argsObj.clickCount) } else { 1 }
+      $pt = Resolve-PushmeClientPoint $rootHwnd $wRect ([double]$argsObj.x) ([double]$argsObj.y) $coordSpace
+      $downMsg = if ($btn -eq 'right') { 0x0204 } elseif ($btn -eq 'middle') { 0x0207 } else { 0x0201 }
+      $upMsg   = if ($btn -eq 'right') { 0x0205 } elseif ($btn -eq 'middle') { 0x0208 } else { 0x0202 }
+      $wBtn    = if ($btn -eq 'right') { 2 } elseif ($btn -eq 'middle') { 16 } else { 1 }
+      [PushmeWin32]::PostMessage($pt.hwnd, 0x0200, [IntPtr]::Zero, $pt.lParam) | Out-Null
+      for ($ci = 0; $ci -lt $clicks; $ci++) {
+        [PushmeWin32]::PostMessage($pt.hwnd, $downMsg, [IntPtr]$wBtn, $pt.lParam) | Out-Null
+        [PushmeWin32]::PostMessage($pt.hwnd, $upMsg, [IntPtr]::Zero, $pt.lParam) | Out-Null
+      }
+      $matchedName = "point($($argsObj.x),$($argsObj.y))"
+      $detail = "Clicked $btn x$clicks at client ($($pt.clientX), $($pt.clientY)) via focus-free PostMessage"
+    }
+    'drag_point' {
+      if ($null -eq $argsObj.x -or $null -eq $argsObj.y -or $null -eq $argsObj.toX -or $null -eq $argsObj.toY) {
+        throw "drag_point requires x, y, toX, and toY."
+      }
+      $rootHwnd = [IntPtr]$win.Current.NativeWindowHandle
+      $wRect = $win.Current.BoundingRectangle
+      $coordSpace = if ($argsObj.coordSpace) { [string]$argsObj.coordSpace } else { 'window' }
+      $fromPt = Resolve-PushmeClientPoint $rootHwnd $wRect ([double]$argsObj.x) ([double]$argsObj.y) $coordSpace
+      $toPt = Resolve-PushmeClientPoint $rootHwnd $wRect ([double]$argsObj.toX) ([double]$argsObj.toY) $coordSpace
+      [PushmeWin32]::PostMessage($fromPt.hwnd, 0x0200, [IntPtr]::Zero, $fromPt.lParam) | Out-Null
+      [PushmeWin32]::PostMessage($fromPt.hwnd, 0x0201, [IntPtr]1, $fromPt.lParam) | Out-Null
+      for ($si = 1; $si -le 6; $si++) {
+        $t = $si / 6.0
+        $ix = [int][Math]::Round($fromPt.clientX + ($toPt.clientX - $fromPt.clientX) * $t)
+        $iy = [int][Math]::Round($fromPt.clientY + ($toPt.clientY - $fromPt.clientY) * $t)
+        $stepLp = Make-PushmeLParam $ix $iy
+        [PushmeWin32]::PostMessage($fromPt.hwnd, 0x0200, [IntPtr]1, $stepLp) | Out-Null
+        Start-Sleep -Milliseconds 6
+      }
+      $endLp = Make-PushmeLParam $toPt.clientX $toPt.clientY
+      [PushmeWin32]::PostMessage($fromPt.hwnd, 0x0202, [IntPtr]::Zero, $endLp) | Out-Null
+      $matchedName = "drag($($argsObj.x),$($argsObj.y)->$($argsObj.toX),$($argsObj.toY))"
+      $detail = "Dragged from client ($($fromPt.clientX),$($fromPt.clientY)) to ($($toPt.clientX),$($toPt.clientY)) via focus-free PostMessage"
     }
     'focus' {
       $target.SetFocus()
@@ -970,6 +1140,9 @@ export async function inspectOsWindow(options: {
   titleIncludes?: string;
   maxElements?: number;
   maxDepth?: number;
+  scopeAutomationId?: string;
+  scopeName?: string;
+  adaptiveDepth?: boolean;
 }): Promise<{ window: OsWindowInfo; elements: OsUiaElement[]; formatted: string }> {
   const res = await uiaWorker.call<{ window: OsWindowInfo; elements: OsUiaElement[] }>('inspect', options);
   const rawElements = Array.isArray(res.elements) ? res.elements : res.elements ? [res.elements] : [];
@@ -995,6 +1168,10 @@ export async function inspectOsWindow(options: {
 export type OsActAction =
   | 'invoke'
   | 'click'
+  | 'right_click'
+  | 'hover'
+  | 'click_point'
+  | 'drag_point'
   | 'set_value'
   | 'clear'
   | 'toggle'
@@ -1024,6 +1201,14 @@ export async function actOsControl(options: {
   action: OsActAction;
   direction?: 'up' | 'down' | 'left' | 'right';
   value?: string;
+  x?: number;
+  y?: number;
+  toX?: number;
+  toY?: number;
+  button?: 'left' | 'right' | 'middle';
+  clickCount?: number;
+  coordSpace?: 'window' | 'screen';
+  modifiers?: Array<'Alt' | 'Control' | 'Meta' | 'Shift'>;
 }): Promise<{ ok: boolean; matched?: string; detail: string }> {
   return await uiaWorker.call<{ ok: boolean; matched?: string; detail: string }>('act', options);
 }

@@ -1,4 +1,4 @@
-import type { ConsoleLogEntry, IpcMockRule } from '../types.js';
+import type { ConsoleLogEntry, IpcMockRule, NetworkConditionConfig, SessionSeedCookie } from '../types.js';
 
 export type ConsoleEventListener = (entry: ConsoleLogEntry) => void;
 
@@ -32,5 +32,22 @@ export interface PageTransport {
   setEmulatedMedia?(options: {
     colorScheme?: 'light' | 'dark' | 'no-preference';
     reducedMotion?: 'reduce' | 'no-preference';
+    forcedColors?: 'active' | 'none';
+    prefersContrast?: 'more' | 'less' | 'no-preference';
   }): Promise<void>;
+  getCookies?(): Promise<SessionSeedCookie[]>;
+  setCookies?(cookies: SessionSeedCookie[]): Promise<void>;
+  setNetworkCondition?(cond: NetworkConditionConfig): Promise<void>;
+  getPerformanceMetrics?(options?: { collectGc?: boolean }): Promise<{
+    jsHeapUsedMb?: number;
+    domNodes?: number;
+    jsEventListeners?: number;
+    documents?: number;
+  }>;
+  navigate?(url: string): Promise<void>;
+  goBack?(): Promise<void>;
+  goForward?(): Promise<void>;
+  reload?(ignoreCache?: boolean): Promise<void>;
+  evaluateObjectId?(expression: string): Promise<string | null>;
+  setFileInputFiles?(target: { objectId?: string; cssSelector?: string }, files: string[]): Promise<void>;
 }

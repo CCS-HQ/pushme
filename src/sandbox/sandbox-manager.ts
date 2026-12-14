@@ -37,11 +37,60 @@ async function removeWithRetry(targetPath: string, retries = 3): Promise<void> {
   }
 }
 
+const SKIP_SNAPSHOT_NAMES = new Set([
+  'Cache',
+  'Code Cache',
+  'GPUCache',
+  'DawnCache',
+  'DawnGraphiteCache',
+  'DawnWebGPUCache',
+  'ShaderCache',
+  'GrShaderCache',
+  'Crashpad',
+  'LOCK',
+  'SingletonLock',
+  'SingletonSocket',
+  'SingletonCookie',
+]);
+
+async function copyDirFiltered(srcDir: string, destDir: string): Promise<void> {
+  await fs.mkdir(destDir, { recursive: true });
+  const entries = await fs.readdir(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (SKIP_SNAPSHOT_NAMES.has(entry.name)) continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      await copyDirFiltered(srcPath, destPath);
+    } else if (entry.isFile()) {
+      await fs.copyFile(srcPath, destPath).catch(() => {});
+    }
+  }
+}
+
+export async function snapshotSandboxDir(sandboxRoot: string, destDir: string): Promise<string> {
+  const absSrc = path.resolve(sandboxRoot);
+  const absDest = path.resolve(destDir);
+  await removeWithRetry(absDest);
+  await copyDirFiltered(absSrc, absDest);
+  return absDest;
+}
+
+export async function restoreSandboxDir(snapshotDir: string, sandboxRoot: string): Promise<void> {
+  const absSrc = path.resolve(snapshotDir);
+  const absDest = path.resolve(sandboxRoot);
+  if (!(await pathExists(absSrc))) {
+    throw new Error(`Sandbox snapshot directory not found: ${absSrc}`);
+  }
+  await copyDirFiltered(absSrc, absDest);
+}
+
 export async function createSandbox(config: SandboxConfig = {}): Promise<SandboxHandle> {
   const needsTempRoot =
     Boolean(config.isolateUserDirs) ||
     Boolean(config.sandboxEnvDirs && Object.keys(config.sandboxEnvDirs).length > 0) ||
-    Boolean(config.seedPaths && Object.keys(config.seedPaths).length > 0);
+    Boolean(config.seedPaths && Object.keys(config.seedPaths).length > 0) ||
+    Boolean(config.seedSnapshotDir);
 
   let rootDir: string | undefined;
   let backupRoot: string | undefined;
@@ -76,6 +125,10 @@ export async function createSandbox(config: SandboxConfig = {}): Promise<Sandbox
         await fs.mkdir(resolved, { recursive: true });
         envOverrides[envKey] = resolved;
       }
+    }
+
+    if (config.seedSnapshotDir) {
+      await restoreSandboxDir(config.seedSnapshotDir, rootDir);
     }
 
     if (config.seedPaths) {

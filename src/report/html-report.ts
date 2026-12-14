@@ -166,6 +166,31 @@ export function renderFlowSuiteHtml(
         })
         .join('');
 
+      const healHtml =
+        r.healReviews && r.healReviews.length > 0
+          ? `<div class="step-list" style="border-top:1px solid var(--border)">
+              <div class="sec-label">Heal-as-Diff Review (${r.healReviews.length}, high-risk=${r.highRiskHealsCount})</div>
+              ${r.healReviews
+                .map(
+                  (h) => `<details class="step"${h.risk === 'high_risk' ? ' open' : ''}>
+                    <summary>
+                      <div class="card-title">
+                        <span class="badge ${h.risk === 'high_risk' ? 'fail' : 'ok'}">${h.risk.toUpperCase()}</span>
+                        <span class="badge info">${esc(h.category)}</span>
+                        <span>#${h.stepIndex} ${esc(h.stepName)}</span>
+                      </div>
+                      <span class="meta">${h.applied ? 'applied' : 'blocked'} · conf=${h.confidence.toFixed(2)}</span>
+                    </summary>
+                    <div class="step-body">
+                      <div class="meta">${esc(h.riskRationale)}</div>
+                      <pre>${esc(h.unifiedDiff)}</pre>
+                    </div>
+                  </details>`
+                )
+                .join('')}
+            </div>`
+          : '';
+
       return `<div class="card">
         <div class="card-header">
           <div class="card-title">
@@ -175,6 +200,7 @@ export function renderFlowSuiteHtml(
           <div class="meta">${r.completedSteps}/${r.totalSteps} steps · ${r.durationMs}ms</div>
         </div>
         <div class="step-list">${stepsHtml}</div>
+        ${healHtml}
       </div>`;
     })
     .join('');
@@ -327,6 +353,16 @@ export function renderAuditHtml(report: AppAuditReport, baselineDiff?: AuditBase
       <div class="kpi ${totalLayout > 0 ? 'warn' : 'ok'}"><div class="label">Layout Issues</div><div class="val">${totalLayout}</div></div>
       <div class="kpi ${totalBursts > 0 ? 'warn' : 'ok'}"><div class="label">Duplicate IPC Bursts</div><div class="val">${totalBursts}</div></div>
       <div class="kpi ${totalIpcErrs + totalConsoleErrs > 0 ? 'fail' : 'ok'}"><div class="label">IPC + Console Errors</div><div class="val">${totalIpcErrs + totalConsoleErrs}</div></div>
+      ${
+        report.performance?.lcpMs !== undefined
+          ? `<div class="kpi"><div class="label">LCP / LongTasks</div><div class="val">${report.performance.lcpMs}ms / ${report.performance.longTaskCount}</div></div>`
+          : ''
+      }
+      ${
+        report.memoryGrowth
+          ? `<div class="kpi ${report.memoryGrowth.heapGrowthMb > 20 ? 'warn' : ''}"><div class="label">Heap / DOM Growth</div><div class="val">${report.memoryGrowth.heapGrowthMb >= 0 ? '+' : ''}${report.memoryGrowth.heapGrowthMb}MB / ${report.memoryGrowth.domNodeGrowth >= 0 ? '+' : ''}${report.memoryGrowth.domNodeGrowth}</div></div>`
+          : ''
+      }
     </section>
     ${
       baselineDiff

@@ -29,6 +29,7 @@ export interface ElementStates {
   checked?: boolean;
   selected?: boolean;
   expanded?: boolean;
+  hasPopup?: string;
   readonly?: boolean;
   required?: boolean;
   invalid?: boolean;
@@ -89,7 +90,12 @@ export type LayoutIssueType =
   | 'low_contrast'
   | 'small_target'
   | 'misaligned'
-  | 'empty_media';
+  | 'empty_media'
+  | 'focus_trap'
+  | 'missing_focus_indicator'
+  | 'keyboard_unreachable'
+  | 'reduced_motion_violation'
+  | 'high_contrast_failure';
 
 export interface LayoutIssue {
   type: LayoutIssueType;
@@ -190,6 +196,18 @@ export interface ElementStyleInspection {
   error?: string;
 }
 
+export interface UxA11yAuditSummary {
+  tabOrderCount: number;
+  tabOrderSample: string[];
+  focusTrapDetected: boolean;
+  focusTrapElements: string[];
+  missingFocusIndicatorCount: number;
+  keyboardUnreachableCount: number;
+  reducedMotionViolations: number;
+  highContrastViolations: number;
+  wcag22AaPassed: boolean;
+}
+
 export interface UxAuditReport {
   auditedAt: number;
   viewport: { width: number; height: number; devicePixelRatio: number };
@@ -213,6 +231,7 @@ export interface UxAuditReport {
     misalignedCount: number;
     horizontalOverflow: boolean;
   };
+  a11y?: UxA11yAuditSummary;
 }
 
 export interface ViewportConfig {
@@ -221,6 +240,8 @@ export interface ViewportConfig {
   deviceScaleFactor?: number;
   colorScheme?: 'light' | 'dark' | 'no-preference';
   reducedMotion?: 'reduce' | 'no-preference';
+  forcedColors?: 'active' | 'none';
+  prefersContrast?: 'more' | 'less' | 'no-preference';
   reset?: boolean;
 }
 
@@ -284,6 +305,36 @@ export interface IpcTraceEntry {
   timestamp: number;
 }
 
+export type ChaosFaultKind =
+  | 'offline'
+  | 'slow_3g'
+  | 'http_500'
+  | 'timeout'
+  | 'empty_list'
+  | 'large_list'
+  | 'malformed_json';
+
+export type NetworkConditionProfile = 'online' | 'offline' | 'slow_3g' | 'fast_3g';
+
+export interface NetworkConditionConfig {
+  offline: boolean;
+  latencyMs: number;
+  downloadThroughput: number;
+  uploadThroughput: number;
+}
+
+export interface ResilienceHealthReport {
+  checkedAt: number;
+  healthy: boolean;
+  whiteScreen: boolean;
+  uncaughtErrors: number;
+  stuckLoading: boolean;
+  visibleTextLength: number;
+  interactiveCount: number;
+  pendingRequests: number;
+  issues: string[];
+}
+
 export interface IpcMockRule {
   command: string;
   transport?: 'auto' | 'tauri' | 'electron' | 'fetch';
@@ -295,6 +346,39 @@ export interface IpcMockRule {
   delayMs?: number;
   once?: boolean;
   matchArgs?: Record<string, unknown>;
+  fault?: ChaosFaultKind;
+  listSize?: number;
+  timeoutMs?: number;
+  failureRate?: number;
+}
+
+export interface SessionSeedCookie {
+  name: string;
+  value: string;
+  domain?: string;
+  path?: string;
+  url?: string;
+  expires?: number;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: 'Strict' | 'Lax' | 'None';
+}
+
+export interface SessionSeedOriginStorage {
+  origin: string;
+  localStorage: Record<string, string>;
+  sessionStorage?: Record<string, string>;
+}
+
+export interface SessionSeedBundle {
+  version: 1;
+  name?: string;
+  savedAt: string;
+  url?: string;
+  route?: string;
+  cookies: SessionSeedCookie[];
+  origins: SessionSeedOriginStorage[];
+  sandboxSnapshotDir?: string;
 }
 
 export interface SandboxConfig {
@@ -306,6 +390,8 @@ export interface SandboxConfig {
   sandboxEnvDirs?: Record<string, string>;
   /** Copy fixture files/dirs into sandbox root before launch: { srcPath: relativeDestInSandbox } */
   seedPaths?: Record<string, string>;
+  /** Restore a previously captured sandbox directory snapshot before launch */
+  seedSnapshotDir?: string;
   /** Backup existing host paths before test and restore them automatically on close */
   backupPaths?: string[];
 }
@@ -334,6 +420,8 @@ export interface RawUiSnapshot {
     visibleInteractive: number;
     totalNodes: number;
     omittedTextNodes?: number;
+    canvasRegions?: Array<{ x: number; y: number; width: number; height: number; tag: string; label?: string }>;
+    coordinateFallbackHint?: string;
   };
 }
 
@@ -346,6 +434,7 @@ export interface SnapshotDiff {
   newAlerts: string[];
   newDialogs: string[];
   closedDialogs: string[];
+  newSurfaces?: Array<{ id: string; kind: 'web' | 'native'; title: string }>;
   hasChanges: boolean;
 }
 
@@ -365,7 +454,14 @@ export type ActionType =
   | 'focus'
   | 'drag_and_drop'
   | 'scroll_until_visible'
-  | 'editor_set';
+  | 'editor_set'
+  | 'navigate'
+  | 'go_back'
+  | 'go_forward'
+  | 'reload'
+  | 'upload_file'
+  | 'click_point'
+  | 'drag_point';
 
 export interface ActionRequest {
   action: ActionType;
@@ -375,6 +471,14 @@ export interface ActionRequest {
   targetLocator?: SemanticLocator;
   offsetX?: number;
   offsetY?: number;
+  url?: string;
+  files?: string[];
+  x?: number;
+  y?: number;
+  toX?: number;
+  toY?: number;
+  button?: 'left' | 'right' | 'middle';
+  clickCount?: number;
   value?: string;
   text?: string;
   key?: string;
@@ -398,6 +502,14 @@ export interface RecordedStep {
   targetLocator?: SemanticLocator;
   offsetX?: number;
   offsetY?: number;
+  url?: string;
+  files?: string[];
+  x?: number;
+  y?: number;
+  toX?: number;
+  toY?: number;
+  button?: 'left' | 'right' | 'middle';
+  clickCount?: number;
   value?: string;
   text?: string;
   key?: string;
@@ -405,6 +517,36 @@ export interface RecordedStep {
   direction?: 'up' | 'down' | 'left' | 'right';
   amount?: number;
   maxScrolls?: number;
+}
+
+export type HealRiskLevel = 'safe' | 'high_risk';
+
+export type HealPolicy = 'auto' | 'safe_only' | 'review_all';
+
+export type HealRiskCategory =
+  | 'i18n_alias'
+  | 'copy_tweak'
+  | 'scroll_reveal'
+  | 'dom_structure'
+  | 'role_change'
+  | 'semantic_drift'
+  | 'assertion_failure'
+  | 'llm_retarget';
+
+export interface HealReviewEntry {
+  stepIndex: number;
+  stepName: string;
+  action: FlowStep['action'];
+  layer: 'local-i18n' | 'local-fuzzy' | 'local-scroll' | 'llm';
+  risk: HealRiskLevel;
+  category: HealRiskCategory;
+  confidence: number;
+  applied: boolean;
+  reason: string;
+  riskRationale: string;
+  originalLocator?: SemanticLocator;
+  healedLocator?: SemanticLocator;
+  unifiedDiff: string;
 }
 
 export interface FlowStep {
@@ -422,6 +564,11 @@ export interface FlowStep {
     | 'switch_surface'
     | 'mock_ipc'
     | 'clear_ipc_mocks'
+    | 'save_seed'
+    | 'load_seed'
+    | 'fault_inject'
+    | 'assert_resilience'
+    | 'assert_a11y'
     | 'assert_text'
     | 'assert_no_text'
     | 'assert_route'
@@ -437,6 +584,14 @@ export interface FlowStep {
   targetLocator?: SemanticLocator;
   offsetX?: number;
   offsetY?: number;
+  url?: string;
+  files?: string[];
+  x?: number;
+  y?: number;
+  toX?: number;
+  toY?: number;
+  button?: 'left' | 'right' | 'middle';
+  clickCount?: number;
   value?: string;
   text?: string;
   goal?: string;
@@ -448,6 +603,10 @@ export interface FlowStep {
   expected?: string;
   command?: string;
   mock?: IpcMockRule;
+  seedPath?: string;
+  networkProfile?: NetworkConditionProfile;
+  loadingStuckThresholdMs?: number;
+  includeA11yDeep?: boolean;
   expectedState?: {
     disabled?: boolean;
     checked?: boolean;
@@ -472,6 +631,7 @@ export interface FlowDefinition {
   description?: string;
   generatedAt?: string;
   startRoute?: string;
+  seedPath?: string;
   variables?: Record<string, string>;
   steps: FlowStep[];
 }
@@ -563,11 +723,45 @@ export interface OsUiaElement {
   checked?: boolean;
   selected?: boolean;
   expanded?: boolean;
+  hasPopup?: string;
   readonly?: boolean;
   focused?: boolean;
   patterns: string[];
   bbox: BoundingBox;
   depth: number;
+}
+
+export interface PerformanceMetricsSnapshot {
+  capturedAt: number;
+  lcpMs?: number;
+  cls?: number;
+  inpMs?: number;
+  longTaskCount: number;
+  maxLongTaskMs: number;
+  totalBlockingTimeMs: number;
+  jsHeapUsedMb?: number;
+  domNodes?: number;
+  jsEventListeners?: number;
+  documents?: number;
+  ipcLatencyP50Ms?: number;
+  ipcLatencyP95Ms?: number;
+  ipcWaterfall?: Array<{
+    cmd: string;
+    transport: RuntimeTransportKind;
+    startOffsetMs: number;
+    durationMs: number;
+    status: string;
+  }>;
+}
+
+export interface MemoryGrowthSummary {
+  beforeHeapMb: number;
+  afterHeapMb: number;
+  heapGrowthMb: number;
+  beforeDomNodes: number;
+  afterDomNodes: number;
+  domNodeGrowth: number;
+  viewsNavigated: number;
 }
 
 export interface AuditViewReport {
@@ -586,6 +780,8 @@ export interface AuditViewReport {
   consoleErrors: ConsoleLogEntry[];
   consoleWarnings: ConsoleLogEntry[];
   snapshotText: string;
+  performance?: PerformanceMetricsSnapshot;
+  a11ySummary?: UxA11yAuditSummary;
 }
 
 export interface AppAuditReport {
@@ -597,6 +793,8 @@ export interface AppAuditReport {
   startupDuplicateIpcBursts: Array<{ cmd: string; count: number }>;
   processStderr: string[];
   processStdoutWarnings: string[];
+  performance?: PerformanceMetricsSnapshot;
+  memoryGrowth?: MemoryGrowthSummary;
 }
 
 export interface AuditGateBudget {
@@ -606,6 +804,14 @@ export interface AuditGateBudget {
   maxNewUnlabeled?: number;
   maxStartupIpcIncreasePct?: number;
   failOnNewDuplicateBursts?: boolean;
+  maxLcpMs?: number;
+  maxCls?: number;
+  maxInpMs?: number;
+  maxLongTasks?: number;
+  maxHeapGrowthMb?: number;
+  maxDomNodeGrowth?: number;
+  maxIpcP95Ms?: number;
+  maxNewA11yIssues?: number;
 }
 
 export interface AuditViewDelta {
@@ -635,6 +841,22 @@ export interface AuditBaselineDiff {
   viewDeltas: AuditViewDelta[];
   newProcessWarnings: string[];
   resolvedProcessWarnings: string[];
+  perfDelta?: {
+    lcpBefore?: number;
+    lcpAfter?: number;
+    clsBefore?: number;
+    clsAfter?: number;
+    inpBefore?: number;
+    inpAfter?: number;
+    longTasksBefore?: number;
+    longTasksAfter?: number;
+    heapGrowthMb?: number;
+    domNodeGrowth?: number;
+    ipcP95Before?: number;
+    ipcP95After?: number;
+    a11yBefore?: number;
+    a11yAfter?: number;
+  };
   gatePassed: boolean;
   violations: string[];
 }
@@ -663,9 +885,49 @@ export interface ExplorationDiscoveredView {
   uxScore?: number;
 }
 
+export type DrillCandidateKind =
+  | 'nav'
+  | 'sub_nav'
+  | 'tab'
+  | 'disclosure'
+  | 'popup'
+  | 'dialog'
+  | 'detail_item'
+  | 'control';
+
+export interface DrillCandidate {
+  ref: string;
+  name: string;
+  role: string;
+  kind: DrillCandidateKind;
+  locator: SemanticLocator;
+  priority: number;
+  intentScore: number;
+  clusterKey?: string;
+  clusterSize?: number;
+  rationale: string;
+}
+
+export interface DrillDownDecision {
+  pageTitle: string;
+  pageKey: string;
+  depth: number;
+  shouldDrillDown: boolean;
+  source: 'llm' | 'heuristic';
+  rationale: string;
+  selectedTargets: DrillCandidate[];
+  skippedTargets: Array<{
+    ref?: string;
+    name: string;
+    kind: DrillCandidateKind;
+    reason: string;
+    score?: number;
+  }>;
+}
+
 export interface ExplorationUnvisitedCandidate {
   name: string;
-  kind: 'nav' | 'tab' | 'dialog';
+  kind: DrillCandidateKind;
   parentView?: string;
   reason: string;
 }
@@ -689,4 +951,81 @@ export interface ExplorationReport {
   unvisitedCandidates?: ExplorationUnvisitedCandidate[];
   skippedNoise?: string[];
   coverage?: ExplorationCoverageSummary;
+  intentSummary?: string;
+  stopReason?: string;
+  prunedByIntent?: Array<{
+    name: string;
+    kind: DrillCandidateKind;
+    parentView?: string;
+    score: number;
+    reason: string;
+  }>;
+  drillDecisions?: DrillDownDecision[];
+  frontier?: DrillCandidate[];
+}
+
+export type TestIntentMode =
+  | 'targeted_action'
+  | 'feature_verify'
+  | 'change_impact'
+  | 'ux_audit'
+  | 'full_smoke';
+
+export type IntentVerificationNeed =
+  | 'state_change'
+  | 'ipc_ok'
+  | 'no_console_errors'
+  | 'layout_check'
+  | 'ux_audit'
+  | 'form_roundtrip';
+
+export interface IntentDrillPolicy {
+  depthMode: 'auto' | 'fixed';
+  maxDepthBudget: number;
+  maxViewsBudget: number;
+  relevanceThreshold: number;
+  includeDialogs: boolean;
+  allowDestructive: boolean;
+  auditUx: boolean;
+  exploreNeeded: boolean;
+}
+
+export interface IntentProfile {
+  rawIntent: string;
+  mode: TestIntentMode;
+  summary: string;
+  targetKeywords: string[];
+  expandedKeywords: string[];
+  targetModules: string[];
+  changedFiles: string[];
+  excludePatterns: string[];
+  requiredVerifications: IntentVerificationNeed[];
+  stopConditions: string[];
+  drillPolicy: IntentDrillPolicy;
+  source: 'llm' | 'heuristic';
+  createdAt: number;
+}
+
+export interface ElementRelevanceScore {
+  ref: string;
+  role: string;
+  name: string;
+  score: number;
+  matchedKeywords: string[];
+  decision: 'target' | 'explore' | 'skip';
+  reason: string;
+}
+
+export interface IntentPlanResult {
+  profile: IntentProfile;
+  recommendedActions: string[];
+  skipGuidance: string[];
+  currentPageAssessment?: {
+    pageTitle: string;
+    route: string;
+    matchedTargets: ElementRelevanceScore[];
+    skippedElements: ElementRelevanceScore[];
+    shouldExplore: boolean;
+    rationale: string;
+  };
 }

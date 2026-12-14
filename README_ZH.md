@@ -5,11 +5,11 @@
 **让 AI 在后台帮你测网页和桌面软件 —— 不用截图，也不抢你的鼠标和焦点。**
 
 支持 **Web 网页 / SPA** · **Electron** · **Tauri** · **Windows / macOS 原生桌面程序**  
-既可作为 **MCP Server（26 个工具）** 接入 AI 助手，也可作为 **独立 CLI** 跑自动化回归
+既可作为 **MCP Server（28 个工具）** 接入 AI 助手，也可作为 **独立 CLI** 跑自动化回归
 
 [English](./README.md) | 简体中文
 
-[![MCP](https://img.shields.io/badge/MCP-26%20Tools-6E56CF)](https://modelcontextprotocol.io/)
+[![MCP](https://img.shields.io/badge/MCP-28%20Tools-6E56CF)](https://modelcontextprotocol.io/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563)](#支持哪些应用)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](./LICENSE)
 
@@ -95,20 +95,20 @@ claude mcp add pushme-tauri -- node /path/to/pushme/dist/cli.js
 
 > **实时观察台与回放（MCP 模式默认开启）：** 启动 MCP 服务时默认在 `http://127.0.0.1:19888` 提供零截图实时观察台与时间轴回放（若端口已被另一个 PushMe Hub 占用会自动接入同一 Swarm Hub，或自动回退空闲端口）。可通过 `PUSHME_LIVE_PORT=<port>` 指定端口或 `PUSHME_LIVE=false` 关闭。
 
-### MCP 工具清单（26 Tools）
+### MCP 工具清单（28 Tools）
 
-> 内置 **26 个工具**（下文同义简称：**26 个工具**）。
+> 内置 **28 个工具**（下文同义简称：**28 个工具**）。
 
 | 分类 | 工具名称 | 作用说明 |
 | :--- | :--- | :--- |
-| **启动与连接** | `app_launch`, `app_connect`, `app_connect_bridge`, `app_close`, `app_status` | 启动 Web / Electron / Tauri / 原生桌面应用（支持独立沙盒与数据自动备份还原），或附着运行中的窗口 |
+| **启动、连接与种子** | `app_launch`, `app_connect`, `app_connect_bridge`, `app_close`, `app_status`, `session_seed` | 启动 Web / Electron / Tauri / 原生桌面应用（支持独立沙盒与数据自动备份还原），附着运行中窗口，或保存/恢复 Auth/Session 登录态种子 |
 | **多窗口 / 跨端切换** | `window_list`, `window_switch` | 列出并在多个 WebView 窗口与原生桌面窗口之间自由切换 |
-| **读取界面与错误** | `ui_snapshot`, `ui_query`, `ui_editor_get`, `ui_diagnostics` | 获取精简界面树（`@e1..@eN`）、搜索控件、读取编辑器内容，查看接口/IPC 与控制台报错 |
-| **UI/UX 体检与按需截图** | `ui_inspect`, `ui_ux_audit`, `ui_viewport`, `ui_screenshot` | 检查样式/对齐/WCAG 对比度与悬停聚焦变化、输出 0-100 UX 评分、切换分辨率/深浅色、按需截图 |
-| **交互与智能等待** | `ui_act`, `ui_wait` | 点击、输入、快捷键、拖拽排序、滚动查找、写编辑器，以及事件驱动条件等待 |
-| **零侵入接口 Mock** | `ipc_mock`, `ipc_mock_clear` | 动态拦截 Tauri/Electron IPC 或网页请求，模拟返回数据、异常报错与网络延迟 |
-| **源码认知与自主探索** | `app_analyze`, `app_explore` | 扫描源码（路由、后端命令、多语言翻译表），安全遍历所有页面并自动生成 YAML 测试 |
-| **可复用 YAML 用例** | `flow_export`, `flow_replay` | 把操作轨迹导出成 YAML，回放时自动修复失效定位器 |
+| **读取界面与诊断** | `ui_snapshot`, `ui_query`, `ui_editor_get`, `ui_diagnostics` | 获取精简界面树（`@e1..@eN`）、搜索控件、读取编辑器内容，查看接口/IPC、控制台报错、CWV/内存性能及韧性健康度 |
+| **UI/UX 与 WCAG 2.2 体检** | `ui_inspect`, `ui_ux_audit`, `ui_viewport`, `ui_screenshot` | 检查样式/对齐/对比度与悬停聚焦变化、输出 UX 评分与深度 WCAG 2.2 AA（Tab 导航、焦点陷阱、减弱动效、高对比度）、切换视口/主题、按需截图 |
+| **交互与智能等待** | `ui_act`, `ui_wait` | 点击、输入、快捷键、浏览器导航（`navigate`/`go_back`/`reload`）、零弹窗 `upload_file`、拖拽排序、滚动查找、写编辑器，以及面向 `<canvas>`/自绘控件的坐标兜底（`click_point`/`drag_point`） |
+| **零侵入接口 Mock 与混沌注入** | `ipc_mock`, `ipc_mock_clear` | 动态拦截 Tauri/Electron IPC 或网页请求，模拟返回数据、故障注入（断网、慢网 3G、HTTP 500、超时、空态/大列表）与韧性检测 |
+| **源码认知与自主探索** | `app_analyze`, `intent_plan`, `app_explore` | 扫描源码、按测试意图裁剪最小操作范围并支持早停、同构列表聚类去重，结合页面元素动态决定内钻深度 |
+| **用例导出与防掩盖自愈回放** | `flow_export`, `flow_replay` | 把操作轨迹导出成 YAML 或标准 Playwright `.spec.ts`，回放时支持 Heal-as-Diff 风险分级审查 |
 | **系统原生窗口直连** | `os_window_list`, `os_ui_snapshot`, `os_ui_act` | 直接读取并操作 Windows/macOS 原生窗体、托盘与 `#32770` 文件选择框 |
 
 ### 自然语言指令示例
@@ -160,8 +160,9 @@ tauri-plugin-pushme = { path = "/path/to/pushme/crates/tauri-plugin-pushme", opt
 # 1. 检查本地环境（浏览器、Windows UIA / macOS 权限、Cargo、ADB）
 pushme doctor
 
-# 2. 自动探索项目（Web / Electron / Tauri）并生成一份冒烟 YAML
-pushme explore --project /path/to/app --command "pnpm tauri dev" --cwd /path/to/app --app-type auto --out-flow ./reports/smoke.yaml
+# 2. 按测试意图规划最小操作范围，或以动态内钻深度探索应用（Web / Electron / Tauri）
+pushme plan --intent "验证代理设置" --project /path/to/app --changed "src/pages/ProxySettings.tsx"
+pushme explore --project /path/to/app --intent "验证设置模块" --depth-mode auto --command "pnpm tauri dev" --cwd /path/to/app --app-type auto --out-flow ./reports/smoke.yaml
 
 # 3. 用无头浏览器跑网页测试，并生成 HTML 报告
 pushme run ./examples/web-smoke.yaml --url http://localhost:3000 --headless --project /path/to/web-app --report ./reports/smoke.html
@@ -201,7 +202,7 @@ pushme/
 │   ├── audit/        # 多视图健康审计与基线对比门禁
 │   ├── sandbox/      # 测试沙盒目录隔离与宿主文件备份还原
 │   ├── doctor/       # `pushme doctor` 环境自检
-│   ├── mcp/          # MCP Server（26 个工具）
+│   ├── mcp/          # MCP Server（27 个工具）
 │   ├── live/         # 零截图实时浏览器观察台、Swarm Cursors 与时间轴回放
 │   └── report/       # 零截图 HTML / Markdown / JSON 报告生成
 ├── crates/

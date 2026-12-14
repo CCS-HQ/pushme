@@ -1,5 +1,5 @@
 import WebSocket from 'ws';
-import type { IpcMockRule } from '../types.js';
+import type { IpcMockRule, NetworkConditionConfig, SessionSeedCookie } from '../types.js';
 import type { ConsoleEventListener, PageTransport } from './transport.js';
 
 interface PendingRequest {
@@ -68,6 +68,7 @@ export class CdpClient implements PageTransport {
   private ipcMocks: IpcMockRule[] = [];
   private fetchInterceptionEnabled = false;
   private fetchListenerAttached = false;
+  private emulatedMediaFeatures = new Map<string, string>();
 
   constructor(wsUrl: string) {
     this._wsUrl = wsUrl;
@@ -120,6 +121,7 @@ export class CdpClient implements PageTransport {
   }
 
   async close(): Promise<void> {
+    this.emulatedMediaFeatures.clear();
     if (!this.ws) return;
     const ws = this.ws;
     this.ws = null;
@@ -359,8 +361,12 @@ export class CdpClient implements PageTransport {
       }
 
       const matchIdx = this.ipcMocks.findIndex((m) => {
-        if (m.command !== cmd) return false;
+        if (m.transport && m.transport !== 'auto' && m.transport !== 'tauri') return false;
+        if (m.command !== cmd && m.command !== '*') return false;
         if (m.matchArgs && !matchSubset(parsedArgs, m.matchArgs)) return false;
+        if (typeof m.failureRate === 'number' && m.failureRate >= 0 && m.failureRate < 1) {
+          if (Math.random() > m.failureRate) return false;
+        }
         return true;
       });
 
@@ -374,21 +380,66 @@ export class CdpClient implements PageTransport {
         this.ipcMocks.splice(matchIdx, 1);
       }
 
-      if (rule.delayMs && rule.delayMs > 0) {
-        await new Promise((r) => setTimeout(r, rule.delayMs));
+      const delay =
+        rule.fault === 'timeout'
+          ? rule.timeoutMs ?? rule.delayMs ?? 8000
+          : rule.fault === 'slow_3g'
+          ? rule.delayMs && rule.delayMs > 0
+            ? rule.delayMs
+            : 1600
+          : rule.delayMs ?? 0;
+      if (delay > 0) {
+        await new Promise((r) => setTimeout(r, delay));
       }
 
-      const bodyJson = JSON.stringify(rule.error ? rule.error : rule.response ?? null);
+      if (rule.fault === 'offline') {
+        await this.send('Fetch.failRequest', { requestId, errorReason: 'InternetDisconnected' });
+        return;
+      }
+      if (rule.fault === 'timeout') {
+        await this.send('Fetch.failRequest', { requestId, errorReason: 'TimedOut' });
+        return;
+      }
+      if (rule.fault === 'slow_3g' && rule.response === undefined && !rule.error && rule.statusCode === undefined) {
+        await this.send('Fetch.continueRequest', { requestId }).catch(() => {});
+        return;
+      }
+
+      let bodyJson: string;
+      let isErr = Boolean(rule.error);
+      let statusCode = rule.statusCode ?? (isErr ? 400 : 200);
+      if (rule.fault === 'http_500') {
+        isErr = true;
+        statusCode = rule.statusCode ?? 500;
+        bodyJson = JSON.stringify(rule.error ?? 'Simulated HTTP 500 fault');
+      } else if (rule.fault === 'empty_list') {
+        bodyJson = JSON.stringify([]);
+      } else if (rule.fault === 'large_list') {
+        const count = Math.max(1, Math.min(5000, rule.listSize ?? 500));
+        const arr = Array.from({ length: count }, (_, idx) => ({
+          id: idx + 1,
+          name: `Chaos Item #${idx + 1}`,
+          title: `Chaos Item #${idx + 1}`,
+          status: idx % 2 === 0 ? 'active' : 'pending',
+          value: idx * 10,
+          createdAt: '2026-01-01T00:00:00Z',
+        }));
+        bodyJson = JSON.stringify(arr);
+      } else if (rule.fault === 'malformed_json') {
+        bodyJson = '{malformed_json_payload';
+      } else {
+        bodyJson = JSON.stringify(rule.error ? rule.error : rule.response ?? null);
+      }
       const bodyBase64 = Buffer.from(bodyJson, 'utf8').toString('base64');
 
       await this.send('Fetch.fulfillRequest', {
         requestId,
-        responseCode: rule.error ? 400 : 200,
+        responseCode: statusCode,
         responseHeaders: [
           { name: 'Content-Type', value: 'application/json' },
           { name: 'Access-Control-Allow-Origin', value: '*' },
           { name: 'Access-Control-Expose-Headers', value: 'Tauri-Response' },
-          { name: 'Tauri-Response', value: rule.error ? 'error' : 'ok' },
+          { name: 'Tauri-Response', value: isErr ? 'error' : 'ok' },
         ],
         body: bodyBase64,
       });
@@ -652,20 +703,204 @@ export class CdpClient implements PageTransport {
   async setEmulatedMedia(options: {
     colorScheme?: 'light' | 'dark' | 'no-preference';
     reducedMotion?: 'reduce' | 'no-preference';
+    forcedColors?: 'active' | 'none';
+    prefersContrast?: 'more' | 'less' | 'no-preference';
   }): Promise<void> {
-    const features: Array<{ name: string; value: string }> = [];
-    if (options.colorScheme) {
-      features.push({
-        name: 'prefers-color-scheme',
-        value: options.colorScheme === 'no-preference' ? '' : options.colorScheme,
-      });
+    if (options.colorScheme !== undefined) {
+      if (options.colorScheme === 'no-preference') {
+        this.emulatedMediaFeatures.delete('prefers-color-scheme');
+      } else {
+        this.emulatedMediaFeatures.set('prefers-color-scheme', options.colorScheme);
+      }
     }
-    if (options.reducedMotion) {
-      features.push({
-        name: 'prefers-reduced-motion',
-        value: options.reducedMotion === 'no-preference' ? '' : options.reducedMotion,
-      });
+    if (options.reducedMotion !== undefined) {
+      if (options.reducedMotion === 'no-preference') {
+        this.emulatedMediaFeatures.delete('prefers-reduced-motion');
+      } else {
+        this.emulatedMediaFeatures.set('prefers-reduced-motion', options.reducedMotion);
+      }
     }
+    if (options.forcedColors !== undefined) {
+      if (options.forcedColors === 'none') {
+        this.emulatedMediaFeatures.delete('forced-colors');
+      } else {
+        this.emulatedMediaFeatures.set('forced-colors', options.forcedColors);
+      }
+    }
+    if (options.prefersContrast !== undefined) {
+      if (options.prefersContrast === 'no-preference') {
+        this.emulatedMediaFeatures.delete('prefers-contrast');
+      } else {
+        this.emulatedMediaFeatures.set('prefers-contrast', options.prefersContrast);
+      }
+    }
+    const features = [...this.emulatedMediaFeatures.entries()].map(([name, value]) => ({
+      name,
+      value,
+    }));
     await this.send('Emulation.setEmulatedMedia', { features });
+  }
+
+  async getCookies(): Promise<SessionSeedCookie[]> {
+    await this.send('Network.enable').catch(() => {});
+    const res = await this.send<{
+      cookies?: Array<{
+        name: string;
+        value: string;
+        domain?: string;
+        path?: string;
+        expires?: number;
+        httpOnly?: boolean;
+        secure?: boolean;
+        sameSite?: 'Strict' | 'Lax' | 'None';
+      }>;
+    }>('Network.getAllCookies');
+    return (res.cookies ?? []).map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path,
+      expires: c.expires,
+      httpOnly: c.httpOnly,
+      secure: c.secure,
+      sameSite: c.sameSite,
+    }));
+  }
+
+  async setCookies(cookies: SessionSeedCookie[]): Promise<void> {
+    if (!cookies || cookies.length === 0) return;
+    await this.send('Network.enable').catch(() => {});
+    const valid = cookies.map((c) => {
+      const payload: Record<string, unknown> = {
+        name: c.name,
+        value: c.value,
+      };
+      if (c.domain) payload.domain = c.domain;
+      if (c.path) payload.path = c.path;
+      if (c.url) payload.url = c.url;
+      if (typeof c.expires === 'number' && c.expires > 0) payload.expires = c.expires;
+      if (typeof c.httpOnly === 'boolean') payload.httpOnly = c.httpOnly;
+      if (typeof c.secure === 'boolean') payload.secure = c.secure;
+      if (c.sameSite) payload.sameSite = c.sameSite;
+      return payload;
+    });
+    await this.send('Network.setCookies', { cookies: valid });
+  }
+
+  async setNetworkCondition(cond: NetworkConditionConfig): Promise<void> {
+    await this.send('Network.enable').catch(() => {});
+    await this.send('Network.emulateNetworkConditions', {
+      offline: cond.offline,
+      latency: cond.latencyMs,
+      downloadThroughput: cond.downloadThroughput,
+      uploadThroughput: cond.uploadThroughput,
+    });
+  }
+
+  async getPerformanceMetrics(options: { collectGc?: boolean } = {}): Promise<{
+    jsHeapUsedMb?: number;
+    domNodes?: number;
+    jsEventListeners?: number;
+    documents?: number;
+  }> {
+    if (options.collectGc) {
+      await this.send('HeapProfiler.enable').catch(() => {});
+      await this.send('HeapProfiler.collectGarbage').catch(() => {});
+    }
+    await this.send('Performance.enable').catch(() => {});
+    const res = await this.send<{ metrics?: Array<{ name: string; value: number }> }>(
+      'Performance.getMetrics'
+    );
+    const map = new Map<string, number>();
+    for (const m of res.metrics ?? []) {
+      map.set(m.name, m.value);
+    }
+    const heapBytes = map.get('JSHeapUsedSize');
+    return {
+      ...(heapBytes !== undefined ? { jsHeapUsedMb: Math.round((heapBytes / (1024 * 1024)) * 100) / 100 } : {}),
+      ...(map.has('Nodes') ? { domNodes: Math.round(map.get('Nodes')!) } : {}),
+      ...(map.has('JSEventListeners') ? { jsEventListeners: Math.round(map.get('JSEventListeners')!) } : {}),
+      ...(map.has('Documents') ? { documents: Math.round(map.get('Documents')!) } : {}),
+    };
+  }
+
+  async navigate(url: string): Promise<void> {
+    await this.send('Page.navigate', { url });
+  }
+
+  async goBack(): Promise<void> {
+    const hist = await this.send<{
+      currentIndex: number;
+      entries: Array<{ id: number }>;
+    }>('Page.getNavigationHistory').catch(() => null);
+    if (hist && hist.currentIndex > 0 && hist.entries[hist.currentIndex - 1]) {
+      await this.send('Page.navigateToHistoryEntry', {
+        entryId: hist.entries[hist.currentIndex - 1].id,
+      });
+      return;
+    }
+    await this.evaluate('window.history.back()', false);
+  }
+
+  async goForward(): Promise<void> {
+    const hist = await this.send<{
+      currentIndex: number;
+      entries: Array<{ id: number }>;
+    }>('Page.getNavigationHistory').catch(() => null);
+    if (hist && hist.currentIndex < hist.entries.length - 1 && hist.entries[hist.currentIndex + 1]) {
+      await this.send('Page.navigateToHistoryEntry', {
+        entryId: hist.entries[hist.currentIndex + 1].id,
+      });
+      return;
+    }
+    await this.evaluate('window.history.forward()', false);
+  }
+
+  async reload(ignoreCache = false): Promise<void> {
+    await this.send('Page.reload', { ignoreCache });
+  }
+
+  async evaluateObjectId(expression: string): Promise<string | null> {
+    const res = await this.send<{
+      result?: { objectId?: string };
+      exceptionDetails?: { text?: string };
+    }>('Runtime.evaluate', {
+      expression,
+      returnByValue: false,
+      awaitPromise: false,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.text || 'Runtime.evaluate objectId error');
+    }
+    return res.result?.objectId ?? null;
+  }
+
+  async setFileInputFiles(
+    target: { objectId?: string; cssSelector?: string },
+    files: string[]
+  ): Promise<void> {
+    await this.send('DOM.enable').catch(() => {});
+    if (target.objectId) {
+      await this.send('DOM.setFileInputFiles', {
+        files,
+        objectId: target.objectId,
+      });
+      return;
+    }
+    if (!target.cssSelector) {
+      throw new Error('setFileInputFiles requires objectId or cssSelector.');
+    }
+    const doc = await this.send<{ root: { nodeId: number } }>('DOM.getDocument', { depth: -1 });
+    const queried = await this.send<{ nodeId: number }>('DOM.querySelector', {
+      nodeId: doc.root.nodeId,
+      selector: target.cssSelector,
+    });
+    if (!queried.nodeId) {
+      throw new Error(`File input not found for selector "${target.cssSelector}".`);
+    }
+    await this.send('DOM.setFileInputFiles', {
+      files,
+      nodeId: queried.nodeId,
+    });
   }
 }

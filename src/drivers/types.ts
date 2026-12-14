@@ -68,7 +68,12 @@ export interface SurfaceDriver {
     checkFocus?: boolean;
   }): Promise<ElementStyleInspection>;
 
-  auditUx(options?: { scope?: string; preferTopLayer?: boolean }): Promise<UxAuditReport>;
+  auditUx(options?: {
+    scope?: string;
+    preferTopLayer?: boolean;
+    includeA11yDeep?: boolean;
+    maxTabSteps?: number;
+  }): Promise<UxAuditReport>;
 
   screenshot(options?: ScreenshotOptions): Promise<ScreenshotResult>;
 

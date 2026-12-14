@@ -36,6 +36,12 @@ import {
   formatSemanticSnapshot,
   formatSnapshotDiff,
 } from '../probe/snapshot-formatter.js';
+import { collectPerformanceSnapshot } from '../audit/perf-collector.js';
+import {
+  applySessionSeed,
+  captureSessionSeed,
+  readSessionSeedFile,
+} from './session-seed.js';
 import type {
   ActionRequest,
   AppMap,
@@ -43,17 +49,24 @@ import type {
   CdpTarget,
   ConsoleLogEntry,
   ElementStyleInspection,
+  IntentProfile,
   IpcMockRule,
   IpcTraceEntry,
+  NetworkConditionConfig,
+  NetworkConditionProfile,
+  PerformanceMetricsSnapshot,
   RawUiSnapshot,
   RecordedStep,
+  ResilienceHealthReport,
   ScreenshotOptions,
   ScreenshotResult,
   SemanticElement,
   SemanticLocator,
+  SessionSeedBundle,
   SnapshotDiff,
   SurfaceCapabilities,
   SurfaceInfo,
+  TestIntentMode,
   UxAuditReport,
   ViewportConfig,
 } from '../types.js';
@@ -99,6 +112,23 @@ export interface WaitConditionInput {
 
 const MAX_CONSOLE_LOGS = 200;
 
+export const NETWORK_PROFILES: Record<NetworkConditionProfile, NetworkConditionConfig> = {
+  online: { offline: false, latencyMs: 0, downloadThroughput: -1, uploadThroughput: -1 },
+  offline: { offline: true, latencyMs: 0, downloadThroughput: 0, uploadThroughput: 0 },
+  slow_3g: {
+    offline: false,
+    latencyMs: 400,
+    downloadThroughput: Math.round((500 * 1024) / 8),
+    uploadThroughput: Math.round((500 * 1024) / 8),
+  },
+  fast_3g: {
+    offline: false,
+    latencyMs: 150,
+    downloadThroughput: Math.round((1500 * 1024) / 8),
+    uploadThroughput: Math.round((750 * 1024) / 8),
+  },
+};
+
 export class SessionManager {
   private launchedApp: LaunchedAppHandle | null = null;
   private cdpHost = '127.0.0.1';
@@ -114,6 +144,9 @@ export class SessionManager {
   private recordingEnabled = true;
   private activeMocks: IpcMockRule[] = [];
   private appMap: AppMap | null = null;
+  private activeIntent: IntentProfile | null = null;
+  private recentNoOpSignatures: string[] = [];
+  private knownWebTargetIds = new Set<string>();
   private probeReady = false;
   private liveListeners = new Set<(event: LiveEvent) => void>();
   private liveSeq = 0;
@@ -176,6 +209,14 @@ export class SessionManager {
 
   loadAppMap(map: AppMap): void {
     this.appMap = map;
+  }
+
+  setActiveIntent(profile: IntentProfile | null): void {
+    this.activeIntent = profile;
+  }
+
+  getActiveIntent(): IntentProfile | null {
+    return this.activeIntent;
   }
 
   configureLive(opts: {
@@ -371,6 +412,7 @@ export class SessionManager {
     recordedStepCount: number;
     activeMockCount: number;
     loadedAppMap: boolean;
+    activeIntent?: { mode: TestIntentMode; summary: string; targetKeywords: string[] };
     liveUrl?: string;
   } {
     const activeNative = this.activeSurfaceKind === 'native' ? this.nativeDriver?.activeSurface : null;
@@ -399,11 +441,58 @@ export class SessionManager {
       recordedStepCount: this.recordedSteps.length,
       activeMockCount: this.activeMocks.length,
       loadedAppMap: Boolean(this.appMap),
+      ...(this.activeIntent
+        ? {
+            activeIntent: {
+              mode: this.activeIntent.mode,
+              summary: this.activeIntent.summary,
+              targetKeywords: this.activeIntent.targetKeywords,
+            },
+          }
+        : {}),
       ...(this.liveConfig.liveUrl ? { liveUrl: this.liveConfig.liveUrl } : {}),
     };
   }
 
-  async launch(options: LaunchOptions & { urlIncludes?: string; titleIncludes?: string; className?: string }): Promise<{
+  getTransport(): PageTransport | null {
+    return this.transport;
+  }
+
+  getSandboxRoot(): string | undefined {
+    return this.launchedApp?.sandboxRoot;
+  }
+
+  async evalProbePublic<T>(expression: string, awaitPromise = false): Promise<T> {
+    return await this.evalProbe<T>(expression, awaitPromise);
+  }
+
+  async saveSessionSeed(
+    outputPath: string,
+    options: { name?: string; includeSessionStorage?: boolean; includeSandboxSnapshot?: boolean } = {}
+  ): Promise<{ bundle: SessionSeedBundle; savedPath: string }> {
+    return await captureSessionSeed(this, outputPath, options);
+  }
+
+  async loadSessionSeed(
+    seedPath: string,
+    options: { reloadAfter?: boolean; navigateToSavedUrl?: boolean } = {}
+  ): Promise<{
+    bundle: SessionSeedBundle;
+    appliedCookies: number;
+    appliedOrigins: number;
+    reloaded: boolean;
+  }> {
+    return await applySessionSeed(this, seedPath, options);
+  }
+
+  async launch(
+    options: LaunchOptions & {
+      urlIncludes?: string;
+      titleIncludes?: string;
+      className?: string;
+      seedPath?: string;
+    }
+  ): Promise<{
     targetKind: 'tauri' | 'electron' | 'web' | 'native';
     pid: number;
     cdpPort: number;
@@ -447,7 +536,22 @@ export class SessionManager {
       };
     }
 
-    const handle = await launchTarget(options);
+    let effectiveOptions = options;
+    if (options.seedPath) {
+      const seedBundle = await readSessionSeedFile(options.seedPath);
+      if (seedBundle.sandboxSnapshotDir) {
+        effectiveOptions = {
+          ...options,
+          sandbox: {
+            isolateUserDirs: true,
+            ...options.sandbox,
+            seedSnapshotDir: seedBundle.sandboxSnapshotDir,
+          },
+        };
+      }
+    }
+
+    const handle = await launchTarget(effectiveOptions);
     this.launchedApp = handle;
     this.cdpHost = handle.host;
     this.cdpPort = handle.cdpPort;
@@ -462,9 +566,41 @@ export class SessionManager {
             urlIncludes: options.urlIncludes,
           });
 
+    for (const tgt of targets) {
+      this.knownWebTargetIds.add(tgt.id);
+    }
     await this.attachToTarget(targets[0]);
+    if (options.seedPath) {
+      await this.loadSessionSeed(options.seedPath, { reloadAfter: true }).catch(() => null);
+    }
     this.emitSessionStatus();
-    const snap = await this.captureSnapshot({ includeLayoutAudit: true });
+    let snap = await this.captureSnapshot({ includeLayoutAudit: true });
+
+    const isBlankOrEmpty = (raw: RawUiSnapshot): boolean =>
+      raw.url === 'about:blank' ||
+      (raw.stats.totalInteractive === 0 &&
+        raw.stats.totalNodes === 0 &&
+        !(raw.stats.canvasRegions && raw.stats.canvasRegions.length > 0));
+
+    if (isBlankOrEmpty(snap.raw)) {
+      const hydrationDeadline = Date.now() + Math.min(10_000, options.startupTimeoutMs ?? 10_000);
+      while (Date.now() < hydrationDeadline) {
+        await new Promise((r) => setTimeout(r, 200));
+        const hasProbe = await this.transport
+          ?.evaluate<boolean>('Boolean(window.__PUSHME__)', false)
+          .catch(() => false);
+        if (!hasProbe) {
+          this.probeReady = false;
+          await this.ensureProbe().catch(() => null);
+        }
+        const next = await this.captureSnapshot({ includeLayoutAudit: false }).catch(() => null);
+        if (next && !isBlankOrEmpty(next.raw)) {
+          snap = await this.captureSnapshot({ includeLayoutAudit: true });
+          break;
+        }
+      }
+    }
+
     return {
       targetKind: handle.targetKind,
       pid: handle.pid,
@@ -545,6 +681,9 @@ export class SessionManager {
       );
     }
 
+    for (const tgt of targets) {
+      this.knownWebTargetIds.add(tgt.id);
+    }
     await this.attachToTarget(chosen);
     this.emitSessionStatus();
     const snap = await this.captureSnapshot({ includeLayoutAudit: true });
@@ -700,7 +839,10 @@ export class SessionManager {
         this.probeReady = true;
         this.activeTarget = chosen;
       } else if (chosen.id !== this.activeTarget?.id) {
-        await this.attachToTarget(chosen);
+        for (const tgt of targets) {
+      this.knownWebTargetIds.add(tgt.id);
+    }
+    await this.attachToTarget(chosen);
       }
     }
 
@@ -880,6 +1022,9 @@ export class SessionManager {
     this.activeMocks.unshift({ ...rule });
     if (this.isConnected) {
       await this.syncMocksToTransport();
+      if ((rule.command === '*' || rule.command === '**/*') && (rule.fault === 'offline' || rule.fault === 'slow_3g')) {
+        await this.setNetworkProfile(rule.fault).catch(() => {});
+      }
     }
     return { activeCount: this.activeMocks.length };
   }
@@ -892,6 +1037,9 @@ export class SessionManager {
     }
     if (!command) {
       this.activeMocks = [];
+      if (this.isConnected) {
+        await this.setNetworkProfile('online').catch(() => {});
+      }
     } else {
       this.activeMocks = this.activeMocks.filter((m) => m.command !== command);
     }
@@ -903,6 +1051,110 @@ export class SessionManager {
 
   listIpcMocks(): IpcMockRule[] {
     return [...this.activeMocks];
+  }
+
+  async setNetworkProfile(profile: NetworkConditionProfile): Promise<NetworkConditionConfig> {
+    if (this.activeSurfaceKind === 'native' || !this.capabilities.networkMock) {
+      throw new Error(
+        `Network profile emulation is not supported on the active "${this.activeSurfaceKind}" surface.`
+      );
+    }
+    const cfg = NETWORK_PROFILES[profile];
+    const t = this.requireTransport();
+    if (t.setNetworkCondition) {
+      await t.setNetworkCondition(cfg);
+    } else if (profile === 'offline' || profile === 'slow_3g') {
+      await this.mockIpc({
+        command: '*',
+        transport: 'fetch',
+        fault: profile,
+      });
+    } else if (profile === 'online') {
+      this.activeMocks = this.activeMocks.filter(
+        (m) => !(m.command === '*' && (m.fault === 'offline' || m.fault === 'slow_3g'))
+      );
+      await this.syncMocksToTransport();
+    }
+    return cfg;
+  }
+
+  async checkResilienceHealth(
+    options: { loadingStuckThresholdMs?: number; consoleErrorStartIdx?: number } = {}
+  ): Promise<ResilienceHealthReport> {
+    const checkedAt = Date.now();
+    if (this.activeSurfaceKind === 'native' || !this.isConnected) {
+      return {
+        checkedAt,
+        healthy: true,
+        whiteScreen: false,
+        uncaughtErrors: 0,
+        stuckLoading: false,
+        visibleTextLength: 0,
+        interactiveCount: 0,
+        pendingRequests: 0,
+        issues: [],
+      };
+    }
+
+    const thresholdMs = options.loadingStuckThresholdMs ?? 1200;
+    let health = await this.evalProbe<{
+      whiteScreen: boolean;
+      visibleTextLength: number;
+      interactiveCount: number;
+      pendingRequests: number;
+      loadingActive: boolean;
+      loadingIndicators: number;
+    }>('window.__PUSHME__.checkResilienceHealth()', false);
+
+    let stuckLoading = false;
+    if (health.loadingActive && thresholdMs > 0) {
+      await new Promise((r) => setTimeout(r, Math.min(thresholdMs, 5000)));
+      health = await this.evalProbe<typeof health>('window.__PUSHME__.checkResilienceHealth()', false);
+      if (health.loadingActive) {
+        stuckLoading = true;
+      }
+    }
+
+    const logsSlice =
+      options.consoleErrorStartIdx !== undefined
+        ? this.consoleLogs.slice(options.consoleErrorStartIdx)
+        : this.consoleLogs.slice(-30);
+    const uncaughtErrors = logsSlice.filter(
+      (l) => l.level === 'exception' || l.level === 'error'
+    ).length;
+
+    const issues: string[] = [];
+    if (health.whiteScreen) {
+      issues.push(
+        `White screen detected (visibleTextLength=${health.visibleTextLength}, interactiveCount=${health.interactiveCount}).`
+      );
+    }
+    if (stuckLoading) {
+      issues.push(
+        `Infinite/stuck loading detected after ${thresholdMs}ms (loadingIndicators=${health.loadingIndicators}, pendingRequests=${health.pendingRequests}).`
+      );
+    }
+    if (uncaughtErrors > 0) {
+      issues.push(`Uncaught/console error(s) observed (${uncaughtErrors}).`);
+    }
+
+    return {
+      checkedAt,
+      healthy: issues.length === 0,
+      whiteScreen: health.whiteScreen,
+      uncaughtErrors,
+      stuckLoading,
+      visibleTextLength: health.visibleTextLength,
+      interactiveCount: health.interactiveCount,
+      pendingRequests: health.pendingRequests,
+      issues,
+    };
+  }
+
+  async collectPerformanceMetrics(
+    options: { collectGc?: boolean; includeWaterfall?: boolean } = {}
+  ): Promise<PerformanceMetricsSnapshot> {
+    return await collectPerformanceSnapshot(this, options);
   }
 
   async captureSnapshot(
@@ -1074,7 +1326,14 @@ export class SessionManager {
     return info;
   }
 
-  async auditUx(options: { scope?: string; preferTopLayer?: boolean } = {}): Promise<UxAuditReport> {
+  async auditUx(
+    options: {
+      scope?: string;
+      preferTopLayer?: boolean;
+      includeA11yDeep?: boolean;
+      maxTabSteps?: number;
+    } = {}
+  ): Promise<UxAuditReport> {
     const report = await this.activeDriver.auditUx(options);
     if (this.liveListeners.size > 0) {
       this.emitLiveEvent({
@@ -1114,7 +1373,14 @@ export class SessionManager {
     const t = this.requireTransport();
     if (config.reset) {
       if (t.clearViewport) await t.clearViewport();
-      if (t.setEmulatedMedia) await t.setEmulatedMedia({ colorScheme: 'no-preference', reducedMotion: 'no-preference' });
+      if (t.setEmulatedMedia) {
+        await t.setEmulatedMedia({
+          colorScheme: 'no-preference',
+          reducedMotion: 'no-preference',
+          forcedColors: 'none',
+          prefersContrast: 'no-preference',
+        });
+      }
     } else {
       if (config.width && config.height) {
         if (!t.setViewport) {
@@ -1126,10 +1392,12 @@ export class SessionManager {
           deviceScaleFactor: config.deviceScaleFactor ?? 1,
         });
       }
-      if ((config.colorScheme || config.reducedMotion) && t.setEmulatedMedia) {
+      if ((config.colorScheme || config.reducedMotion || config.forcedColors || config.prefersContrast) && t.setEmulatedMedia) {
         await t.setEmulatedMedia({
           colorScheme: config.colorScheme,
           reducedMotion: config.reducedMotion,
+          forcedColors: config.forcedColors,
+          prefersContrast: config.prefersContrast,
         });
       }
     }
@@ -1207,8 +1475,48 @@ export class SessionManager {
             .filter((l) => l.level === 'error' || l.level === 'exception');
 
     const diff = computeSnapshotDiff(prevSnapshot, res.snapshot);
+    if (
+      this.activeSurfaceKind === 'web' &&
+      this.cdpPort &&
+      (req.action === 'click' || req.action === 'dblclick' || req.action === 'click_point')
+    ) {
+      const latestTargets = await listCdpTargets(this.cdpPort, this.cdpHost).catch(() => [] as CdpTarget[]);
+      const newSurfaces: NonNullable<SnapshotDiff['newSurfaces']> = [];
+      for (const tgt of latestTargets) {
+        if (tgt.type === 'page' && !this.knownWebTargetIds.has(tgt.id)) {
+          this.knownWebTargetIds.add(tgt.id);
+          newSurfaces.push({
+            id: tgt.id,
+            kind: 'web',
+            title: tgt.title || tgt.url || 'New Page',
+          });
+        }
+      }
+      if (newSurfaces.length > 0) {
+        diff.newSurfaces = newSurfaces;
+        diff.hasChanges = true;
+      }
+    }
     const diffText = formatSnapshotDiff(diff, res.newIpc, newErrors);
     this.lastSnapshot = res.snapshot;
+
+    let actionWarning = res.warning;
+    if (res.ok && !diff.hasChanges && res.newIpc.length === 0) {
+      const noOpSig = `${prevSnapshot.route}|${prevSnapshot.title}|${req.action}|${
+        req.ref ?? JSON.stringify(req.locator ?? '')
+      }|${req.value ?? ''}|${req.key ?? ''}`;
+      this.recentNoOpSignatures.push(noOpSig);
+      if (this.recentNoOpSignatures.length > 10) {
+        this.recentNoOpSignatures = this.recentNoOpSignatures.slice(-10);
+      }
+      const repeatCount = this.recentNoOpSignatures.filter((s) => s === noOpSig).length;
+      if (repeatCount >= 2) {
+        const noOpWarn = `Redundant no-op detected: "${req.action}" produced no UI or IPC changes ${repeatCount} times consecutively. Stop or adjust target.`;
+        actionWarning = actionWarning ? `${actionWarning} | ${noOpWarn}` : noOpWarn;
+      }
+    } else if (diff.hasChanges || res.newIpc.length > 0) {
+      this.recentNoOpSignatures = [];
+    }
 
     if (this.liveListeners.size > 0) {
       const actionMeta = this.lastActionMeta;
@@ -1225,7 +1533,7 @@ export class SessionManager {
         ref: targetRef,
         target: res.target,
         ok: res.ok,
-        warning: res.warning,
+        warning: actionWarning,
         error: res.error,
         bbox: postEl?.bbox ?? actionMeta?.bbox,
         center:
@@ -1266,6 +1574,14 @@ export class SessionManager {
         targetLocator: req.targetLocator,
         offsetX: req.offsetX,
         offsetY: req.offsetY,
+        ...(req.url !== undefined ? { url: req.url } : {}),
+        ...(req.files !== undefined ? { files: req.files } : {}),
+        ...(req.x !== undefined ? { x: req.x } : {}),
+        ...(req.y !== undefined ? { y: req.y } : {}),
+        ...(req.toX !== undefined ? { toX: req.toX } : {}),
+        ...(req.toY !== undefined ? { toY: req.toY } : {}),
+        ...(req.button !== undefined ? { button: req.button } : {}),
+        ...(req.clickCount !== undefined ? { clickCount: req.clickCount } : {}),
         value: req.value,
         text: req.text,
         key: req.key,
@@ -1280,7 +1596,7 @@ export class SessionManager {
       ok: res.ok,
       action: req.action,
       target: res.target,
-      warning: res.warning,
+      warning: actionWarning,
       error: res.error,
       diff,
       diffText,
@@ -1306,6 +1622,13 @@ export class SessionManager {
       req.action !== 'press_key' &&
       req.action !== 'scroll_until_visible' &&
       req.action !== 'editor_set' &&
+      req.action !== 'navigate' &&
+      req.action !== 'go_back' &&
+      req.action !== 'go_forward' &&
+      req.action !== 'reload' &&
+      req.action !== 'click_point' &&
+      req.action !== 'drag_point' &&
+      req.action !== 'upload_file' &&
       !(req.action === 'scroll' && !req.ref && !enrichedLocator);
 
     if (needsTarget && !req.ref && !enrichedLocator) {
@@ -1318,8 +1641,10 @@ export class SessionManager {
       )})`,
       false
     );
-    const beforeIpcId = prep.lastIpcId;
+    let beforeIpcId = prep.lastIpcId;
     resolvedInfo = prep.target;
+    let customTargetDesc: string | undefined;
+    let activeTransport = t;
 
     if (needsTarget) {
       if (!resolvedInfo || !resolvedInfo.found || !resolvedInfo.center) {
@@ -1589,10 +1914,104 @@ export class SessionManager {
         }
         break;
       }
+      case 'navigate':
+      case 'go_back':
+      case 'go_forward':
+      case 'reload': {
+        if (req.action === 'navigate') {
+          if (!req.url) throw new Error('Action "navigate" requires "url".');
+          customTargetDesc = req.url;
+          if (t.navigate) {
+            await t.navigate(req.url);
+          } else {
+            await t.evaluate(`window.location.href = ${JSON.stringify(req.url)}`, false);
+          }
+        } else if (req.action === 'go_back') {
+          customTargetDesc = 'history.back';
+          if (t.goBack) await t.goBack();
+          else await t.evaluate('window.history.back()', false);
+        } else if (req.action === 'go_forward') {
+          customTargetDesc = 'history.forward';
+          if (t.goForward) await t.goForward();
+          else await t.evaluate('window.history.forward()', false);
+        } else {
+          customTargetDesc = 'reload';
+          if (t.reload) await t.reload();
+          else await t.evaluate('window.location.reload()', false);
+        }
+
+        const navDeadline = Date.now() + 5000;
+        await new Promise((r) => setTimeout(r, 80));
+        while (Date.now() < navDeadline) {
+          const ready = await t.evaluate<string>('document.readyState', false).catch(() => 'loading');
+          if (ready === 'complete' || ready === 'interactive') break;
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        const probeStillAlive = await t
+          .evaluate<boolean>('Boolean(window.__PUSHME__)', false)
+          .catch(() => false);
+        if (!probeStillAlive) {
+          this.probeReady = false;
+          activeTransport = await this.ensureProbe();
+          beforeIpcId = 0;
+        }
+        break;
+      }
+      case 'upload_file': {
+        if (!req.files || req.files.length === 0) {
+          throw new Error('Action "upload_file" requires a non-empty "files" array.');
+        }
+        if (!t.setFileInputFiles || !t.evaluateObjectId) {
+          throw new Error(`File upload via DOM.setFileInputFiles is not supported on transport "${t.kind}".`);
+        }
+        const absFiles = req.files.map((f) => path.resolve(f));
+        const targetPayload =
+          req.ref || enrichedLocator ? { ref: req.ref, locator: enrichedLocator } : null;
+        const objectId = await t.evaluateObjectId(
+          `window.__PUSHME__.resolveElementDomNode(${JSON.stringify(targetPayload)})`
+        );
+        if (!objectId) {
+          const snap = await this.webDriver.snapshot({ includeLayoutAudit: false });
+          return {
+            ok: false,
+            error: `File input element not found (${req.ref ?? JSON.stringify(req.locator ?? 'input[type="file"]')}).`,
+            newIpc: [],
+            snapshot: snap,
+          };
+        }
+        await t.setFileInputFiles({ objectId }, absFiles);
+        customTargetDesc = `upload(${absFiles.map((f) => path.basename(f)).join(', ')})`;
+        break;
+      }
+      case 'click_point': {
+        if (typeof req.x !== 'number' || typeof req.y !== 'number') {
+          throw new Error('Action "click_point" requires numeric "x" and "y".');
+        }
+        await t.dispatchMouseClick(req.x, req.y, {
+          button: req.button ?? 'left',
+          clickCount: req.clickCount ?? 1,
+        });
+        customTargetDesc = `point(${req.x},${req.y})`;
+        break;
+      }
+      case 'drag_point': {
+        if (
+          typeof req.x !== 'number' ||
+          typeof req.y !== 'number' ||
+          typeof req.toX !== 'number' ||
+          typeof req.toY !== 'number'
+        ) {
+          throw new Error('Action "drag_point" requires numeric "x", "y", "toX", and "toY".');
+        }
+        await t.dispatchDragAndDrop(req.x, req.y, req.toX, req.toY, 8);
+        customTargetDesc = `drag(${req.x},${req.y}->${req.toX},${req.toY})`;
+        break;
+      }
     }
 
     const settleMs = req.settleMs ?? 150;
     const quietMs = req.quietMs ?? 35;
+    void activeTransport;
     const post = await this.evalProbe<{ snapshot: RawUiSnapshot; newIpc: IpcTraceEntry[] }>(
       `window.__PUSHME__.postActionCapture(${JSON.stringify({
         settleMs,
@@ -1607,9 +2026,11 @@ export class SessionManager {
     const nextSnapshot = post.snapshot;
     const newIpc = post.newIpc;
 
-    const targetDesc = resolvedInfo
-      ? `${resolvedInfo.role ?? resolvedInfo.tag ?? 'element'}${resolvedInfo.name ? ` "${resolvedInfo.name}"` : ''}`
-      : undefined;
+    const targetDesc =
+      customTargetDesc ??
+      (resolvedInfo
+        ? `${resolvedInfo.role ?? resolvedInfo.tag ?? 'element'}${resolvedInfo.name ? ` "${resolvedInfo.name}"` : ''}`
+        : undefined);
 
     return {
       ok: true,
@@ -1703,15 +2124,22 @@ export class SessionManager {
   }
 
   async close(terminateApp = true): Promise<void> {
+    if (this.transport?.connected && this.transport.setNetworkCondition) {
+      await this.transport.setNetworkCondition(NETWORK_PROFILES.online).catch(() => {});
+    }
     await this.disconnectTransportOnly();
     if (this.nativeDriver) {
       await this.nativeDriver.close().catch(() => {});
       this.nativeDriver = null;
     }
     this.activeSurfaceKind = 'web';
+    this.activeMocks = [];
     this.consoleLogs = [];
     this.lastSnapshot = null;
     this.cdpPort = null;
+    this.activeIntent = null;
+    this.recentNoOpSignatures = [];
+    this.knownWebTargetIds.clear();
 
     if (terminateApp && this.launchedApp) {
       const app = this.launchedApp;

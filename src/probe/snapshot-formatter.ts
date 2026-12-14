@@ -113,6 +113,9 @@ export function formatSemanticSnapshot(
       snap.activeElementRef ? ` | focused: ${snap.activeElementRef}` : ''
     }${snap.activeTopLayer ? ` | topLayer: ${snap.activeTopLayer.role}${snap.activeTopLayer.name ? ` ${quote(snap.activeTopLayer.name)}` : ''}` : ''}`
   );
+  if (snap.stats.coordinateFallbackHint) {
+    lines.push(`coordinate_hint: ${snap.stats.coordinateFallbackHint}`);
+  }
 
   lines.push('tree:');
   if (snap.tree.length === 0) {
@@ -310,8 +313,15 @@ export function formatSnapshotDiff(
 ): string {
   const lines: string[] = [];
 
-  if (!diff.hasChanges && newIpc.length === 0 && newErrors.length === 0) {
+  const hasNewSurfaces = Boolean(diff.newSurfaces && diff.newSurfaces.length > 0);
+  if (!diff.hasChanges && !hasNewSurfaces && newIpc.length === 0 && newErrors.length === 0) {
     return 'diff: (no observable UI, IPC, or error changes)';
+  }
+
+  if (diff.newSurfaces && diff.newSurfaces.length > 0) {
+    lines.push(
+      `+ surfaces: ${diff.newSurfaces.map((s) => `[${s.kind}] ${s.id} ${quote(s.title)}`).join(', ')}`
+    );
   }
 
   if (diff.routeChanged) {
@@ -522,6 +532,20 @@ export function formatUxAuditReport(report: UxAuditReport): string {
     }
     if (report.typography.headingIssues.length > 0) {
       lines.push(`- **Heading Warnings**: ${report.typography.headingIssues.join('; ')}`);
+    }
+  }
+
+  if (report.a11y) {
+    const a = report.a11y;
+    lines.push('\n### WCAG 2.2 AA Accessibility');
+    lines.push(
+      `- **WCAG 2.2 AA Gate**: ${a.wcag22AaPassed ? 'PASS' : 'FAIL'} | Tab stops visited=${a.tabOrderCount} | focusTrap=${a.focusTrapDetected} | missingFocusIndicator=${a.missingFocusIndicatorCount} | keyboardUnreachable=${a.keyboardUnreachableCount} | reducedMotionViolations=${a.reducedMotionViolations} | highContrastViolations=${a.highContrastViolations}`
+    );
+    if (a.tabOrderSample.length > 0) {
+      lines.push(`- **Tab Order Sample**: ${a.tabOrderSample.slice(0, 12).join(' -> ')}`);
+    }
+    if (a.focusTrapDetected && a.focusTrapElements.length > 0) {
+      lines.push(`- **Focus Trap Targets**: ${a.focusTrapElements.join(', ')}`);
     }
   }
 

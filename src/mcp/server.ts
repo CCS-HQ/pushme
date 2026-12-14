@@ -2,8 +2,18 @@ import fs from 'node:fs/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { exploreApp } from '../ai/explorer.js';
+import { analyzeTestIntent, formatIntentPlanMarkdown } from '../ai/intent-analyzer.js';
 import { analyzeProject } from '../analyzer/index.js';
-import { exportFlowToFile, parseFlowYaml, replayFlow } from '../flow/flow-engine.js';
+import {
+  exportFlowToFile,
+  parseFlowYaml,
+  recordedStepsToFlow,
+  replayFlow,
+} from '../flow/flow-engine.js';
+import {
+  exportFlowToPlaywright,
+  exportFlowToPlaywrightFile,
+} from '../flow/playwright-exporter.js';
 import { actOsControl, inspectOsWindow, listOsWindows } from '../os/windows-uia.js';
 import {
   actMacosControl,
@@ -50,13 +60,16 @@ export const PUSHME_MCP_INSTRUCTIONS = [
   '   - Web: app_launch({ targetKind: "web", url: "http://localhost:3000" })',
   '   - Electron: app_launch({ targetKind: "electron", cwd: "<repo>", command: "npx electron ." })',
   '   - Native window: app_connect({ targetKind: "native", titleIncludes: "<title>" })',
-  '5. Live Viewer & Replay: enabled by default at http://127.0.0.1:19888 (check app_status.liveUrl) with a Tested Pages coverage panel. Avoid ui_screenshot unless visually verifying pixels.',
+  '5. Live Viewer & Replay: enabled by default at http://127.0.0.1:19888 (check app_status.liveUrl) with a Tested Pages coverage panel. Stay strictly zero-screenshot by default (avoid ui_screenshot unless explicitly requested).',
   '',
-  'DEEP COVERAGE & REPORTING RULE (fast launch != shallow test):',
-  '1. After launching & dismissing any onboarding modal, run app_explore({ maxViews: 25, maxDepth: 2 }) to traverse top-level groups, sub-navs, tabs, and safe dialogs.',
-  '2. Check "Unvisited / Remaining Candidates" returned by app_explore; manually visit any remaining core functional modules, Level-2 sub-pages/tabs, and execute at least 1-2 sandbox-safe form/toggle round-trips (fill -> submit -> verify -> cleanup, not just cancel).',
-  '3. Run ui_ux_audit on 3-4 distinct core pages (plus settings) and ui_diagnostics before app_close({ terminateApp: true }).',
-  '4. Final test report MUST include a Markdown Page Coverage Matrix (Page Path | Depth | Verified Flows | UX Score | Issues), list unvisited nav entries, and share the Live Viewer Tested Pages URL.',
+  'INTENT-FIRST & ZERO-REDUNDANCY RULE (never execute unnecessary test steps):',
+  '1. Right after launch (and dismissing any blocking onboarding modal), call intent_plan({ intent, changedFiles?, includeCurrentSnapshot: true }) to classify scope (targeted_action / feature_verify / change_impact / ux_audit / full_smoke), identify matched @eN targets, and enforce early-stop rules.',
+  '2. For targeted_action (Computer Use tasks): act directly via ui_act (supports navigate, go_back, go_forward, reload, upload_file, shortcuts, and zero-screenshot coordinate fallback click_point / drag_point when coordinate_hint reports <canvas> or unexposed custom widgets), confirm the action diff, and stop immediately — skip app_explore and unrequested ui_ux_audit.',
+  '3. For feature_verify / change_impact: verify only the matched module(s) and stop as soon as required assertions and ui_diagnostics pass; skip unrelated sidebar sections.',
+  '',
+  'DYNAMIC DRILL-DOWN & DEEP COVERAGE RULE (for full_smoke / ux_audit / multi-level exploration):',
+  '1. Never hardcode a fixed depth (e.g. maxDepth: 2). Call app_explore({ intent, depthMode: "auto", maxDepthBudget: 8 }) or mode: "frontier_only" so AI & semantic page analysis dynamically decides drill depth, clusters isomorphic list items, and prunes irrelevant branches.',
+  '2. Only run multi-view ui_ux_audit and generate the full Markdown Page Coverage Matrix (Page Path | Depth | Verified Flows | UX Score | Issues) when the intent is ux_audit or full_smoke; for focused intents, report verified results + any pruned branches concisely before app_close({ terminateApp: true }).',
 ].join('\n');
 
 export function createPushmeMcpServer(session = new SessionManager()): {
@@ -148,6 +161,10 @@ export function createPushmeMcpServer(session = new SessionManager()): {
           .default(true)
           .describe('Use an isolated temporary browser/WebView2 user data folder'),
         userDataDir: z.string().optional().describe('Custom user data folder path'),
+        seedPath: z
+          .string()
+          .optional()
+          .describe('Optional Auth/Session Seed JSON path to pre-restore cookies, storage, and sandbox snapshot on launch'),
         urlIncludes: z.string().optional().describe('Only attach to a window whose URL includes this substring'),
         titleIncludes: z.string().optional().describe('Only attach to a native/web window whose title includes this substring'),
         className: z.string().optional().describe('Native window class name filter (for targetKind=native)'),
@@ -444,7 +461,7 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     'ui_act',
     {
       description:
-        'Perform a real trusted user action (including drag_and_drop for @dnd-kit, scroll_until_visible for virtualized lists, and editor_set for CodeMirror/Monaco). Automatically returns incremental UI Diff + Tauri IPC traces + errors.',
+        'Perform a real trusted user action (including navigate/go_back/go_forward/reload, upload_file, drag_and_drop for @dnd-kit, scroll_until_visible, editor_set, and click_point/drag_point coordinate fallback for <canvas> or unexposed widgets). Automatically returns incremental UI Diff + IPC/HTTP traces + errors.',
       inputSchema: {
         action: z.enum([
           'click',
@@ -463,6 +480,13 @@ export function createPushmeMcpServer(session = new SessionManager()): {
           'drag_and_drop',
           'scroll_until_visible',
           'editor_set',
+          'navigate',
+          'go_back',
+          'go_forward',
+          'reload',
+          'upload_file',
+          'click_point',
+          'drag_point',
         ]),
         ref: z.string().optional().describe('Short element ref from ui_snapshot, e.g. "@e5"'),
         locator: locatorSchema.optional(),
@@ -470,6 +494,14 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         targetLocator: locatorSchema.optional().describe('Destination locator for drag_and_drop or scroll_until_visible'),
         offsetX: z.number().optional().describe('Horizontal drag offset in px when targetRef is omitted'),
         offsetY: z.number().optional().describe('Vertical drag offset in px when targetRef is omitted'),
+        url: z.string().optional().describe('Target URL for navigate action'),
+        files: z.array(z.string()).optional().describe('Local file path(s) for upload_file action'),
+        x: z.number().optional().describe('X coordinate (viewport px for Web, window-relative px for Native) for click_point/drag_point'),
+        y: z.number().optional().describe('Y coordinate (viewport px for Web, window-relative px for Native) for click_point/drag_point'),
+        toX: z.number().optional().describe('Destination X coordinate for drag_point'),
+        toY: z.number().optional().describe('Destination Y coordinate for drag_point'),
+        button: z.enum(['left', 'right', 'middle']).optional().describe('Mouse button for click_point'),
+        clickCount: z.number().int().min(1).max(3).optional().describe('Click count (1=single, 2=double) for click_point'),
         value: z.string().optional().describe('Text for fill/type/editor_set, or option for select_option'),
         text: z.string().optional().describe('Visible text target for scroll_until_visible'),
         key: z.string().optional().describe('Key name for press_key, e.g. "Enter", "Escape", "Tab"'),
@@ -570,10 +602,20 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     'ui_diagnostics',
     {
       description:
-        'Inspect Tauri invoke() IPC call traces (command, mocked flag, latency, errors), WebView console errors/logs, layout issues, and process logs.',
+        'Inspect Tauri/Electron IPC & HTTP call traces, WebView console errors/logs, layout issues, process logs, and optional Core Web Vitals / JS heap / DOM / resilience health.',
       inputSchema: {
         includeAllConsoleLogs: z.boolean().optional().default(false),
         limit: z.number().int().min(5).max(150).optional().default(40),
+        includePerformance: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe('Collect Core Web Vitals (LCP/CLS/INP), Long Tasks, JS Heap, DOM nodes, and IPC p50/p95 waterfall'),
+        includeResilience: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe('Run white-screen, uncaught error, and stuck-loading resilience health probe'),
       },
     },
     async (args) => {
@@ -617,6 +659,26 @@ export function createPushmeMcpServer(session = new SessionManager()): {
           }
         }
 
+        if (args.includePerformance) {
+          const perf = await session.collectPerformanceMetrics({ collectGc: false });
+          const perfLines: string[] = [
+            `- LCP: ${perf.lcpMs !== undefined ? `${perf.lcpMs}ms` : 'n/a'} | CLS: ${perf.cls ?? 0} | INP: ${perf.inpMs !== undefined ? `${perf.inpMs}ms` : 'n/a'}`,
+            `- Long Tasks: ${perf.longTaskCount} (max=${perf.maxLongTaskMs}ms, TBT=${perf.totalBlockingTimeMs}ms)`,
+            `- Memory & DOM: JSHeap=${perf.jsHeapUsedMb !== undefined ? `${perf.jsHeapUsedMb}MB` : 'n/a'} | DOMNodes=${perf.domNodes ?? 'n/a'} | Listeners=${perf.jsEventListeners ?? 'n/a'}`,
+            `- IPC Latency: p50=${perf.ipcLatencyP50Ms !== undefined ? `${perf.ipcLatencyP50Ms}ms` : 'n/a'} | p95=${perf.ipcLatencyP95Ms !== undefined ? `${perf.ipcLatencyP95Ms}ms` : 'n/a'}`,
+          ];
+          sections.push(`\n## Performance & Memory\n${perfLines.join('\n')}`);
+        }
+
+        if (args.includeResilience) {
+          const res = await session.checkResilienceHealth();
+          sections.push(
+            `\n## Resilience Health: ${res.healthy ? 'HEALTHY' : 'UNHEALTHY'}\n- whiteScreen=${res.whiteScreen} | stuckLoading=${res.stuckLoading} | uncaughtErrors=${res.uncaughtErrors} | visibleTextLen=${res.visibleTextLength} | interactive=${res.interactiveCount}${
+              res.issues.length > 0 ? `\n- Issues: ${res.issues.join('; ')}` : ''
+            }`
+          );
+        }
+
         if (diag.processLogs && (diag.processLogs.stderr.length > 0 || diag.processLogs.stdout.length > 0)) {
           sections.push(`\n## App Process Output (tail)`);
           if (diag.processLogs.stderr.length > 0) {
@@ -634,16 +696,18 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     }
   );
 
-  // 14. ipc_mock (Zero-intrusive Tauri / Electron IPC & Web fetch/XHR Mock)
+  // 14. ipc_mock (Zero-intrusive Tauri / Electron IPC & Web fetch/XHR Mock + Chaos Fault Injection)
   server.registerTool(
     'ipc_mock',
     {
       description:
-        'Zero-intrusively mock any Tauri invoke(), Electron ipcRenderer.invoke(), or Web fetch/XHR endpoint (supports exact paths, "METHOD /path", and * wildcards) without editing target source code.',
+        'Zero-intrusively mock or inject chaos faults (offline, slow_3g, http_500, timeout, empty_list, large_list, malformed_json, or CDP networkProfile) on Tauri invoke(), Electron ipcRenderer.invoke(), or Web fetch/XHR endpoints.',
       inputSchema: {
         command: z
           .string()
-          .describe('IPC command/channel or HTTP endpoint pattern, e.g. "get_providers", "GET /api/tasks", or "/api/projects/*"'),
+          .optional()
+          .default('*')
+          .describe('IPC command/channel or HTTP endpoint pattern, e.g. "get_providers", "GET /api/tasks", or "*"'),
         transport: z
           .enum(['auto', 'tauri', 'electron', 'fetch'])
           .optional()
@@ -657,14 +721,52 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         delayMs: z.number().int().min(0).max(30000).optional().describe('Artificial latency in ms'),
         once: z.boolean().optional().default(false).describe('Remove mock rule after one invocation'),
         matchArgs: z.record(z.string(), z.unknown()).optional().describe('Optional subset of invoke/body args to match'),
+        fault: z
+          .enum(['offline', 'slow_3g', 'http_500', 'timeout', 'empty_list', 'large_list', 'malformed_json'])
+          .optional()
+          .describe('Preset chaos fault injection mode'),
+        listSize: z.number().int().min(1).max(5000).optional().describe('Synthetic array length when fault="large_list" (default 500)'),
+        timeoutMs: z.number().int().min(100).max(60000).optional().describe('Delay before abort/timeout when fault="timeout"'),
+        failureRate: z.number().min(0).max(1).optional().describe('Probabilistic fault rate 0..1 (default 1)'),
+        networkProfile: z
+          .enum(['online', 'offline', 'slow_3g', 'fast_3g'])
+          .optional()
+          .describe('Apply browser-level CDP network emulation profile'),
+        checkResilienceAfterMs: z
+          .number()
+          .int()
+          .min(0)
+          .max(10000)
+          .optional()
+          .describe('Optional wait then run white-screen / uncaught-error / stuck-loading resilience check'),
       },
     },
     async (args) => {
       try {
-        const res = await session.mockIpc(args);
-        return okText(
-          `Mocked ${args.transport} "${args.command}" (${args.error ? `error=${JSON.stringify(args.error)}` : 'ok'}, once=${args.once}). Active mocks: ${res.activeCount}`
-        );
+        const summaryParts: string[] = [];
+        if (args.networkProfile) {
+          await session.setNetworkProfile(args.networkProfile);
+          summaryParts.push(`networkProfile=${args.networkProfile}`);
+        }
+        if (args.command !== '*' || args.fault || args.response !== undefined || args.error || args.delayMs !== undefined || args.statusCode !== undefined || !args.networkProfile) {
+          const { networkProfile: _np, checkResilienceAfterMs: _cr, ...rule } = args;
+          const res = await session.mockIpc(rule);
+          summaryParts.push(
+            `Mocked ${args.transport} "${args.command}" (${
+              args.fault ? `fault=${args.fault}` : args.error ? `error=${JSON.stringify(args.error)}` : 'ok'
+            }, once=${args.once}). Active mocks: ${res.activeCount}`
+          );
+        }
+        if (args.checkResilienceAfterMs !== undefined) {
+          if (args.checkResilienceAfterMs > 0) {
+            await new Promise((r) => setTimeout(r, args.checkResilienceAfterMs));
+          }
+          const health = await session.checkResilienceHealth();
+          summaryParts.push(
+            `Resilience: ${health.healthy ? 'HEALTHY' : `UNHEALTHY (${health.issues.join('; ')})`}`
+          );
+        }
+        return okText(summaryParts.join(' | '));
       } catch (err) {
         return errText(err);
       }
@@ -727,23 +829,101 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     }
   );
 
-  // 17. app_explore (Autonomous Multi-Level Project Explorer)
+  // 16b. intent_plan (Intent Analysis & Anti-Redundancy Planner)
+  server.registerTool(
+    'intent_plan',
+    {
+      description:
+        'Analyze a natural-language test or Computer Use intent (plus optional changedFiles and current UI snapshot) to classify scope, identify relevant @eN targets, define early-stop rules, and avoid redundant exploration or actions.',
+      inputSchema: {
+        intent: z.string().min(1).describe('User test goal or Computer Use task description'),
+        changedFiles: z
+          .array(z.string())
+          .optional()
+          .describe('Optional list of recently changed source file paths for change-impact scoping'),
+        projectRoot: z
+          .string()
+          .optional()
+          .describe('Optional project root to load AppMap routes & i18n aliases'),
+        includeCurrentSnapshot: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe('Score visible @eN elements on the currently connected surface against the intent'),
+        activate: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe('Save the analyzed IntentProfile onto the active session for downstream tools'),
+      },
+    },
+    async (args) => {
+      try {
+        if (args.projectRoot && !session.loadedAppMap) {
+          await session.analyzeAndLoadContext(args.projectRoot);
+        }
+        const snap =
+          args.includeCurrentSnapshot && session.isConnected
+            ? await session.captureSnapshot({ includeLayoutAudit: false }).catch(() => null)
+            : null;
+        const plan = await analyzeTestIntent({
+          intent: args.intent,
+          changedFiles: args.changedFiles,
+          appMap: session.loadedAppMap,
+          snapshot: snap?.raw ?? null,
+        });
+        if (args.activate) {
+          session.setActiveIntent(plan.profile);
+        }
+        return okText(formatIntentPlanMarkdown(plan));
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 17. app_explore (AI-Driven Dynamic Multi-Level Project Explorer)
   server.registerTool(
     'app_explore',
     {
       description:
-        'Autonomously explore the connected Web, Electron, or Tauri app across multiple levels (balanced top-level groups, dynamic sub-navigation, in-page tabs, and safe dialogs): filters nav noise, deduplicates views, checks layout/errors, reports unvisited candidates, and synthesizes a smoke YAML.',
+        'Autonomously explore the connected Web, Electron, or Tauri app with AI/semantic-driven dynamic drill-down depth (balanced top-level groups, dynamic sub-navigation, tabs, disclosures, popups, detail links, and safe dialogs): clusters isomorphic list items, prunes irrelevant branches by intent, stops early when goals are satisfied, and synthesizes a smoke YAML.',
       inputSchema: {
         projectRoot: z.string().optional().describe('Optional source root for i18n + command context'),
-        maxViews: z.number().int().min(1).max(60).optional().default(20),
+        intent: z
+          .string()
+          .optional()
+          .describe('Optional test intent to prune unrelated branches and enable early-stop'),
+        changedFiles: z
+          .array(z.string())
+          .optional()
+          .describe('Optional changed file paths for change-impact scoped exploration'),
+        depthMode: z
+          .enum(['auto', 'fixed'])
+          .optional()
+          .default('auto')
+          .describe('Dynamic AI/semantic drill-down ("auto", default) or fixed maxDepth ("fixed")'),
+        maxDepthBudget: z
+          .number()
+          .int()
+          .min(1)
+          .max(12)
+          .optional()
+          .default(8)
+          .describe('Safety depth ceiling in auto mode (default: 8)'),
+        maxViews: z.number().int().min(1).max(80).optional().default(20),
         maxDepth: z
           .number()
           .int()
           .min(1)
-          .max(3)
+          .max(12)
           .optional()
-          .default(2)
-          .describe('Traversal depth: 1=top-level only, 2=top + sub-nav/tabs/dialogs (default), 3=deeper'),
+          .describe('Legacy explicit fixed depth override (when provided, caps depth at maxDepth)'),
+        mode: z
+          .enum(['autonomous', 'frontier_only'])
+          .optional()
+          .default('autonomous')
+          .describe('"autonomous" clicks and explores dynamically; "frontier_only" returns ranked candidates without clicking'),
         settleMs: z.number().int().min(100).max(5000).optional().default(700),
         allowDestructive: z.boolean().optional().default(false),
         includeDialogs: z
@@ -774,8 +954,12 @@ export function createPushmeMcpServer(session = new SessionManager()): {
           ? `Explored ${cov.visitedViews} unique view(s) (depth<=${cov.maxDepthReached}, nav coverage=${cov.visitedNavCount}/${cov.discoveredNavCount}, errors=${cov.totalErrors}) in ${rep.durationMs}ms:`
           : `Explored ${rep.discoveredViews.length} view(s) in ${rep.durationMs}ms:`;
 
+        const metaLines: string[] = [];
+        if (rep.intentSummary) metaLines.push(`Intent: ${rep.intentSummary}`);
+        if (rep.stopReason) metaLines.push(`Stop Reason: ${rep.stopReason}`);
+
         const viewLines = rep.discoveredViews.map((v) => {
-          const indent = '  '.repeat(Math.min(3, v.depth ?? 0));
+          const indent = '  '.repeat(Math.min(4, v.depth ?? 0));
           const display = v.path || v.name;
           const extras = [
             `${v.interactiveCount} interactive`,
@@ -786,6 +970,32 @@ export function createPushmeMcpServer(session = new SessionManager()): {
           ].join(', ');
           return `${indent}- **${display}** (${extras})`;
         });
+
+        const frontierLines: string[] = [];
+        if (rep.frontier && rep.frontier.length > 0) {
+          frontierLines.push('', `### Drill Frontier (${rep.frontier.length})`);
+          for (const f of rep.frontier) {
+            frontierLines.push(
+              `- \`${f.ref}\` [${f.kind}] ${f.role} "${f.name}" (intentScore=${f.intentScore}${
+                f.clusterSize ? `, cluster=${f.clusterSize}` : ''
+              }) — ${f.rationale}`
+            );
+          }
+        }
+
+        const prunedLines: string[] = [];
+        if (rep.prunedByIntent && rep.prunedByIntent.length > 0) {
+          const sample = rep.prunedByIntent
+            .slice(0, 10)
+            .map((p) => (p.parentView ? `${p.parentView} > ${p.name}` : p.name))
+            .join(', ');
+          prunedLines.push(
+            '',
+            `### Pruned by Intent (${rep.prunedByIntent.length}): ${sample}${
+              rep.prunedByIntent.length > 10 ? ' …' : ''
+            }`
+          );
+        }
 
         const unvisitedLines: string[] = [];
         if (rep.unvisitedCandidates && rep.unvisitedCandidates.length > 0) {
@@ -798,7 +1008,10 @@ export function createPushmeMcpServer(session = new SessionManager()): {
 
         const lines = [
           header,
+          ...metaLines,
           ...viewLines,
+          ...frontierLines,
+          ...prunedLines,
           ...unvisitedLines,
           '',
           '### Generated Smoke Workflow (YAML)',
@@ -818,11 +1031,18 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     'flow_export',
     {
       description:
-        'Export the semantic user actions performed in the current session into a reusable YAML test workflow.',
+        'Export the semantic user actions performed in the current session into a reusable YAML workflow or standard Playwright TypeScript (.spec.ts) test.',
       inputSchema: {
         name: z.string(),
         description: z.string().optional(),
         outputPath: z.string().optional(),
+        format: z
+          .enum(['yaml', 'playwright'])
+          .optional()
+          .default('yaml')
+          .describe('Export format: "yaml" (default) or "playwright" (.spec.ts)'),
+        baseUrl: z.string().optional().describe('Optional baseUrl for Playwright page.goto()'),
+        seedPath: z.string().optional().describe('Optional Auth/Session Seed path for Playwright storageState'),
         clearAfterExport: z.boolean().optional().default(false),
       },
     },
@@ -831,6 +1051,34 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         const steps = session.getRecordedSteps();
         if (steps.length === 0) {
           return errText('No recorded steps yet. Perform actions with ui_act first.');
+        }
+        if (args.format === 'playwright') {
+          const flow = recordedStepsToFlow(steps, {
+            name: args.name,
+            description: args.description,
+          });
+          let savedPath: string | undefined;
+          let code: string;
+          if (args.outputPath) {
+            const out = await exportFlowToPlaywrightFile(flow, args.outputPath, {
+              baseUrl: args.baseUrl,
+              seedPath: args.seedPath,
+            });
+            code = out.code;
+            savedPath = out.savedPath;
+          } else {
+            code = exportFlowToPlaywright(flow, {
+              baseUrl: args.baseUrl,
+              seedPath: args.seedPath,
+            });
+          }
+          if (args.clearAfterExport) {
+            session.clearRecordedSteps();
+          }
+          const header = savedPath
+            ? `Exported ${steps.length} step(s) as Playwright TypeScript to ${savedPath}:\n\n`
+            : `Exported ${steps.length} step(s) as Playwright TypeScript:\n\n`;
+          return okText(header + '```typescript\n' + code + '```');
         }
         const res = await exportFlowToFile(steps, {
           name: args.name,
@@ -850,18 +1098,24 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     }
   );
 
-  // 19. flow_replay (Proactive Auto-Healing enabled by default)
+  // 19. flow_replay (Proactive Auto-Healing + Heal-as-Diff Review Policy)
   server.registerTool(
     'flow_replay',
     {
       description:
-        'Replay a YAML workflow (supports deterministic locators, natural-language goal steps, mock_ipc steps, and ${VAR} interpolation). Proactively auto-heals broken locators using i18n/semantic matching and optional LLM without requiring any extra flag.',
+        'Replay a YAML workflow (supports deterministic locators, natural-language goal steps, mock_ipc/fault_inject, save_seed/load_seed, and ${VAR} interpolation) with Heal-as-Diff risk classification.',
       inputSchema: {
         filePath: z.string().optional().describe('Path to a YAML workflow file'),
         yaml: z.string().optional().describe('Inline YAML workflow content (alternative to filePath)'),
         variables: z.record(z.string(), z.string()).optional(),
         reportHtmlPath: z.string().optional(),
         stopOnFailure: z.boolean().optional().default(true),
+        healPolicy: z
+          .enum(['auto', 'safe_only', 'review_all'])
+          .optional()
+          .default('auto')
+          .describe('Heal-as-Diff policy: "auto" (apply & emit diff), "safe_only" (block high-risk heals), or "review_all" (block all heals for human review)'),
+        seedPath: z.string().optional().describe('Optional Auth/Session Seed JSON to restore before step 1'),
       },
     },
     async (args) => {
@@ -876,6 +1130,8 @@ export function createPushmeMcpServer(session = new SessionManager()): {
           variables: args.variables,
           captureStepSnapshots: Boolean(args.reportHtmlPath),
           sourceFilePath: args.filePath,
+          healPolicy: args.healPolicy,
+          seedPath: args.seedPath,
         });
 
         let savedHtml: string | undefined;
@@ -884,7 +1140,7 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         }
 
         const lines: string[] = [
-          `Flow "${report.flowName}": ${report.passed ? 'PASSED' : 'FAILED'} (${report.completedSteps}/${report.totalSteps} steps, healed=${report.healedStepsCount}, ${report.durationMs}ms)`,
+          `Flow "${report.flowName}": ${report.passed ? 'PASSED' : 'FAILED'} (${report.completedSteps}/${report.totalSteps} steps, healed=${report.healedStepsCount}, highRiskHeals=${report.highRiskHealsCount}, ${report.durationMs}ms)`,
           ...(report.healedYamlPath ? [`Auto-healed YAML saved: ${report.healedYamlPath}`] : []),
           ...(report.lockedYamlPath ? [`Goal-locked YAML saved: ${report.lockedYamlPath}`] : []),
           ...(savedHtml ? [`HTML Trace Report: ${savedHtml}`] : []),
@@ -896,6 +1152,9 @@ export function createPushmeMcpServer(session = new SessionManager()): {
               o.ok && o.detail ? ` — ${o.detail}` : ''
             }${o.error ? ` — ERROR: ${o.error}` : ''}`
           );
+        }
+        if (report.healDiffText) {
+          lines.push('', report.healDiffText);
         }
         if (report.failureSnapshotText) {
           lines.push('\n## Failure UI Snapshot');
@@ -953,7 +1212,14 @@ export function createPushmeMcpServer(session = new SessionManager()): {
         pid: z.number().int().optional(),
         titleIncludes: z.string().optional(),
         maxElements: z.number().int().min(10).max(400).optional().default(120),
-        maxDepth: z.number().int().min(1).max(16).optional().default(8),
+        maxDepth: z.number().int().min(1).max(24).optional().default(8),
+        scopeAutomationId: z.string().optional().describe('Optional Windows UIA AutomationId subtree root'),
+        scopeName: z.string().optional().describe('Optional Windows UIA Name subtree root'),
+        adaptiveDepth: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe('Automatically expand depth up to 24 if shallow UIA tree hits depth limit with few controls'),
       },
     },
     async (args) => {
@@ -1037,15 +1303,21 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     }
   );
 
-  // 24. ui_ux_audit (10-Dimension Automated UI/UX Audit)
+  // 24. ui_ux_audit (10-Dimension Automated UI/UX Audit + Deep WCAG 2.2 AA)
   server.registerTool(
     'ui_ux_audit',
     {
       description:
-        'Run a 10-dimension automated UI/UX audit: WCAG 2.1 contrast, element overlap, sibling misalignment, text truncation, horizontal overflow, clipped overlays, hit-target sizing (<24px), broken/empty media, theme & heading hierarchy, and UX score (0-100).',
+        'Run automated UI/UX + WCAG 2.2 AA audit: contrast, overlap, misalignment, truncation, overflow, clipped overlays, hit-target sizing, broken media, typography, keyboard Tab traversal / focus-trap / focus-indicator, prefers-reduced-motion, and forced-colors.',
       inputSchema: {
         scope: z.string().optional().describe('CSS selector or "top-layer" to scope audit'),
         preferTopLayer: z.boolean().optional().default(false).describe('Automatically scope to active modal/menu if open'),
+        includeA11yDeep: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe('Run deep WCAG 2.2 AA keyboard Tab traversal, focus-trap, reduced-motion, and high-contrast checks (default: true)'),
+        maxTabSteps: z.number().int().min(4).max(50).optional().default(20).describe('Max Tab steps during keyboard focus audit'),
       },
     },
     async (args) => {
@@ -1058,18 +1330,20 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     }
   );
 
-  // 25. ui_viewport (Responsive Viewport & Theme/Motion Emulation)
+  // 25. ui_viewport (Responsive Viewport & Theme/Motion/Contrast Emulation)
   server.registerTool(
     'ui_viewport',
     {
       description:
-        'Resize/emulate responsive viewport dimensions, deviceScaleFactor, prefers-color-scheme (light/dark), and prefers-reduced-motion, with optional immediate UX audit.',
+        'Resize/emulate responsive viewport dimensions, deviceScaleFactor, prefers-color-scheme, prefers-reduced-motion, forced-colors, and prefers-contrast, with optional immediate UX audit.',
       inputSchema: {
         width: z.number().int().min(200).max(4096).optional().describe('Viewport width in px'),
         height: z.number().int().min(200).max(4096).optional().describe('Viewport height in px'),
         deviceScaleFactor: z.number().min(0.5).max(4).optional().describe('Device pixel ratio (e.g. 1, 2)'),
         colorScheme: z.enum(['light', 'dark', 'no-preference']).optional().describe('Emulate prefers-color-scheme'),
         reducedMotion: z.enum(['reduce', 'no-preference']).optional().describe('Emulate prefers-reduced-motion'),
+        forcedColors: z.enum(['active', 'none']).optional().describe('Emulate forced-colors media feature'),
+        prefersContrast: z.enum(['more', 'less', 'no-preference']).optional().describe('Emulate prefers-contrast media feature'),
         reset: z.boolean().optional().default(false).describe('Clear viewport and media emulation overrides'),
         auditAfter: z.boolean().optional().default(false).describe('Immediately run ui_ux_audit after applying viewport/theme changes'),
       },
@@ -1118,6 +1392,49 @@ export function createPushmeMcpServer(session = new SessionManager()): {
             { type: 'text' as const, text: meta },
           ],
         };
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // 28. session_seed (Auth / Session Seed Save & Restore)
+  server.registerTool(
+    'session_seed',
+    {
+      description:
+        'Save or restore an Auth/Session Seed (cookies, localStorage/sessionStorage, and optional sandbox user-data snapshot) to skip repetitive login flows.',
+      inputSchema: {
+        action: z.enum(['save', 'load']).describe('"save" captures current session state; "load" restores it'),
+        path: z.string().describe('Path to the session seed JSON file'),
+        name: z.string().optional().describe('Optional label when saving a seed'),
+        includeSessionStorage: z.boolean().optional().default(true),
+        includeSandboxSnapshot: z.boolean().optional().describe('Also snapshot isolated sandbox user dir when saving'),
+        reloadAfter: z.boolean().optional().default(true).describe('Reload page after restoring seed so app reads restored auth'),
+        navigateToSavedUrl: z.boolean().optional().default(false).describe('Navigate to the saved URL after restoring seed'),
+      },
+    },
+    async (args) => {
+      try {
+        if (args.action === 'save') {
+          const res = await session.saveSessionSeed(args.path, {
+            name: args.name,
+            includeSessionStorage: args.includeSessionStorage,
+            includeSandboxSnapshot: args.includeSandboxSnapshot,
+          });
+          return okText(
+            `Saved session seed to ${res.savedPath} (cookies=${res.bundle.cookies.length}, origins=${res.bundle.origins.length}${
+              res.bundle.sandboxSnapshotDir ? `, sandboxSnapshot=${res.bundle.sandboxSnapshotDir}` : ''
+            })`
+          );
+        }
+        const res = await session.loadSessionSeed(args.path, {
+          reloadAfter: args.reloadAfter,
+          navigateToSavedUrl: args.navigateToSavedUrl,
+        });
+        return okText(
+          `Loaded session seed from ${args.path} (cookies=${res.appliedCookies}, origins=${res.appliedOrigins}, reloaded=${res.reloaded})`
+        );
       } catch (err) {
         return errText(err);
       }

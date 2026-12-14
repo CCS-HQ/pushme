@@ -799,6 +799,288 @@ describe('live-viewer (Default MCP Mode & Enhanced Replay)', () => {
     30_000
   );
 
+  it.runIf(Boolean(findChromiumBinary()))(
+    'supports responsive layout, panel toggles, tree filter, canvas zoom, and shortcuts without overflow or JS errors',
+    async () => {
+      const liveServer = new PushmeLiveServer({ port: 0, agentId: 'ux-test', agentLabel: 'UX Test' });
+      const targetSession = new SessionManager();
+      const browserVerifier = new SessionManager();
+      let detach = () => {};
+
+      try {
+        const started = await liveServer.start();
+        ({ detach } = liveServer.attachSession(targetSession));
+
+        const snap = makeMockSnapshot('/settings', 'hello');
+        targetSession.emitLiveEvent({
+          type: 'snapshot:captured',
+          snapshot: snap,
+          formatted: formatSemanticSnapshot(snap),
+          surface: { surfaceId: 'main', kind: 'web', title: 'Demo App', url: snap.url },
+          agent: targetSession.getLiveAgentMeta('agent'),
+          seq: 1,
+          timestamp: Date.now(),
+        });
+
+        await browserVerifier.launch({
+          targetKind: 'web',
+          url: started.url,
+          headless: true,
+        });
+        await browserVerifier.setViewport({ width: 1280, height: 800 });
+
+        const ready = await browserVerifier.waitFor({
+          type: 'element_visible',
+          locator: { css: '.tree-line[data-ref="@e2"]' },
+          timeoutMs: 5000,
+        });
+        expect(ready.satisfied).toBe(true);
+
+        // Verify 3-tier responsive breakpoints & zero-distortion stage proportions
+        const expectedAspect = 1280 / 800;
+
+        // 1) Desktop (1280x800): 3-column layout with Tested Pages open & prominent Canvas
+        expect((await browserVerifier.queryElements({ css: '.app.layout-desktop' })).total).toBe(1);
+        expect((await browserVerifier.waitFor({ type: 'element_visible', locator: { css: '#pages-pane' }, timeoutMs: 2000 })).satisfied).toBe(true);
+        const desktopAudit = await browserVerifier.auditUx();
+        expect(desktopAudit.summary.horizontalOverflow).toBe(false);
+        const desktopCanvas = (await browserVerifier.queryElements({ css: '.pane-left' })).matches[0]!;
+        expect(desktopCanvas.bbox.width).toBeGreaterThanOrEqual(640);
+        const desktopStage = (await browserVerifier.queryElements({ css: '#stage-shell' })).matches[0]!;
+        expect(Math.abs(desktopStage.bbox.width / desktopStage.bbox.height - expectedAspect)).toBeLessThan(0.05);
+
+        // 2) Compact / Half-screen (960x700): Pages auto-collapses into slide-over drawer
+        await browserVerifier.setViewport({ width: 960, height: 700 });
+        expect((await browserVerifier.waitFor({ type: 'element_visible', locator: { css: '.app.layout-compact' }, timeoutMs: 2000 })).satisfied).toBe(true);
+        expect((await browserVerifier.waitFor({ type: 'element_hidden', locator: { css: '#pages-pane' }, timeoutMs: 2000 })).satisfied).toBe(true);
+        const compactAudit = await browserVerifier.auditUx();
+        expect(compactAudit.summary.horizontalOverflow).toBe(false);
+        const compactCanvas = (await browserVerifier.queryElements({ css: '.pane-left' })).matches[0]!;
+        expect(compactCanvas.bbox.width).toBeGreaterThanOrEqual(528);
+        const compactStage = (await browserVerifier.queryElements({ css: '#stage-shell' })).matches[0]!;
+        expect(Math.abs(compactStage.bbox.width / compactStage.bbox.height - expectedAspect)).toBeLessThan(0.05);
+
+        // Opening drawer in compact mode overlays canvas without shrinking .pane-left, backdrop closes it
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-pages' } });
+        expect((await browserVerifier.waitFor({ type: 'element_visible', locator: { css: '#pages-pane' }, timeoutMs: 2000 })).satisfied).toBe(true);
+        expect((await browserVerifier.queryElements({ css: '.pane-left' })).matches[0]!.bbox.width).toBeGreaterThanOrEqual(528);
+        await browserVerifier.act({ action: 'click', locator: { css: '#drawer-backdrop' } });
+        expect((await browserVerifier.waitFor({ type: 'element_hidden', locator: { css: '#pages-pane' }, timeoutMs: 2000 })).satisfied).toBe(true);
+
+        // 3) Narrow / Stacked (640x800): Canvas stacked vertically above Semantic Tree
+        await browserVerifier.setViewport({ width: 640, height: 800 });
+        expect((await browserVerifier.waitFor({ type: 'element_visible', locator: { css: '.app.layout-stacked' }, timeoutMs: 2000 })).satisfied).toBe(true);
+        const stackedAudit = await browserVerifier.auditUx();
+        expect(stackedAudit.summary.horizontalOverflow).toBe(false);
+        const stackedCanvas = (await browserVerifier.queryElements({ css: '.pane-left' })).matches[0]!;
+        const stackedTree = (await browserVerifier.queryElements({ css: '#tree-pane' })).matches[0]!;
+        expect(stackedCanvas.bbox.width).toBeGreaterThanOrEqual(600);
+        expect(stackedCanvas.bbox.y + stackedCanvas.bbox.height).toBeLessThanOrEqual(stackedTree.bbox.y + 4);
+        const stackedStage = (await browserVerifier.queryElements({ css: '#stage-shell' })).matches[0]!;
+        expect(Math.abs(stackedStage.bbox.width / stackedStage.bbox.height - expectedAspect)).toBeLessThan(0.05);
+
+        // Returning to desktop (1280x800) restores 3-column layout and Pages pane
+        await browserVerifier.setViewport({ width: 1280, height: 800 });
+        expect((await browserVerifier.waitFor({ type: 'element_visible', locator: { css: '.app.layout-desktop' }, timeoutMs: 2000 })).satisfied).toBe(true);
+        expect((await browserVerifier.waitFor({ type: 'element_visible', locator: { css: '#pages-pane' }, timeoutMs: 2000 })).satisfied).toBe(true);
+
+        // Tree filtering
+        await browserVerifier.act({ action: 'fill', locator: { css: '#tree-filter' }, value: 'Save' });
+        const filteredRows = await browserVerifier.queryElements({ css: '.tree-line[data-ref]' });
+        expect(filteredRows.total).toBe(1);
+        await browserVerifier.act({ action: 'fill', locator: { css: '#tree-filter' }, value: '' });
+        const restoredRows = await browserVerifier.queryElements({ css: '.tree-line[data-ref]' });
+        expect(restoredRows.total).toBe(2);
+
+        // Panel toggles (#btn-tree & #btn-pages)
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-tree' } });
+        const treeHidden = await browserVerifier.waitFor({
+          type: 'element_hidden',
+          locator: { css: '#tree-pane' },
+          timeoutMs: 2000,
+        });
+        expect(treeHidden.satisfied).toBe(true);
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-tree' } });
+        const treeShown = await browserVerifier.waitFor({
+          type: 'element_visible',
+          locator: { css: '#tree-pane' },
+          timeoutMs: 2000,
+        });
+        expect(treeShown.satisfied).toBe(true);
+
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-pages' } });
+        const pagesHidden = await browserVerifier.waitFor({
+          type: 'element_hidden',
+          locator: { css: '#pages-pane' },
+          timeoutMs: 2000,
+        });
+        expect(pagesHidden.satisfied).toBe(true);
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-pages' } });
+        const pagesShown = await browserVerifier.waitFor({
+          type: 'element_visible',
+          locator: { css: '#pages-pane' },
+          timeoutMs: 2000,
+        });
+        expect(pagesShown.satisfied).toBe(true);
+
+        // Canvas zoom controls
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-zoom-in' } });
+        const fitBtnZoomed = await browserVerifier.queryElements({ css: '#btn-zoom-fit' });
+        expect(fitBtnZoomed.matches[0]?.name).toContain('%');
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-zoom-fit' } });
+        const fitBtnReset = await browserVerifier.queryElements({ css: '#btn-zoom-fit' });
+        expect(fitBtnReset.matches[0]?.name).toBe('Fit');
+
+        // Shortcuts popover open + Escape close
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-help' } });
+        const helpVisible = await browserVerifier.waitFor({
+          type: 'element_visible',
+          locator: { css: '#help-popover.open' },
+          timeoutMs: 2000,
+        });
+        expect(helpVisible.satisfied).toBe(true);
+        await browserVerifier.act({ action: 'press_key', key: 'Escape' });
+        const helpClosed = await browserVerifier.waitFor({
+          type: 'element_hidden',
+          locator: { css: '#help-popover' },
+          timeoutMs: 2000,
+        });
+        expect(helpClosed.satisfied).toBe(true);
+
+        const diag = await browserVerifier.getDiagnostics({ includeLogs: false });
+        const jsErrors = diag.consoleLogs.filter(
+          (l) => l.level === 'error' || l.level === 'exception'
+        );
+        expect(jsErrors).toEqual([]);
+      } finally {
+        detach();
+        await browserVerifier.close(true).catch(() => {});
+        await targetSession.close(false).catch(() => {});
+        await liveServer.close();
+      }
+    },
+    30_000
+  );
+
+  it.runIf(Boolean(findChromiumBinary()))(
+    'never introduces horizontal overflow or edge clipping when playing 130+ frames with long text across viewports',
+    async () => {
+      const liveServer = new PushmeLiveServer({ port: 0, agentId: 'play-stress', agentLabel: 'Play Stress' });
+      const targetSession = new SessionManager();
+      const browserVerifier = new SessionManager();
+      let detach = () => {};
+
+      try {
+        const started = await liveServer.start();
+        ({ detach } = liveServer.attachSession(targetSession));
+
+        const longUrlSegment = 'https://example.invalid/api/v1/workspaces/extremely-long-endpoint-url-for-overflow-stress-testing-0123456789abcdef';
+        const baseSnap = makeMockSnapshot('/settings/advanced/extremely-long-route-name-without-spaces-0123456789', longUrlSegment);
+        baseSnap.elements[0]!.name = 'Primary API Endpoint Configuration Input With Very Long Descriptive Label';
+        const formatted = formatSemanticSnapshot(baseSnap);
+
+        // Emit 130 frames (>120 marker window) with long summaries, flow steps, and typing diffs
+        const t0 = Date.now();
+        for (let i = 0; i < 65; i++) {
+          targetSession.emitLiveEvent({
+            type: 'snapshot:captured',
+            snapshot: baseSnap,
+            formatted,
+            surface: { surfaceId: 'main', kind: 'web', title: 'CC Switch Desktop Automation & Proxy Manager', url: baseSnap.url },
+            agent: targetSession.getLiveAgentMeta('agent'),
+            seq: i * 2 + 1,
+            timestamp: t0 + i * 20,
+          });
+          targetSession.emitLiveEvent({
+            type: 'action:end',
+            action: 'fill',
+            ref: '@e1',
+            target: `textbox "${baseSnap.elements[0]!.name}" value="${longUrlSegment}" step=${i}`,
+            ok: true,
+            bbox: baseSnap.elements[0]!.bbox,
+            center: { x: 200, y: 115 },
+            beforeValue: 'https://old.example.invalid/endpoint',
+            afterValue: longUrlSegment,
+            diff: {
+              addedElements: [],
+              removedElements: [],
+              changedElements: [`@e1 textbox "Endpoint" (value="${longUrlSegment}")`],
+              newAlerts: [],
+              newDialogs: [],
+              closedDialogs: [],
+              hasChanges: true,
+            },
+            diffText: `~ changed (1): @e1 textbox "Endpoint" (value="${longUrlSegment}")`,
+            newIpc: [],
+            newErrors: [],
+            snapshot: baseSnap,
+            formatted,
+            agent: targetSession.getLiveAgentMeta('actuator'),
+            surface: { surfaceId: 'main', kind: 'web', title: 'CC Switch Desktop Automation & Proxy Manager', url: baseSnap.url },
+            timestamp: t0 + i * 20 + 10,
+          });
+        }
+        targetSession.emitLiveFlowStep({
+          flowName: 'long-flow',
+          stepIndex: 12,
+          totalSteps: 20,
+          action: 'fill',
+          name: 'Configure extremely long proxy endpoint URL with nested settings validation step name',
+          status: 'running',
+        });
+
+        await browserVerifier.launch({
+          targetKind: 'web',
+          url: started.url,
+          headless: true,
+        });
+
+        const assertNoPlaybackOverflow = async (vpW: number, vpH: number) => {
+          await browserVerifier.setViewport({ width: vpW, height: vpH });
+          // Wait for at least a tick so Play advances frames while at this viewport
+          await new Promise((r) => setTimeout(r, 420));
+          const audit = await browserVerifier.auditUx();
+          expect(audit.summary.horizontalOverflow).toBe(false);
+
+          for (const sel of ['#btn-help', '#btn-live-tail', '#btn-diag-toggle']) {
+            const q = await browserVerifier.queryElements({ css: sel });
+            expect(q.total).toBe(1);
+            const box = q.matches[0]!.bbox;
+            expect(box.x + box.width).toBeLessThanOrEqual(vpW + 1);
+          }
+          const canvasPane = (await browserVerifier.queryElements({ css: '.pane-left' })).matches[0]!;
+          const stage = (await browserVerifier.queryElements({ css: '#stage-shell' })).matches[0]!;
+          expect(stage.bbox.width).toBeLessThanOrEqual(canvasPane.bbox.width + 1);
+        };
+
+        await browserVerifier.setViewport({ width: 1280, height: 800 });
+        expect((await browserVerifier.waitFor({ type: 'element_visible', locator: { css: '#btn-play' }, timeoutMs: 5000 })).satisfied).toBe(true);
+
+        // Speed up to 2x (320ms) and click Play!
+        await browserVerifier.act({ action: 'select_option', locator: { css: '#play-speed' }, value: '320' });
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-play' } });
+        const playBtn = await browserVerifier.queryElements({ css: '#btn-play' });
+        expect(playBtn.matches[0]?.name).toContain('Pause');
+
+        await assertNoPlaybackOverflow(1280, 800);
+        await assertNoPlaybackOverflow(900, 700);
+        await assertNoPlaybackOverflow(640, 800);
+
+        const diag = await browserVerifier.getDiagnostics({ includeLogs: false });
+        const jsErrors = diag.consoleLogs.filter(
+          (l) => l.level === 'error' || l.level === 'exception'
+        );
+        expect(jsErrors).toEqual([]);
+      } finally {
+        detach();
+        await browserVerifier.close(true).catch(() => {});
+        await targetSession.close(false).catch(() => {});
+        await liveServer.close();
+      }
+    },
+    30_000
+  );
+
   it('tracks logical SPA pages, ignores loading transients, exposes /api/pages, and renders Tested Pages panel', async () => {
     const liveServer = new PushmeLiveServer({ port: 0, agentId: 'pages-agent', agentLabel: 'Pages Agent' });
     const targetSession = new SessionManager();

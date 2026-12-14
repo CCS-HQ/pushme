@@ -1,6 +1,15 @@
 import { formatSemanticSnapshot } from '../probe/snapshot-formatter.js';
 import type { SessionManager } from '../session/session-manager.js';
-import type { AppAuditReport, AuditViewReport, IpcTraceEntry, SemanticLocator } from '../types.js';
+import type {
+  AppAuditReport,
+  AuditViewReport,
+  IpcTraceEntry,
+  MemoryGrowthSummary,
+  PerformanceMetricsSnapshot,
+  SemanticLocator,
+  UxA11yAuditSummary,
+} from '../types.js';
+import { collectPerformanceSnapshot, computeMemoryGrowth } from './perf-collector.js';
 
 const NAV_ROLES = new Set(['button', 'link', 'tab', 'menuitem']);
 
@@ -41,11 +50,15 @@ export async function runAppAudit(
     views: string[];
     settleMs?: number;
     slowIpcThresholdMs?: number;
+    includePerformance?: boolean;
+    includeA11yDeep?: boolean;
   }
 ): Promise<AppAuditReport> {
   const startAll = Date.now();
   const settleMs = options.settleMs ?? 800;
   const slowMs = options.slowIpcThresholdMs ?? 300;
+  const includePerformance = options.includePerformance ?? true;
+  const includeA11yDeep = options.includeA11yDeep ?? false;
 
   const initialDiag = await session.getDiagnostics({ includeLogs: true, limit: 150 });
   const startupIpcCalls = [...initialDiag.ipcTraces];
@@ -53,12 +66,26 @@ export async function runAppAudit(
 
   const views: AuditViewReport[] = [];
   let seenConsoleCount = initialDiag.consoleLogs.length;
+  let initialPerf: PerformanceMetricsSnapshot | undefined;
+  let finalPerf: PerformanceMetricsSnapshot | undefined;
 
   session.setRecording(false);
   try {
     // First audit the current landing view before clicking away
     const landingStart = Date.now();
     const landingSnap = await session.captureSnapshot({ includeLayoutAudit: true });
+    let landingLayoutIssues = [...landingSnap.raw.layoutIssues];
+    let landingA11y: UxA11yAuditSummary | undefined;
+    if (includeA11yDeep) {
+      const ux = await session.auditUx({ includeA11yDeep: true }).catch(() => null);
+      if (ux) {
+        landingLayoutIssues = ux.issues;
+        landingA11y = ux.a11y;
+      }
+    }
+    if (includePerformance) {
+      initialPerf = await collectPerformanceSnapshot(session, { collectGc: true }).catch(() => undefined);
+    }
     views.push({
       viewName: '(Initial Landing View)',
       clicked: false,
@@ -68,7 +95,7 @@ export async function runAppAudit(
       unlabeledInteractive: landingSnap.raw.elements
         .filter((e) => !e.name || e.name.trim().length === 0)
         .map((e) => ({ ref: e.ref, role: e.role, tag: e.tag, testId: e.testId, css: e.locator.css })),
-      layoutIssues: landingSnap.raw.layoutIssues,
+      layoutIssues: landingLayoutIssues,
       ipcCalls: [],
       ipcErrors: startupIpcCalls.filter((t) => t.status === 'error'),
       slowIpcCalls: startupIpcCalls.filter((t) => (t.durationMs ?? 0) >= slowMs),
@@ -76,6 +103,8 @@ export async function runAppAudit(
       consoleErrors: initialDiag.consoleLogs.filter((l) => l.level === 'error' || l.level === 'exception'),
       consoleWarnings: initialDiag.consoleLogs.filter((l) => l.level === 'warn'),
       snapshotText: landingSnap.formatted,
+      ...(initialPerf ? { performance: initialPerf } : {}),
+      ...(landingA11y ? { a11ySummary: landingA11y } : {}),
     });
 
     for (const viewName of options.views) {
@@ -106,6 +135,19 @@ export async function runAppAudit(
           formattedSnap = refreshed.formatted;
         }
 
+        let viewLayoutIssues = [...rawSnap.layoutIssues];
+        let viewA11y: UxA11yAuditSummary | undefined;
+        if (includeA11yDeep) {
+          const ux = await session.auditUx({ includeA11yDeep: true }).catch(() => null);
+          if (ux) {
+            viewLayoutIssues = ux.issues;
+            viewA11y = ux.a11y;
+          }
+        }
+        const viewPerf = includePerformance
+          ? await collectPerformanceSnapshot(session, { includeWaterfall: false }).catch(() => undefined)
+          : undefined;
+
         const newIpc = actRes.newIpc;
         const diag = await session.getDiagnostics({ includeLogs: true, limit: 150 });
         const newConsole = diag.consoleLogs.slice(seenConsoleCount);
@@ -121,7 +163,7 @@ export async function runAppAudit(
           unlabeledInteractive: rawSnap.elements
             .filter((e) => !e.name || e.name.trim().length === 0)
             .map((e) => ({ ref: e.ref, role: e.role, tag: e.tag, testId: e.testId, css: e.locator.css })),
-          layoutIssues: rawSnap.layoutIssues,
+          layoutIssues: viewLayoutIssues,
           ipcCalls: newIpc,
           ipcErrors: newIpc.filter((t) => t.status === 'error'),
           slowIpcCalls: newIpc.filter((t) => (t.durationMs ?? 0) >= slowMs),
@@ -129,6 +171,8 @@ export async function runAppAudit(
           consoleErrors: newConsole.filter((l) => l.level === 'error' || l.level === 'exception'),
           consoleWarnings: newConsole.filter((l) => l.level === 'warn'),
           snapshotText: formattedSnap,
+          ...(viewPerf ? { performance: viewPerf } : {}),
+          ...(viewA11y ? { a11ySummary: viewA11y } : {}),
         });
       } catch (err) {
         const snap = await session.captureSnapshot({ includeLayoutAudit: true }).catch(() => null);
@@ -162,6 +206,15 @@ export async function runAppAudit(
     /\[WARN\]|\[ERROR\]|warn|error|panic|失败/i.test(line)
   );
 
+  if (includePerformance) {
+    finalPerf = await collectPerformanceSnapshot(session, { collectGc: true }).catch(() => undefined);
+  }
+  const memoryGrowth: MemoryGrowthSummary | undefined = computeMemoryGrowth(
+    initialPerf,
+    finalPerf,
+    options.views.length
+  );
+
   return {
     target: options.targetName,
     auditedAt: new Date().toISOString(),
@@ -171,6 +224,8 @@ export async function runAppAudit(
     startupDuplicateIpcBursts,
     processStderr: procStderr.filter((l) => !/Building \[|Compiling /.test(l)).slice(-30),
     processStdoutWarnings,
+    ...(finalPerf ? { performance: finalPerf } : {}),
+    ...(memoryGrowth ? { memoryGrowth } : {}),
   };
 }
 
@@ -200,6 +255,28 @@ export function formatAuditMarkdown(report: AppAuditReport): string {
     for (const s of report.processStderr.slice(-10)) {
       lines.push(`  - \`${s}\``);
     }
+  }
+  if (report.performance) {
+    const p = report.performance;
+    const perfParts: string[] = [];
+    if (p.lcpMs !== undefined) perfParts.push(`LCP=${p.lcpMs}ms`);
+    if (p.cls !== undefined) perfParts.push(`CLS=${p.cls}`);
+    if (p.inpMs !== undefined) perfParts.push(`INP=${p.inpMs}ms`);
+    perfParts.push(`LongTasks=${p.longTaskCount} (max=${p.maxLongTaskMs}ms, TBT=${p.totalBlockingTimeMs}ms)`);
+    if (p.jsHeapUsedMb !== undefined) perfParts.push(`Heap=${p.jsHeapUsedMb}MB`);
+    if (p.domNodes !== undefined) perfParts.push(`DOM=${p.domNodes}`);
+    if (p.ipcLatencyP95Ms !== undefined) perfParts.push(`IPC_P95=${p.ipcLatencyP95Ms}ms`);
+    lines.push(`- 性能与 Web Vitals: ${perfParts.join(' · ')}`);
+  }
+  if (report.memoryGrowth) {
+    const mg = report.memoryGrowth;
+    lines.push(
+      `- 多视图内存/DOM 增长 (${mg.viewsNavigated} 次切换): Heap ${mg.beforeHeapMb}MB -> ${mg.afterHeapMb}MB (${
+        mg.heapGrowthMb >= 0 ? '+' : ''
+      }${mg.heapGrowthMb}MB) · DOM ${mg.beforeDomNodes} -> ${mg.afterDomNodes} (${
+        mg.domNodeGrowth >= 0 ? '+' : ''
+      }${mg.domNodeGrowth})`
+    );
   }
 
   lines.push('\n## 二、逐视图体检总览');
