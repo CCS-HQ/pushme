@@ -91,6 +91,13 @@ function renderNode(
     return;
   }
 
+  if (node.kind === 'group') {
+    const label = node.name ? ` ${quote(node.name)}` : '';
+    lines.push(`${pad}${node.role}${label}:`);
+    node.children?.forEach((c) => renderNode(c, indent + 1, lines, elementMap));
+    return;
+  }
+
   if (node.kind === 'text' && node.text) {
     lines.push(`${pad}text: ${quote(node.text)}`);
   }
@@ -128,6 +135,20 @@ export function formatSemanticSnapshot(
       lines.push(
         `  ... (${snap.stats.omittedTextNodes} offscreen/excess text nodes omitted; scroll or use ui_query to inspect)`
       );
+    }
+  }
+
+  if (snap.canvasNodes && snap.canvasNodes.length > 0) {
+    lines.push(`canvas_nodes (${snap.canvasNodes.length}):`);
+    for (const cn of snap.canvasNodes.slice(0, 60)) {
+      const meta = [cn.ref, cn.source];
+      if (cn.value !== undefined) meta.push(`value=${quote(cn.value)}`);
+      lines.push(
+        `  ${cn.role} ${quote(cn.name)} [${meta.join(', ')}] @(${cn.bbox.x},${cn.bbox.y} ${cn.bbox.width}x${cn.bbox.height})`
+      );
+    }
+    if (snap.canvasNodes.length > 60) {
+      lines.push(`  ... (${snap.canvasNodes.length - 60} more canvas nodes omitted)`);
     }
   }
 
@@ -191,7 +212,10 @@ function collectNodesByKind(nodes: SemanticTreeNode[], kind: 'dialog' | 'alert')
 export function computeSnapshotDiff(prev: RawUiSnapshot | null, next: RawUiSnapshot): SnapshotDiff {
   if (!prev) {
     return {
-      addedElements: next.elements.map((e) => `${e.ref} ${e.role} ${quote(e.name)}`),
+      addedElements: [
+        ...next.elements.map((e) => `${e.ref} ${e.role} ${quote(e.name)}`),
+        ...(next.canvasNodes ?? []).map((c) => `${c.ref} ${c.role} ${quote(c.name)}`),
+      ],
       removedElements: [],
       changedElements: [],
       newAlerts: collectNodesByKind(next.tree, 'alert'),
@@ -270,6 +294,29 @@ export function computeSnapshotDiff(prev: RawUiSnapshot | null, next: RawUiSnaps
       for (const el of prevList.slice(nextList.length)) {
         removedElements.push(`${el.role} ${quote(el.name)}`);
       }
+    }
+  }
+
+  // Diff canvas semantic nodes (@cN)
+  const prevCanvasMap = new Map<string, NonNullable<RawUiSnapshot['canvasNodes']>[number]>();
+  for (const cn of prev.canvasNodes ?? []) {
+    prevCanvasMap.set(`${cn.role}::${cn.name}`, cn);
+  }
+  const nextCanvasMap = new Map<string, NonNullable<RawUiSnapshot['canvasNodes']>[number]>();
+  for (const cn of next.canvasNodes ?? []) {
+    nextCanvasMap.set(`${cn.role}::${cn.name}`, cn);
+  }
+  for (const [key, cn] of nextCanvasMap.entries()) {
+    const oldCn = prevCanvasMap.get(key);
+    if (!oldCn) {
+      addedElements.push(`${cn.ref} ${cn.role} ${quote(cn.name)}`);
+    } else if ((cn.value ?? '') !== (oldCn.value ?? '')) {
+      changedElements.push(`${cn.ref} ${cn.role} ${quote(cn.name)} (value=${quote(cn.value ?? '')})`);
+    }
+  }
+  for (const [key, oldCn] of prevCanvasMap.entries()) {
+    if (!nextCanvasMap.has(key)) {
+      removedElements.push(`${oldCn.role} ${quote(oldCn.name)}`);
     }
   }
 

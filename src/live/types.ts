@@ -20,6 +20,11 @@ export interface LiveAgentMeta {
   sessionId: string;
 }
 
+export interface LiveEphemeralScreenshot {
+  base64: string;
+  mimeType: 'image/jpeg' | 'image/png';
+}
+
 export interface LiveSurfaceMeta {
   surfaceId: string;
   kind: 'web' | 'native';
@@ -75,6 +80,7 @@ export interface LiveSurfaceSwitchPayload {
 
 export interface LiveSnapshotCapturedPayload {
   type: 'snapshot:captured';
+  captureId?: string;
   snapshot: RawUiSnapshot;
   formatted: string;
   diff?: SnapshotDiff;
@@ -104,6 +110,7 @@ export interface LiveActionStartPayload {
 
 export interface LiveActionEndPayload {
   type: 'action:end';
+  captureId?: string;
   action: ActionType;
   ref?: string;
   target?: string;
@@ -171,6 +178,15 @@ export interface LiveDiagnosticsUpdatePayload {
   timestamp: number;
 }
 
+export interface LiveFrameScreenshotPayload {
+  type: 'frame:screenshot';
+  captureId: string;
+  screenshot: LiveEphemeralScreenshot;
+  surface: LiveSurfaceMeta;
+  agent: LiveAgentMeta;
+  timestamp: number;
+}
+
 export type LiveEvent =
   | LiveSessionStatusPayload
   | LiveSurfaceSwitchPayload
@@ -180,7 +196,8 @@ export type LiveEvent =
   | LiveCursorActivityPayload
   | LiveFlowStepPayload
   | LiveAuditUxPayload
-  | LiveDiagnosticsUpdatePayload;
+  | LiveDiagnosticsUpdatePayload
+  | LiveFrameScreenshotPayload;
 
 export interface LiveTimelineFrame {
   seq: number;
@@ -210,6 +227,7 @@ export interface LiveTimelineFrame {
   pageTitle?: string;
   ok?: boolean;
   error?: string;
+  screenshotId?: string;
 }
 
 export interface LiveDiscoveredNavItem {
@@ -253,6 +271,8 @@ export interface LiveSurfaceState {
   ipcTraces: IpcTraceEntry[];
   consoleLogs: ConsoleLogEntry[];
   uxReport?: UxAuditReport;
+  uxReportPageKey?: string;
+  screenshotId?: string;
   updatedAt: number;
 }
 
@@ -273,6 +293,8 @@ export interface LiveServerOptions {
   host?: string;
   port?: number;
   maxTimelineFrames?: number;
+  maxScreenshots?: number;
+  maxScreenshotBytes?: number;
   agentId?: string;
   agentLabel?: string;
 }
@@ -285,5 +307,6 @@ export type LiveIngestMessage =
 export type LiveViewerServerMessage =
   | { type: 'init'; state: LiveHydratedState }
   | { type: 'frame'; frame: LiveTimelineFrame; statePatch: { surfaceState?: LiveSurfaceState; cursor?: LiveCursorPoint; activeSurfaceKey?: string; agent?: LiveAgentMeta; flowStep?: LiveFlowStepPayload; surfaceSwitch?: LiveSurfaceSwitchPayload; pages?: LivePageCoverageEntry[]; unvisitedNavItems?: LiveDiscoveredNavItem[] } }
+  | { type: 'frame:screenshot'; seq: number; surfaceKey: string; screenshotId: string }
   | { type: 'event'; event: LiveEvent }
   | { type: 'agent:left'; agentId: string; timestamp: number };

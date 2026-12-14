@@ -453,15 +453,22 @@ async function runMcpMode(argv: string[] = []): Promise<void> {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    const forceExit = setTimeout(() => process.exit(0), 2500);
+    forceExit.unref?.();
     await live.close().catch(() => {});
     await session.close(true).catch(() => {});
     await server.close().catch(() => {});
+    clearTimeout(forceExit);
     process.exit(0);
   };
 
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
   process.stdin.on('close', () => void shutdown());
+  process.stdin.on('end', () => void shutdown());
+  process.stdin.on('error', () => void shutdown());
+  transport.onclose = () => void shutdown();
+  server.server.onclose = () => void shutdown();
 
   await server.connect(transport);
   console.error('[pushme-tauri-mcp] Ready on stdio (zero-screenshot CDP + Cross-Platform Bridge + UIA)');

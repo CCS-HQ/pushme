@@ -388,7 +388,7 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     'ui_snapshot',
     {
       description:
-        'Capture zero-screenshot semantic UI tree (roles, labels, values, @e1..@eN refs, activeTopLayer, scrollbars, and geometric layout issues). Supports preferTopLayer=true or scope="top-layer" to focus on open dialogs/menus.',
+        'Capture zero-screenshot semantic UI tree (roles, labels, values, @e1..@eN DOM refs, @c1..@cN virtual canvas nodes, activeTopLayer, scrollbars, and geometric layout issues). Supports preferTopLayer=true or scope="top-layer" to focus on open dialogs/menus.',
       inputSchema: {
         scope: z.string().optional().describe('CSS selector or "top-layer" to scope snapshot'),
         preferTopLayer: z
@@ -426,20 +426,37 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     'ui_query',
     {
       description:
-        'Search interactive elements in the active window by text, role, data-testid, or CSS selector.',
+        'Search interactive DOM (@eN) and virtual canvas (@cN) elements in the active window by text, role, data-testid, or CSS selector, with optional zero-screenshot canvas hotspot probing.',
       inputSchema: {
         text: z.string().optional(),
         role: z.string().optional(),
         testId: z.string().optional(),
         css: z.string().optional(),
         limit: z.number().int().min(1).max(100).optional().default(20),
+        probeCanvasHotspots: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe('Actively sweep mousemove across an opaque <canvas> (zero screenshots) to discover cursor/tooltip hotspots as @cN nodes'),
+        canvasIndex: z.number().int().min(0).max(7).optional().default(0).describe('Target canvas index when probeCanvasHotspots=true'),
       },
     },
     async (args) => {
       try {
+        let probedCount = 0;
+        if (args.probeCanvasHotspots) {
+          const hotspots = await session.probeCanvasHotspots({ canvasIndex: args.canvasIndex });
+          probedCount = hotspots.length;
+        }
         const res = await session.queryElements(args);
         if (res.error) return errText(res.error);
-        if (res.matches.length === 0) return okText('No matching interactive elements found.');
+        if (res.matches.length === 0) {
+          return okText(
+            probedCount > 0
+              ? `Probed ${probedCount} canvas hotspot(s), but none matched query filter.`
+              : 'No matching interactive elements found.'
+          );
+        }
         const lines = res.matches.map((el) => {
           const flags = Object.entries(el.states)
             .filter(([k, v]) => k !== 'inViewport' && v !== undefined && v !== false)
@@ -449,7 +466,11 @@ export function createPushmeMcpServer(session = new SessionManager()): {
             el.testId ? ` testid=${el.testId}` : ''
           }${flags.length ? ` [${flags.join(', ')}]` : ''}`;
         });
-        return okText(`Matched ${res.total} element(s) (showing ${res.matches.length}):\n${lines.join('\n')}`);
+        return okText(
+          `Matched ${res.total} element(s) (showing ${res.matches.length}${
+            args.probeCanvasHotspots ? `, probedCanvasNodes=${probedCount}` : ''
+          }):\n${lines.join('\n')}`
+        );
       } catch (err) {
         return errText(err);
       }
@@ -461,7 +482,7 @@ export function createPushmeMcpServer(session = new SessionManager()): {
     'ui_act',
     {
       description:
-        'Perform a real trusted user action (including navigate/go_back/go_forward/reload, upload_file, drag_and_drop for @dnd-kit, scroll_until_visible, editor_set, and click_point/drag_point coordinate fallback for <canvas> or unexposed widgets). Automatically returns incremental UI Diff + IPC/HTTP traces + errors.',
+        'Perform a real trusted user action on @eN DOM refs or @cN virtual canvas nodes (including navigate/go_back/go_forward/reload, upload_file, drag_and_drop for @dnd-kit, scroll_until_visible, editor_set, and click_point/drag_point coordinate fallback for unmapped <canvas> graphics). Automatically returns incremental UI Diff + IPC/HTTP traces + errors.',
       inputSchema: {
         action: z.enum([
           'click',

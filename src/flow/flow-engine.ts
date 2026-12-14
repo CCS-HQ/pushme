@@ -31,7 +31,7 @@ export function recordedStepsToFlow(
 ): FlowDefinition {
   const flowSteps: FlowStep[] = steps.map((s) => {
     const step: FlowStep = {
-      name: s.targetDescription ? `${s.action} ${s.targetDescription}` : s.action,
+      name: s.targetDescription && s.targetDescription !== s.action ? `${s.action} ${s.targetDescription}` : s.action,
       action: s.action,
     };
     if (s.locator) step.locator = s.locator;
@@ -461,7 +461,7 @@ export async function replayFlow(
           anyGoalExpanded = true;
           // Replace abstract goal step with concrete locked steps in updatedSteps
           const concreteSteps: FlowStep[] = goalRes.executedSteps.map((gs) => ({
-            name: gs.targetDescription ? `${gs.action} ${gs.targetDescription}` : gs.action,
+            name: gs.targetDescription && gs.targetDescription !== gs.action ? `${gs.action} ${gs.targetDescription}` : gs.action,
             action: gs.action,
             ...(gs.locator ? { locator: gs.locator } : {}),
             ...(gs.value !== undefined ? { value: gs.value } : {}),

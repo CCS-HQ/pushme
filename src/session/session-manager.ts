@@ -46,6 +46,8 @@ import type {
   ActionRequest,
   AppMap,
   BoundingBox,
+  CanvasNodeSource,
+  CanvasSemanticNode,
   CdpTarget,
   ConsoleLogEntry,
   ElementStyleInspection,
@@ -73,6 +75,9 @@ import type {
 
 interface PreparedTargetInfo {
   found: boolean;
+  isCanvasNode?: boolean;
+  isCanvasFallback?: boolean;
+  canvasSource?: CanvasNodeSource;
   ref?: string;
   tag?: string;
   role?: string;
@@ -143,6 +148,7 @@ export class SessionManager {
   private recordedSteps: RecordedStep[] = [];
   private recordingEnabled = true;
   private activeMocks: IpcMockRule[] = [];
+  private pendingMockSync: Promise<void> | null = null;
   private appMap: AppMap | null = null;
   private activeIntent: IntentProfile | null = null;
   private recentNoOpSignatures: string[] = [];
@@ -150,9 +156,17 @@ export class SessionManager {
   private probeReady = false;
   private liveListeners = new Set<(event: LiveEvent) => void>();
   private liveSeq = 0;
+  private liveCaptureSeq = 0;
+  private liveScreenshotInFlight = false;
+  private pendingLiveScreenshot: {
+    captureId: string;
+    surface: LiveSurfaceMeta;
+    agent: LiveAgentMeta;
+  } | null = null;
   private liveConfig: {
     enabled: boolean;
     includeTreeBbox: boolean;
+    captureScreenshots: boolean;
     agentId: string;
     agentLabel: string;
     color: string;
@@ -161,6 +175,7 @@ export class SessionManager {
   } = {
     enabled: false,
     includeTreeBbox: false,
+    captureScreenshots: process.env.PUSHME_LIVE_SCREENSHOTS !== 'false',
     agentId: process.env.PUSHME_AGENT_ID || `agent-${crypto.randomBytes(3).toString('hex')}`,
     agentLabel: process.env.PUSHME_AGENT_LABEL || 'PushMe Agent',
     color: '#a855f7',
@@ -222,6 +237,7 @@ export class SessionManager {
   configureLive(opts: {
     enabled?: boolean;
     includeTreeBbox?: boolean;
+    captureScreenshots?: boolean;
     agentId?: string;
     agentLabel?: string;
     color?: string;
@@ -229,6 +245,7 @@ export class SessionManager {
   }): void {
     if (opts.enabled !== undefined) this.liveConfig.enabled = opts.enabled;
     if (opts.includeTreeBbox !== undefined) this.liveConfig.includeTreeBbox = opts.includeTreeBbox;
+    if (opts.captureScreenshots !== undefined) this.liveConfig.captureScreenshots = opts.captureScreenshots;
     if (opts.agentId) this.liveConfig.agentId = opts.agentId;
     if (opts.agentLabel) this.liveConfig.agentLabel = opts.agentLabel;
     if (opts.color) this.liveConfig.color = opts.color;
@@ -288,19 +305,24 @@ export class SessionManager {
           timestamp: Date.now(),
         });
         if (this.lastSnapshot) {
+          const captureId = `${this.liveConfig.sessionId}-${++this.liveCaptureSeq}`;
+          const surfaceMeta = this.getCurrentSurfaceMeta();
+          const agentMeta = this.getLiveAgentMeta('agent');
           listener({
             type: 'snapshot:captured',
+            captureId,
             snapshot: this.lastSnapshot,
             formatted: formatSemanticSnapshot(this.lastSnapshot, {
               windowTitle: this.lastSnapshot.title || this.activeTarget?.title,
               includeLayoutAudit: true,
               mode: 'compact',
             }),
-            surface: this.getCurrentSurfaceMeta(),
-            agent: this.getLiveAgentMeta('agent'),
+            surface: surfaceMeta,
+            agent: agentMeta,
             seq: this.liveSeq,
             timestamp: Date.now(),
           });
+          this.scheduleLiveScreenshot(captureId, surfaceMeta, agentMeta);
         }
       } catch {}
     }
@@ -318,6 +340,64 @@ export class SessionManager {
         // Live observer errors must never disrupt automation.
       }
     }
+  }
+
+  private scheduleLiveScreenshot(
+    captureId: string,
+    surface: LiveSurfaceMeta,
+    agent: LiveAgentMeta
+  ): void {
+    if (
+      this.liveListeners.size === 0 ||
+      this.liveConfig.captureScreenshots === false ||
+      this.activeSurfaceKind !== 'web'
+    ) {
+      return;
+    }
+    const t = this.transport;
+    if (!t || !t.connected || !t.captureScreenshot) return;
+
+    if (this.liveScreenshotInFlight) {
+      this.pendingLiveScreenshot = { captureId, surface, agent };
+      return;
+    }
+
+    this.liveScreenshotInFlight = true;
+    void (async () => {
+      try {
+        if (!t.connected || !t.captureScreenshot || this.liveListeners.size === 0) return;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const base64 = await Promise.race([
+          t.captureScreenshot({ format: 'jpeg', quality: 65 }).catch(() => ''),
+          new Promise<string>((resolve) => {
+            timer = setTimeout(() => resolve(''), 1500);
+            timer.unref?.();
+          }),
+        ]).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
+
+        if (base64 && this.liveListeners.size > 0) {
+          this.emitLiveEvent({
+            type: 'frame:screenshot',
+            captureId,
+            screenshot: { base64, mimeType: 'image/jpeg' },
+            surface,
+            agent,
+            timestamp: Date.now(),
+          });
+        }
+      } catch {
+        // Ephemeral live screenshots must never disrupt automation.
+      } finally {
+        this.liveScreenshotInFlight = false;
+        const next = this.pendingLiveScreenshot;
+        this.pendingLiveScreenshot = null;
+        if (next && this.liveListeners.size > 0 && this.transport?.connected) {
+          this.scheduleLiveScreenshot(next.captureId, next.surface, next.agent);
+        }
+      }
+    })();
   }
 
   emitLiveCursor(params: {
@@ -1005,10 +1085,23 @@ export class SessionManager {
   }
 
   private async syncMocksToTransport(): Promise<void> {
-    const t = await this.ensureProbe();
-    await t.evaluate(`window.__PUSHME__.setIpcMocks(${JSON.stringify(this.activeMocks)})`, false);
-    if (t.setIpcMocks) {
-      await t.setIpcMocks(this.activeMocks);
+    const prev = this.pendingMockSync ?? Promise.resolve();
+    const run = prev
+      .catch(() => {})
+      .then(async () => {
+        const t = await this.ensureProbe();
+        await t.evaluate(`window.__PUSHME__.setIpcMocks(${JSON.stringify(this.activeMocks)})`, false);
+        if (t.setIpcMocks) {
+          await t.setIpcMocks(this.activeMocks);
+        }
+      });
+    this.pendingMockSync = run;
+    try {
+      await run;
+    } finally {
+      if (this.pendingMockSync === run) {
+        this.pendingMockSync = null;
+      }
     }
   }
 
@@ -1193,16 +1286,21 @@ export class SessionManager {
 
     this.lastSnapshot = raw;
     if (this.liveListeners.size > 0) {
+      const captureId = `${this.liveConfig.sessionId}-${++this.liveCaptureSeq}`;
+      const surfaceMeta = this.getCurrentSurfaceMeta();
+      const agentMeta = this.getLiveAgentMeta('agent');
       this.emitLiveEvent({
         type: 'snapshot:captured',
+        captureId,
         snapshot: raw,
         formatted,
         diff,
-        surface: this.getCurrentSurfaceMeta(),
-        agent: this.getLiveAgentMeta('agent'),
+        surface: surfaceMeta,
+        agent: agentMeta,
         seq: ++this.liveSeq,
         timestamp: Date.now(),
       });
+      this.scheduleLiveScreenshot(captureId, surfaceMeta, agentMeta);
     }
     return { raw, diff, formatted, diffText };
   }
@@ -1215,6 +1313,102 @@ export class SessionManager {
     limit?: number;
   }): Promise<{ total: number; matches: SemanticElement[]; error?: string }> {
     return await this.activeDriver.queryElements(query);
+  }
+
+  async probeCanvasHotspots(options: {
+    canvasIndex?: number;
+    gridCols?: number;
+    gridRows?: number;
+  } = {}): Promise<CanvasSemanticNode[]> {
+    if (this.activeSurfaceKind !== 'web' || !this.isConnected) {
+      return [];
+    }
+    const t = this.requireTransport();
+    const canvasIndex = options.canvasIndex ?? 0;
+    const snap = await this.captureSnapshot({ includeLayoutAudit: false });
+    const regions = snap.raw.stats.canvasRegions ?? [];
+    const region = regions[canvasIndex];
+    if (!region || region.width < 20 || region.height < 20) {
+      return [];
+    }
+
+    const cols = Math.max(2, Math.min(12, options.gridCols ?? 6));
+    const rows = Math.max(2, Math.min(10, options.gridRows ?? 4));
+    const interactiveCursors = new Set([
+      'pointer',
+      'grab',
+      'grabbing',
+      'move',
+      'text',
+      'crosshair',
+      'col-resize',
+      'row-resize',
+    ]);
+
+    const hits: Array<{ x: number; y: number; cursor: string; tooltipText: string }> = [];
+    const cellW = Math.max(16, Math.round(region.width / cols));
+    const cellH = Math.max(16, Math.round(region.height / rows));
+
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const px = Math.round(region.x + ((c + 0.5) / cols) * region.width);
+        const py = Math.round(region.y + ((r + 0.5) / rows) * region.height);
+        await t.dispatchMouseMove(px, py);
+        await new Promise((res) => setTimeout(res, 12));
+        const sample = await this.evalProbe<{ cursor: string; tooltipText: string }>(
+          `window.__PUSHME__.sampleCanvasCursorAndTooltip(${canvasIndex})`,
+          false
+        ).catch(() => ({ cursor: 'default', tooltipText: '' }));
+        if (interactiveCursors.has(sample.cursor) || Boolean(sample.tooltipText)) {
+          hits.push({ x: px, y: py, cursor: sample.cursor, tooltipText: sample.tooltipText });
+        }
+      }
+    }
+
+    await t.dispatchMouseMove(0, 0).catch(() => {});
+
+    // Cluster hits with identical tooltipText or contiguous coordinates
+    const clustered: Array<{
+      role: string;
+      name: string;
+      bbox: BoundingBox;
+    }> = [];
+    for (const h of hits) {
+      const label = h.tooltipText || `hotspot(${h.cursor})`;
+      const existing = clustered.find(
+        (cl) =>
+          cl.name === label &&
+          Math.abs(cl.bbox.x + cl.bbox.width / 2 - h.x) <= cellW * 1.4 &&
+          Math.abs(cl.bbox.y + cl.bbox.height / 2 - h.y) <= cellH * 1.4
+      );
+      if (existing) {
+        const minX = Math.min(existing.bbox.x, h.x - Math.round(cellW / 2));
+        const minY = Math.min(existing.bbox.y, h.y - Math.round(cellH / 2));
+        const maxX = Math.max(existing.bbox.x + existing.bbox.width, h.x + Math.round(cellW / 2));
+        const maxY = Math.max(existing.bbox.y + existing.bbox.height, h.y + Math.round(cellH / 2));
+        existing.bbox = { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+      } else {
+        clustered.push({
+          role: h.tooltipText ? 'canvas-hotspot' : `canvas-${h.cursor}`,
+          name: label,
+          bbox: {
+            x: Math.round(h.x - cellW / 2),
+            y: Math.round(h.y - cellH / 2),
+            width: cellW,
+            height: cellH,
+          },
+        });
+      }
+    }
+
+    if (clustered.length > 0) {
+      await this.evalProbe(
+        `window.__PUSHME__.registerProbedCanvasHotspots(${canvasIndex}, ${JSON.stringify(clustered)})`,
+        false
+      );
+    }
+    const refreshed = await this.captureSnapshot({ includeLayoutAudit: false });
+    return refreshed.raw.canvasNodes ?? [];
   }
 
   async getEditorContent(target?: { ref?: string; locator?: SemanticLocator }): Promise<{
@@ -1426,6 +1620,9 @@ export class SessionManager {
   }
 
   async act(req: ActionRequest): Promise<ActionExecutionResult> {
+    if (this.pendingMockSync) {
+      await this.pendingMockSync.catch(() => {});
+    }
     const prevSnapshot =
       this.lastSnapshot ?? (await this.captureSnapshot({ includeLayoutAudit: false })).raw;
     const beforeConsoleLen = this.consoleLogs.length;
@@ -1519,6 +1716,7 @@ export class SessionManager {
     }
 
     if (this.liveListeners.size > 0) {
+      const captureId = `${this.liveConfig.sessionId}-${++this.liveCaptureSeq}`;
       const actionMeta = this.lastActionMeta;
       const targetRef = actionMeta?.ref ?? req.ref;
       const postEl = targetRef ? res.snapshot.elements.find((e) => e.ref === targetRef) : undefined;
@@ -1527,8 +1725,11 @@ export class SessionManager {
         includeLayoutAudit: req.includeLayoutAudit ?? false,
         mode: 'compact',
       });
+      const surfaceMeta = this.getCurrentSurfaceMeta();
+      const agentMeta = this.getLiveAgentMeta('actuator');
       this.emitLiveEvent({
         type: 'action:end',
+        captureId,
         action: req.action,
         ref: targetRef,
         target: res.target,
@@ -1551,10 +1752,11 @@ export class SessionManager {
         newErrors,
         snapshot: res.snapshot,
         formatted,
-        agent: this.getLiveAgentMeta('actuator'),
-        surface: this.getCurrentSurfaceMeta(),
+        agent: agentMeta,
+        surface: surfaceMeta,
         timestamp: Date.now(),
       });
+      this.scheduleLiveScreenshot(captureId, surfaceMeta, agentMeta);
     }
     this.lastActionMeta = null;
 
@@ -1682,14 +1884,18 @@ export class SessionManager {
     const prevEl = resolvedRef
       ? this.lastSnapshot?.elements.find((e) => e.ref === resolvedRef)
       : undefined;
+    const prevCanvasEl =
+      !prevEl && resolvedRef
+        ? this.lastSnapshot?.canvasNodes?.find((c) => c.ref === resolvedRef)
+        : undefined;
     const targetDescPreview = resolvedInfo
       ? `${resolvedInfo.role ?? resolvedInfo.tag ?? 'element'}${resolvedInfo.name ? ` "${resolvedInfo.name}"` : ''}`
       : undefined;
     this.lastActionMeta = {
       ref: resolvedRef,
-      bbox: resolvedInfo?.bbox ?? prevEl?.bbox,
+      bbox: resolvedInfo?.bbox ?? prevEl?.bbox ?? prevCanvasEl?.bbox,
       center: resolvedInfo?.center,
-      beforeValue: prevEl?.value,
+      beforeValue: prevEl?.value ?? prevCanvasEl?.value,
     };
 
     if (this.liveListeners.size > 0 && req.action !== 'drag_and_drop') {
@@ -1699,11 +1905,11 @@ export class SessionManager {
         ref: resolvedRef,
         target: targetDescPreview,
         locator: resolvedInfo?.locator ?? enrichedLocator,
-        bbox: resolvedInfo?.bbox ?? prevEl?.bbox,
+        bbox: resolvedInfo?.bbox ?? prevEl?.bbox ?? prevCanvasEl?.bbox,
         center: resolvedInfo?.center,
         value: req.value,
         text: req.text,
-        beforeValue: prevEl?.value,
+        beforeValue: prevEl?.value ?? prevCanvasEl?.value,
         key: req.key,
         agent: this.getLiveAgentMeta('actuator'),
         surface: this.getCurrentSurfaceMeta(),
@@ -1714,6 +1920,18 @@ export class SessionManager {
     switch (req.action) {
       case 'click':
         await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 1 });
+        if (resolvedInfo?.isCanvasFallback) {
+          await this.evalProbe(
+            `window.__PUSHME__.activateCanvasFallback(${JSON.stringify({ ref: resolvedRef, locator: enrichedLocator })})`,
+            false
+          ).catch(() => null);
+        }
+        if (resolvedInfo?.isCanvasNode && resolvedInfo.canvasSource === 'echarts' && resolvedRef) {
+          await this.evalProbe(
+            `window.__PUSHME__.dispatchCanvasSemanticAction(${JSON.stringify(resolvedRef)}, "click")`,
+            false
+          ).catch(() => null);
+        }
         break;
       case 'dblclick':
         await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 2 });
@@ -1723,6 +1941,12 @@ export class SessionManager {
         break;
       case 'hover':
         await t.dispatchMouseMove(cx, cy);
+        if (resolvedInfo?.isCanvasNode && resolvedInfo.canvasSource === 'echarts' && resolvedRef) {
+          await this.evalProbe(
+            `window.__PUSHME__.dispatchCanvasSemanticAction(${JSON.stringify(resolvedRef)}, "hover")`,
+            false
+          ).catch(() => null);
+        }
         break;
       case 'focus':
         await this.evalProbe(
@@ -1731,6 +1955,12 @@ export class SessionManager {
         );
         break;
       case 'clear': {
+        if (resolvedInfo?.isCanvasNode) {
+          await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 1 });
+          await t.dispatchKey('a', ['Control']);
+          await t.dispatchKey('Backspace');
+          break;
+        }
         const res = await this.evalProbe<{ ok: boolean; error?: string }>(
           `window.__PUSHME__.clearInput(${JSON.stringify({ ref: req.ref, locator: enrichedLocator })})`,
           false
@@ -1740,10 +1970,12 @@ export class SessionManager {
       }
       case 'fill': {
         await t.dispatchMouseClick(cx, cy, { button: 'left', clickCount: 1 });
-        const clearRes = await this.evalProbe<{ ok: boolean; error?: string }>(
-          `window.__PUSHME__.clearInput(${JSON.stringify({ ref: req.ref, locator: enrichedLocator })})`,
-          false
-        );
+        const clearRes = resolvedInfo?.isCanvasNode
+          ? { ok: false }
+          : await this.evalProbe<{ ok: boolean; error?: string }>(
+              `window.__PUSHME__.clearInput(${JSON.stringify({ ref: req.ref, locator: enrichedLocator })})`,
+              false
+            );
         if (!clearRes.ok) {
           await t.dispatchKey('a', ['Control']);
           await t.dispatchKey('Backspace');
@@ -2110,12 +2342,17 @@ export class SessionManager {
     this.recordedSteps = [];
   }
 
+  isRecording(): boolean {
+    return this.recordingEnabled;
+  }
+
   setRecording(enabled: boolean): void {
     this.recordingEnabled = enabled;
   }
 
   private async disconnectTransportOnly(): Promise<void> {
     this.probeReady = false;
+    this.pendingLiveScreenshot = null;
     if (this.transport) {
       await this.transport.close().catch(() => {});
       this.transport = null;

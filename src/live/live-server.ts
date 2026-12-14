@@ -61,6 +61,9 @@ export class PushmeLiveServer {
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly maxTimelineFrames: number;
+  private readonly maxScreenshots: number;
+  private readonly maxScreenshotBytes: number;
+  private readonly startedAt = Date.now();
   private httpServer: http.Server | null = null;
   private viewerWss: WebSocketServer | null = null;
   private ingestWss: WebSocketServer | null = null;
@@ -68,13 +71,18 @@ export class PushmeLiveServer {
   private ingestClients = new Set<WebSocket>();
   private ingestSocketAgents = new Map<WebSocket, Set<string>>();
   private boundPort = 0;
+  private idleSinceAllAgentsLeft = false;
 
   private seq = 0;
+  private screenshotSeq = 0;
+  private screenshotTotalBytes = 0;
   private activeSurfaceKey: string | undefined;
   private agents = new Map<string, LiveAgentMeta>();
   private cursors = new Map<string, LiveCursorPoint>();
   private surfaces = new Map<string, LiveSurfaceState>();
   private timeline: LiveTimelineFrame[] = [];
+  private screenshots = new Map<string, { data: Buffer; mimeType: string; bytes: number }>();
+  private captureIdToFrame = new Map<string, { seq: number; surfaceKey: string }>();
   private pages = new Map<string, LivePageCoverageEntry>();
   private discoveredNav = new Map<string, LiveDiscoveredNavItem>();
   private currentPageBySurface = new Map<string, { pageKey: string; title: string }>();
@@ -84,6 +92,8 @@ export class PushmeLiveServer {
     this.host = options.host ?? '127.0.0.1';
     this.requestedPort = options.port ?? 19888;
     this.maxTimelineFrames = options.maxTimelineFrames ?? 400;
+    this.maxScreenshots = Math.max(1, options.maxScreenshots ?? 120);
+    this.maxScreenshotBytes = Math.max(64 * 1024, options.maxScreenshotBytes ?? 48 * 1024 * 1024);
   }
 
   get port(): number {
@@ -252,6 +262,23 @@ export class PushmeLiveServer {
       return;
     }
 
+    if (req.method === 'GET' && reqUrl.pathname.startsWith('/api/screenshots/')) {
+      const m = reqUrl.pathname.match(/^\/api\/screenshots\/([a-zA-Z0-9_-]+)$/);
+      const entry = m ? this.screenshots.get(m[1]) : undefined;
+      if (entry) {
+        res.writeHead(200, {
+          'Content-Type': entry.mimeType,
+          'Content-Length': String(entry.bytes),
+          'Cache-Control': 'private, max-age=3600',
+        });
+        res.end(entry.data);
+      } else {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Screenshot not found');
+      }
+      return;
+    }
+
     if (req.method === 'GET' && reqUrl.pathname === '/health') {
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -261,6 +288,8 @@ export class PushmeLiveServer {
         JSON.stringify({
           ok: true,
           version: PUSHME_VERSION,
+          pid: process.pid,
+          startedAt: this.startedAt,
           url: this.url,
           ingestUrl: this.ingestUrl,
           clients: this.viewerClients.size,
@@ -269,8 +298,23 @@ export class PushmeLiveServer {
           surfaces: this.surfaces.size,
           pages: this.pages.size,
           timelineLength: this.timeline.length,
+          screenshots: this.screenshots.size,
+          capabilities: {
+            screenshots: true,
+            clear: true,
+          },
         })
       );
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/api/clear') {
+      this.resetState();
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
 
@@ -335,7 +379,34 @@ export class PushmeLiveServer {
     return free ?? agent.color ?? SWARM_PALETTE[this.agents.size % SWARM_PALETTE.length];
   }
 
+  resetState(): void {
+    this.seq = 0;
+    this.activeSurfaceKey = undefined;
+    this.cursors.clear();
+    this.surfaces.clear();
+    this.timeline = [];
+    this.pages.clear();
+    this.discoveredNav.clear();
+    this.currentPageBySurface.clear();
+    this.screenshots.clear();
+    this.screenshotTotalBytes = 0;
+    this.captureIdToFrame.clear();
+    this.idleSinceAllAgentsLeft = false;
+    this.broadcast({
+      type: 'init',
+      state: this.getHydratedState('live'),
+    });
+  }
+
   registerAgent(agent: LiveAgentMeta): void {
+    if (
+      this.idleSinceAllAgentsLeft &&
+      this.agents.size === 0 &&
+      (this.timeline.length > 0 || this.surfaces.size > 0)
+    ) {
+      this.resetState();
+    }
+    this.idleSinceAllAgentsLeft = false;
     const color = this.resolveAgentColor(agent);
     this.agents.set(agent.agentId, { ...agent, color });
   }
@@ -347,6 +418,9 @@ export class PushmeLiveServer {
       if (cursor.agentId === agentId) {
         this.cursors.delete(key);
       }
+    }
+    if (this.agents.size === 0) {
+      this.idleSinceAllAgentsLeft = true;
     }
     this.broadcast({ type: 'agent:left', agentId, timestamp: Date.now() });
   }
@@ -370,10 +444,96 @@ export class PushmeLiveServer {
     activeCursor.contendedWith = contended.length > 0 ? contended : undefined;
   }
 
+  private deleteEphemeralScreenshot(id: string): void {
+    const entry = this.screenshots.get(id);
+    if (!entry) return;
+    this.screenshots.delete(id);
+    this.screenshotTotalBytes = Math.max(0, this.screenshotTotalBytes - entry.bytes);
+    for (const frame of this.timeline) {
+      if (frame.screenshotId === id) {
+        delete frame.screenshotId;
+      }
+    }
+    for (const surf of this.surfaces.values()) {
+      if (surf.screenshotId === id) {
+        delete surf.screenshotId;
+      }
+    }
+  }
+
+  private storeEphemeralScreenshot(base64: string, mimeType: string): string | null {
+    const buf = Buffer.from(base64, 'base64');
+    if (buf.length === 0 || buf.length > this.maxScreenshotBytes) {
+      return null;
+    }
+    while (
+      this.screenshots.size > 0 &&
+      (this.screenshots.size >= this.maxScreenshots ||
+        this.screenshotTotalBytes + buf.length > this.maxScreenshotBytes)
+    ) {
+      const oldestKey = this.screenshots.keys().next().value;
+      if (!oldestKey) break;
+      this.deleteEphemeralScreenshot(oldestKey);
+    }
+    const id = `ss-${++this.screenshotSeq}`;
+    this.screenshots.set(id, { data: buf, mimeType, bytes: buf.length });
+    this.screenshotTotalBytes += buf.length;
+    return id;
+  }
+
   ingestEvent(event: LiveEvent): void {
     const agentColor = this.resolveAgentColor(event.agent);
     const normalizedAgent: LiveAgentMeta = { ...event.agent, color: agentColor };
     this.agents.set(normalizedAgent.agentId, normalizedAgent);
+
+    if (event.type === 'frame:screenshot') {
+      const id = this.storeEphemeralScreenshot(event.screenshot.base64, event.screenshot.mimeType);
+      if (!id) return;
+      const mapped = this.captureIdToFrame.get(event.captureId);
+      const fallbackSurfaceKey = buildSurfaceKey(normalizedAgent.sessionId, event.surface);
+      let targetFrame: LiveTimelineFrame | undefined;
+      if (mapped) {
+        targetFrame = this.timeline.find((f) => f.seq === mapped.seq);
+      }
+      if (!targetFrame) {
+        for (let i = this.timeline.length - 1; i >= 0; i--) {
+          const candidate = this.timeline[i];
+          if (
+            candidate.surfaceKey === fallbackSurfaceKey &&
+            (candidate.kind === 'snapshot' || candidate.kind === 'action:end')
+          ) {
+            targetFrame = candidate;
+            break;
+          }
+        }
+      }
+      if (!targetFrame) {
+        this.deleteEphemeralScreenshot(id);
+        return;
+      }
+      targetFrame.screenshotId = id;
+      const surf = this.surfaces.get(targetFrame.surfaceKey);
+      if (surf) {
+        let latestSnapshotSeq = targetFrame.seq;
+        for (let i = this.timeline.length - 1; i >= 0; i--) {
+          const item = this.timeline[i];
+          if (item.surfaceKey === targetFrame.surfaceKey && item.snapshot) {
+            latestSnapshotSeq = item.seq;
+            break;
+          }
+        }
+        if (targetFrame.seq >= latestSnapshotSeq || !surf.screenshotId) {
+          surf.screenshotId = id;
+        }
+      }
+      this.broadcast({
+        type: 'frame:screenshot',
+        seq: targetFrame.seq,
+        surfaceKey: targetFrame.surfaceKey,
+        screenshotId: id,
+      });
+      return;
+    }
 
     if (event.type === 'session:status') {
       if (event.surface) {
@@ -410,6 +570,10 @@ export class PushmeLiveServer {
       surf.diff = event.diff;
       surf.updatedAt = event.timestamp;
       const pageRef = this.recordSnapshotPage(surfaceKey, event.snapshot, frameSeq, event.timestamp);
+      if (surf.uxReport && (!pageRef || surf.uxReportPageKey !== pageRef.pageKey)) {
+        delete surf.uxReport;
+        delete surf.uxReportPageKey;
+      }
       frame = {
         seq: frameSeq,
         timestamp: event.timestamp,
@@ -425,32 +589,35 @@ export class PushmeLiveServer {
         pageTitle: pageRef?.title,
       };
     } else if (event.type === 'action:start') {
-      const x = event.center?.x ?? (event.bbox ? Math.round(event.bbox.x + event.bbox.width / 2) : 0);
-      const y = event.center?.y ?? (event.bbox ? Math.round(event.bbox.y + event.bbox.height / 2) : 0);
-      const roleColor = this.agents.size > 1 ? agentColor : ROLE_COLORS.actuator;
-      cursor = {
-        x,
-        y,
-        bbox: event.bbox,
-        ref: event.ref,
-        label: event.target ?? event.action,
-        action: event.action,
-        role: 'actuator',
-        agentId: normalizedAgent.agentId,
-        agentLabel: normalizedAgent.label,
-        color: roleColor,
-        status: 'acting',
-        fromPoint: event.fromCenter,
-        textPreview:
-          event.value !== undefined || event.text !== undefined
-            ? { before: event.beforeValue, input: event.value ?? event.text }
-            : undefined,
-        surfaceId: event.surface.surfaceId,
-        surfaceKey,
-        timestamp: event.timestamp,
-      };
-      this.applyContention(surfaceKey, cursor);
-      this.cursors.set(`${cursor.agentId}:${cursor.role}`, cursor);
+      const hasCoords = Boolean(event.center || event.bbox);
+      if (hasCoords) {
+        const x = event.center?.x ?? Math.round(event.bbox!.x + event.bbox!.width / 2);
+        const y = event.center?.y ?? Math.round(event.bbox!.y + event.bbox!.height / 2);
+        const roleColor = this.agents.size > 1 ? agentColor : ROLE_COLORS.actuator;
+        cursor = {
+          x,
+          y,
+          bbox: event.bbox,
+          ref: event.ref,
+          label: event.target ?? event.action,
+          action: event.action,
+          role: 'actuator',
+          agentId: normalizedAgent.agentId,
+          agentLabel: normalizedAgent.label,
+          color: roleColor,
+          status: 'acting',
+          fromPoint: event.fromCenter,
+          textPreview:
+            event.value !== undefined || event.text !== undefined
+              ? { before: event.beforeValue, input: event.value ?? event.text }
+              : undefined,
+          surfaceId: event.surface.surfaceId,
+          surfaceKey,
+          timestamp: event.timestamp,
+        };
+        this.applyContention(surfaceKey, cursor);
+        this.cursors.set(`${cursor.agentId}:${cursor.role}`, cursor);
+      }
       const curPage = this.currentPageBySurface.get(surfaceKey);
       frame = {
         seq: frameSeq,
@@ -460,7 +627,7 @@ export class PushmeLiveServer {
         surfaceKey,
         agent: normalizedAgent,
         surface: event.surface,
-        cursor,
+        ...(cursor ? { cursor } : {}),
         pageKey: curPage?.pageKey,
         pageTitle: curPage?.title,
       };
@@ -477,32 +644,35 @@ export class PushmeLiveServer {
       }
       surf.updatedAt = event.timestamp;
 
-      const x = event.center?.x ?? (event.bbox ? Math.round(event.bbox.x + event.bbox.width / 2) : 0);
-      const y = event.center?.y ?? (event.bbox ? Math.round(event.bbox.y + event.bbox.height / 2) : 0);
-      const roleColor = this.agents.size > 1 ? agentColor : ROLE_COLORS.actuator;
-      cursor = {
-        x,
-        y,
-        bbox: event.bbox,
-        ref: event.ref,
-        label: event.target ?? event.action,
-        action: event.action,
-        role: 'actuator',
-        agentId: normalizedAgent.agentId,
-        agentLabel: normalizedAgent.label,
-        color: roleColor,
-        status: event.ok ? 'ok' : 'error',
-        detail: event.error ?? event.warning,
-        textPreview:
-          event.afterValue !== undefined || event.beforeValue !== undefined
-            ? { before: event.beforeValue, after: event.afterValue }
-            : undefined,
-        surfaceId: event.surface.surfaceId,
-        surfaceKey,
-        timestamp: event.timestamp,
-      };
-      this.applyContention(surfaceKey, cursor);
-      this.cursors.set(`${cursor.agentId}:${cursor.role}`, cursor);
+      const hasCoords = Boolean(event.center || event.bbox);
+      if (hasCoords) {
+        const x = event.center?.x ?? Math.round(event.bbox!.x + event.bbox!.width / 2);
+        const y = event.center?.y ?? Math.round(event.bbox!.y + event.bbox!.height / 2);
+        const roleColor = this.agents.size > 1 ? agentColor : ROLE_COLORS.actuator;
+        cursor = {
+          x,
+          y,
+          bbox: event.bbox,
+          ref: event.ref,
+          label: event.target ?? event.action,
+          action: event.action,
+          role: 'actuator',
+          agentId: normalizedAgent.agentId,
+          agentLabel: normalizedAgent.label,
+          color: roleColor,
+          status: event.ok ? 'ok' : 'error',
+          detail: event.error ?? event.warning,
+          textPreview:
+            event.afterValue !== undefined || event.beforeValue !== undefined
+              ? { before: event.beforeValue, after: event.afterValue }
+              : undefined,
+          surfaceId: event.surface.surfaceId,
+          surfaceKey,
+          timestamp: event.timestamp,
+        };
+        this.applyContention(surfaceKey, cursor);
+        this.cursors.set(`${cursor.agentId}:${cursor.role}`, cursor);
+      }
       const summaryText = `${event.ok ? '✓' : '✗'} ${event.action} ${event.target ?? event.ref ?? ''}`.trim();
       const pageRef = this.recordSnapshotPage(surfaceKey, event.snapshot, frameSeq, event.timestamp, {
         isActionEnd: true,
@@ -511,6 +681,10 @@ export class PushmeLiveServer {
         newErrors: event.newErrors,
         ok: event.ok,
       });
+      if (surf.uxReport && (!pageRef || surf.uxReportPageKey !== pageRef.pageKey)) {
+        delete surf.uxReport;
+        delete surf.uxReportPageKey;
+      }
       frame = {
         seq: frameSeq,
         timestamp: event.timestamp,
@@ -523,7 +697,7 @@ export class PushmeLiveServer {
         formatted: event.formatted,
         diff: event.diff,
         diffText: event.diffText,
-        cursor,
+        ...(cursor ? { cursor } : {}),
         newIpc: event.newIpc,
         newErrors: event.newErrors,
         pageKey: pageRef?.pageKey,
@@ -606,9 +780,10 @@ export class PushmeLiveServer {
         error: event.error,
       };
     } else if (event.type === 'audit:ux') {
-      surf.uxReport = event.report;
-      surf.updatedAt = event.timestamp;
       const curPage = this.currentPageBySurface.get(surfaceKey);
+      surf.uxReport = event.report;
+      surf.uxReportPageKey = curPage?.pageKey;
+      surf.updatedAt = event.timestamp;
       if (curPage) {
         const entry = this.pages.get(curPage.pageKey);
         if (entry) {
@@ -636,9 +811,24 @@ export class PushmeLiveServer {
       this.seq--;
       return;
     }
+    if ((event.type === 'snapshot:captured' || event.type === 'action:end') && event.captureId) {
+      this.captureIdToFrame.set(event.captureId, { seq: frameSeq, surfaceKey });
+      if (this.captureIdToFrame.size > this.maxTimelineFrames * 2) {
+        const oldestCapture = this.captureIdToFrame.keys().next().value;
+        if (oldestCapture) this.captureIdToFrame.delete(oldestCapture);
+      }
+    }
     this.timeline.push(frame);
     if (this.timeline.length > this.maxTimelineFrames) {
-      this.timeline.shift();
+      const evicted = this.timeline.shift();
+      if (evicted?.screenshotId) {
+        const stillReferenced =
+          this.timeline.some((f) => f.screenshotId === evicted.screenshotId) ||
+          [...this.surfaces.values()].some((s) => s.screenshotId === evicted.screenshotId);
+        if (!stillReferenced) {
+          this.deleteEphemeralScreenshot(evicted.screenshotId);
+        }
+      }
     }
 
     const { pages, unvisitedNavItems } = this.buildPagesSnapshot();
@@ -814,10 +1004,25 @@ export class PushmeLiveServer {
 
   getHydratedState(mode: 'live' | 'replay' = 'live'): LiveHydratedState {
     const surfacesObj: Record<string, LiveSurfaceState> = {};
-    for (const [k, v] of this.surfaces.entries()) surfacesObj[k] = v;
+    for (const [k, v] of this.surfaces.entries()) {
+      if (mode === 'replay' && v.screenshotId !== undefined) {
+        const { screenshotId: _omitted, ...cleanSurface } = v;
+        surfacesObj[k] = cleanSurface;
+      } else {
+        surfacesObj[k] = v;
+      }
+    }
     const cursorsObj: Record<string, LiveCursorPoint> = {};
     for (const [k, v] of this.cursors.entries()) cursorsObj[k] = v;
     const { pages, unvisitedNavItems } = this.buildPagesSnapshot();
+    const timeline =
+      mode === 'replay'
+        ? this.timeline.map((f) => {
+            if (f.screenshotId === undefined) return f;
+            const { screenshotId: _omitted, ...cleanFrame } = f;
+            return cleanFrame;
+          })
+        : [...this.timeline];
     return {
       mode,
       exportedAt: mode === 'replay' ? new Date().toISOString() : undefined,
@@ -826,7 +1031,7 @@ export class PushmeLiveServer {
       agents: [...this.agents.values()],
       cursors: cursorsObj,
       surfaces: surfacesObj,
-      timeline: [...this.timeline],
+      timeline,
       pages,
       unvisitedNavItems,
     };
@@ -869,26 +1074,48 @@ export class PushmeLiveServer {
     this.ingestClients.clear();
     this.ingestSocketAgents.clear();
 
+    const closeWithTimeout = (fn: (done: () => void) => void): Promise<void> =>
+      new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 1000);
+        timer.unref?.();
+        try {
+          fn(finish);
+        } catch {
+          finish();
+        }
+      });
+
     if (this.viewerWss) {
       const wss = this.viewerWss;
       this.viewerWss = null;
-      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await closeWithTimeout((done) => wss.close(done));
     }
 
     if (this.ingestWss) {
       const wss = this.ingestWss;
       this.ingestWss = null;
-      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await closeWithTimeout((done) => wss.close(done));
     }
 
     if (this.httpServer) {
       const server = this.httpServer;
       this.httpServer = null;
       try {
+        server.closeIdleConnections?.();
         server.closeAllConnections?.();
       } catch {}
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await closeWithTimeout((done) => server.close(done));
     }
+    this.screenshots.clear();
+    this.screenshotTotalBytes = 0;
+    this.captureIdToFrame.clear();
     this.boundPort = 0;
   }
 }

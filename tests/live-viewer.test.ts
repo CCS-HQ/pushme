@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -1298,4 +1299,487 @@ describe('live-viewer (Default MCP Mode & Enhanced Replay)', () => {
       await liveServer.close();
     }
   }, 30_000);
+});
+
+describe('live-viewer (Ephemeral Screenshots in RAM, Zero Persistence & Zero AI)', () => {
+  it('enforces bounded RAM eviction (maxScreenshots) and strips screenshotId from replay state', async () => {
+    const server = new PushmeLiveServer({ port: 0, maxScreenshots: 2, agentId: 'ss-unit', agentLabel: 'SS Unit' });
+    try {
+      const started = await server.start();
+      const snap = makeMockSnapshot('/home', 'hi');
+      const fakeJpegBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]).toString('base64');
+      const agent = {
+        agentId: 'ss-unit',
+        label: 'SS Unit',
+        color: '#a855f7',
+        role: 'agent' as const,
+        sessionId: 'sess-unit',
+      };
+      const surface = { surfaceId: 'main', kind: 'web' as const, title: 'App', url: snap.url };
+
+      for (let i = 1; i <= 3; i++) {
+        const captureId = `cap-${i}`;
+        server.ingestEvent({
+          type: 'snapshot:captured',
+          captureId,
+          snapshot: snap,
+          formatted: formatSemanticSnapshot(snap),
+          surface,
+          agent,
+          seq: i,
+          timestamp: Date.now() + i,
+        });
+        server.ingestEvent({
+          type: 'frame:screenshot',
+          captureId,
+          screenshot: { base64: fakeJpegBase64, mimeType: 'image/jpeg' },
+          surface,
+          agent,
+          timestamp: Date.now() + i,
+        });
+      }
+
+      const healthRes = await fetch(`${started.url}/health`);
+      const health = (await healthRes.json()) as { screenshots: number };
+      expect(health.screenshots).toBe(2);
+
+      // ss-1 was evicted when ss-3 arrived
+      expect((await fetch(`${started.url}/api/screenshots/ss-1`)).status).toBe(404);
+      expect((await fetch(`${started.url}/api/screenshots/ss-2`)).status).toBe(200);
+      expect((await fetch(`${started.url}/api/screenshots/ss-3`)).status).toBe(200);
+
+      const liveState = server.getHydratedState('live');
+      expect(liveState.timeline[0].screenshotId).toBeUndefined();
+      expect(liveState.timeline[1].screenshotId).toBe('ss-2');
+      expect(liveState.timeline[2].screenshotId).toBe('ss-3');
+
+      const replayState = server.getHydratedState('replay');
+      expect(replayState.timeline.every((f) => f.screenshotId === undefined)).toBe(true);
+      expect(Object.values(replayState.surfaces).every((s) => s.screenshotId === undefined)).toBe(true);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it.runIf(Boolean(findChromiumBinary()))(
+    'captures ephemeral live playback screenshots in RAM without leaking to AI payloads or persisted exports',
+    async () => {
+      const htmlServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html>
+<body style="margin:0;padding:24px;font-family:sans-serif;background:#f8fafc;">
+  <h1 style="margin:0 0 16px;color:#0f172a;">Live Screenshot App</h1>
+  <button id="toggle-btn" style="padding:10px 18px;background:#2563eb;color:#fff;border:none;border-radius:6px;"
+    onclick="this.textContent='Clicked!'">Click Target</button>
+</body>
+</html>`);
+      });
+      await new Promise<void>((resolve) => htmlServer.listen(0, '127.0.0.1', () => resolve()));
+      const appUrl = `http://127.0.0.1:${(htmlServer.address() as AddressInfo).port}/`;
+
+      const liveServer = new PushmeLiveServer({ port: 0, agentId: 'ss-e2e', agentLabel: 'SS E2E' });
+      const targetSession = new SessionManager();
+      const browserVerifier = new SessionManager();
+      let detach = () => {};
+
+      try {
+        const started = await liveServer.start();
+        ({ detach } = liveServer.attachSession(targetSession));
+
+        await targetSession.launch({ targetKind: 'web', url: appUrl, headless: true });
+        const snap = await targetSession.captureSnapshot({ includeLayoutAudit: false });
+        const actRes = await targetSession.act({
+          action: 'click',
+          locator: { role: 'button', name: 'Click Target' },
+        });
+
+        // 1. Verify AI-facing snapshot and action payloads contain ZERO screenshots/image data
+        const snapSerialized = JSON.stringify(snap.raw);
+        const actSerialized = JSON.stringify(actRes);
+        expect(snapSerialized).not.toContain('screenshotId');
+        expect(snapSerialized).not.toContain('data:image/');
+        expect(snap.formatted).not.toContain('data:image/');
+        expect(actSerialized).not.toContain('screenshotId');
+        expect(actSerialized).not.toContain('data:image/');
+
+        // 2. Poll briefly for background out-of-band frame:screenshot arrival
+        let ssIds: string[] = [];
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline) {
+          const st = liveServer.getHydratedState('live');
+          ssIds = st.timeline.map((f) => f.screenshotId).filter((x): x is string => Boolean(x));
+          if (ssIds.length >= 2) break;
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        expect(ssIds.length).toBeGreaterThanOrEqual(1);
+
+        const latestId = ssIds[ssIds.length - 1];
+        const imgRes = await fetch(`${started.url}/api/screenshots/${latestId}`);
+        expect(imgRes.status).toBe(200);
+        expect(imgRes.headers.get('content-type')).toBe('image/jpeg');
+        const imgBuf = Buffer.from(await imgRes.arrayBuffer());
+        expect(imgBuf.length).toBeGreaterThan(200);
+        expect(imgBuf[0]).toBe(0xff);
+        expect(imgBuf[1]).toBe(0xd8);
+
+        // 3. Verify exported replay HTML & JSON do NOT persist screenshots
+        const exportHtml = await (await fetch(`${started.url}/api/export.html`)).text();
+        const exportJson = await (await fetch(`${started.url}/api/replay.json`)).text();
+        expect(exportHtml).not.toContain('data:image/');
+        expect(exportHtml).not.toContain(latestId);
+        const initialStateMatch = exportHtml.match(/const INITIAL_STATE\s*=\s*(\{[\s\S]*?\});\r?\n/);
+        expect(initialStateMatch).toBeTruthy();
+        expect(initialStateMatch![1]).not.toContain('screenshotId');
+        expect(initialStateMatch![1]).not.toContain(latestId);
+        expect(exportJson).not.toContain('data:image/');
+        expect(exportJson).not.toContain('screenshotId');
+        expect(exportJson).not.toContain(latestId);
+
+        // 4. Verify Live Viewer UI renders real screenshot + Screen/Wire toggles cleanly
+        await browserVerifier.launch({ targetKind: 'web', url: started.url, headless: true });
+        const imgVisible = await browserVerifier.waitFor({
+          type: 'element_visible',
+          locator: { css: '.stage-shell.has-screenshot #stage-screenshot' },
+          timeoutMs: 5000,
+        });
+        expect(imgVisible.satisfied).toBe(true);
+
+        const loadedImg = await browserVerifier.evalProbePublic<{ complete: boolean; naturalWidth: number }>(
+          '(() => { const el = document.getElementById("stage-screenshot"); return { complete: Boolean(el && el.complete), naturalWidth: (el && el.naturalWidth) || 0 }; })()',
+          false
+        );
+        expect(loadedImg.complete).toBe(true);
+        expect(loadedImg.naturalWidth).toBeGreaterThan(100);
+
+        // Toggle Screen off -> screenshot hides
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-screenshot' } });
+        const hiddenRes = await browserVerifier.waitFor({
+          type: 'element_hidden',
+          locator: { css: '#stage-screenshot' },
+          timeoutMs: 3000,
+        });
+        expect(hiddenRes.satisfied).toBe(true);
+
+        // Toggle Screen back on & Wire off -> pure screenshot mode (.wire-hidden)
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-screenshot' } });
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-wireframe' } });
+        const wireHiddenRes = await browserVerifier.waitFor({
+          type: 'element_visible',
+          locator: { css: '.stage-shell.has-screenshot.wire-hidden #stage-screenshot' },
+          timeoutMs: 3000,
+        });
+        expect(wireHiddenRes.satisfied).toBe(true);
+
+        // Click Clear -> restores empty stage & clears RAM screenshots cleanly
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-clear' } });
+        const emptyAfterClear = await browserVerifier.waitFor({
+          type: 'element_visible',
+          locator: { css: '#stage-empty' },
+          timeoutMs: 3000,
+        });
+        expect(emptyAfterClear.satisfied).toBe(true);
+        const healthAfterClear = (await (await fetch(`${started.url}/health`)).json()) as {
+          timelineLength: number;
+          screenshots: number;
+        };
+        expect(healthAfterClear.timelineLength).toBe(0);
+        expect(healthAfterClear.screenshots).toBe(0);
+
+        const diag = await browserVerifier.getDiagnostics({ includeLogs: false });
+        const jsErrors = diag.consoleLogs.filter((l) => l.level === 'error' || l.level === 'exception');
+        expect(jsErrors).toEqual([]);
+      } finally {
+        detach();
+        await browserVerifier.close(true).catch(() => {});
+        await targetSession.close(true).catch(() => {});
+        await liveServer.close();
+        await new Promise<void>((resolve) => htmlServer.close(() => resolve()));
+      }
+    },
+    35_000
+  );
+
+  it('auto-resets stale timeline/screenshots when all previous agents leave and a new session registers', async () => {
+    const server = new PushmeLiveServer({ port: 0 });
+    try {
+      const started = await server.start();
+      const snap = makeMockSnapshot('/old-route', 'stale');
+      const fakeJpegBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]).toString('base64');
+      const agentA = {
+        agentId: 'agent-old',
+        label: 'Old Agent',
+        color: '#a855f7',
+        role: 'agent' as const,
+        sessionId: 'sess-old',
+      };
+      const surfaceOld = { surfaceId: 'main', kind: 'web' as const, title: 'Old App', url: snap.url };
+
+      server.registerAgent(agentA);
+      server.ingestEvent({
+        type: 'snapshot:captured',
+        captureId: 'old-1',
+        snapshot: snap,
+        formatted: formatSemanticSnapshot(snap),
+        surface: surfaceOld,
+        agent: agentA,
+        seq: 1,
+        timestamp: Date.now(),
+      });
+      server.ingestEvent({
+        type: 'frame:screenshot',
+        captureId: 'old-1',
+        screenshot: { base64: fakeJpegBase64, mimeType: 'image/jpeg' },
+        surface: surfaceOld,
+        agent: agentA,
+        timestamp: Date.now(),
+      });
+      expect(server.getHydratedState('live').timeline).toHaveLength(1);
+
+      // Agent disconnects -> history stays inspectable while idle
+      server.unregisterAgent(agentA.agentId);
+      expect(server.getHydratedState('live').timeline).toHaveLength(1);
+
+      // New agent connects -> stale session state auto-clears
+      const agentB = {
+        agentId: 'agent-new',
+        label: 'New Agent',
+        color: '#06b6d4',
+        role: 'agent' as const,
+        sessionId: 'sess-new',
+      };
+      server.registerAgent(agentB);
+
+      const resetState = server.getHydratedState('live');
+      expect(resetState.timeline).toHaveLength(0);
+      expect(Object.keys(resetState.surfaces)).toHaveLength(0);
+      const health = (await (await fetch(`${started.url}/health`)).json()) as { screenshots: number; capabilities?: { clear?: boolean } };
+      expect(health.screenshots).toBe(0);
+      expect(health.capabilities?.clear).toBe(true);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('exits cleanly on MCP stdin EOF and releases the live port without leaving an orphan process', async () => {
+    const freePort = await findFreePort();
+    const child = spawn(process.execPath, [path.resolve('dist/cli.js')], {
+      env: {
+        ...process.env,
+        PUSHME_LIVE_PORT: String(freePort),
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    try {
+      const deadline = Date.now() + 8000;
+      let healthOk = false;
+      while (Date.now() < deadline) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${freePort}/health`, { signal: AbortSignal.timeout(300) });
+          if (res.ok) {
+            healthOk = true;
+            break;
+          }
+        } catch {}
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      expect(healthOk).toBe(true);
+
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('MCP process did not exit within 3.5s after stdin EOF')), 3500);
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+        child.stdin?.end();
+      });
+      expect(exitCode).toBe(0);
+
+      // Port must now be immediately free for a fresh PushmeLiveServer
+      const rebound = new PushmeLiveServer({ port: freePort });
+      try {
+        const started = await rebound.start();
+        expect(started.port).toBe(freePort);
+      } finally {
+        await rebound.close();
+      }
+    } finally {
+      if (child.exitCode === null) {
+        child.kill('SIGKILL');
+      }
+    }
+  }, 15_000);
+
+  it.runIf(Boolean(findChromiumBinary()))(
+    'isolates uxReport issue overlays per SPA pageKey and drops (0, 0) cursors on non-spatial actions',
+    async () => {
+      const server = new PushmeLiveServer({ port: 0, agentId: 'iso-agent', agentLabel: 'Iso Agent' });
+      const browserVerifier = new SessionManager();
+      const makePageSnap = (heading: string): RawUiSnapshot => ({
+        capturedAt: Date.now(),
+        title: 'CC Switch',
+        url: 'http://localhost:3000/',
+        route: '/',
+        viewport: { width: 984, height: 631 },
+        tree: [
+          {
+            kind: 'landmark',
+            role: 'main',
+            bbox: { x: 200, y: 0, width: 784, height: 631 },
+            children: [
+              { kind: 'heading', role: 'heading', level: 1, text: heading, bbox: { x: 220, y: 20, width: 220, height: 32 } },
+            ],
+          },
+        ],
+        elements: [
+          {
+            ref: '@e1',
+            role: 'button',
+            tag: 'button',
+            name: 'Save',
+            states: { inViewport: true },
+            bbox: { x: 240, y: 80, width: 80, height: 32 },
+            locator: { role: 'button', name: 'Save', tag: 'button' },
+          },
+        ],
+        scrollables: [],
+        layoutIssues: [],
+        stats: { totalInteractive: 1, visibleInteractive: 1, totalNodes: 4 },
+      });
+
+      const agent = {
+        agentId: 'iso-agent',
+        label: 'Iso Agent',
+        color: '#a855f7',
+        role: 'actuator' as const,
+        sessionId: 'sess-iso',
+      };
+      const surface = { surfaceId: 'main', kind: 'web' as const, title: 'CC Switch', url: 'http://localhost:3000/' };
+
+      try {
+        const started = await server.start();
+        server.registerAgent(agent);
+
+        // 1. Page A ("本地路由") + UX Audit with an issue box
+        const snapA = makePageSnap('本地路由');
+        server.ingestEvent({
+          type: 'snapshot:captured',
+          snapshot: snapA,
+          formatted: formatSemanticSnapshot(snapA),
+          surface,
+          agent,
+          seq: 1,
+          timestamp: Date.now(),
+        });
+        server.ingestEvent({
+          type: 'audit:ux',
+          report: {
+            auditedAt: Date.now(),
+            viewport: { width: 984, height: 631, devicePixelRatio: 1 },
+            detectedTheme: 'light',
+            score: 58,
+            issueCounts: { small_target: 1 },
+            issues: [
+              {
+                type: 'small_target',
+                severity: 'warning',
+                ref: '@e1',
+                target: 'button "Save"',
+                detail: 'Target is 20x20',
+                bbox: { x: 240, y: 80, width: 20, height: 20 },
+              },
+            ],
+            typography: { fontFamilies: [], fontSizes: [], headingHierarchy: [], headingIssues: [] },
+            summary: {
+              totalInteractive: 1,
+              unlabeledInteractive: 0,
+              lowContrastCount: 0,
+              overlapCount: 0,
+              truncatedCount: 0,
+              smallTargetCount: 1,
+              misalignedCount: 0,
+              horizontalOverflow: false,
+            },
+          },
+          surface,
+          agent,
+          timestamp: Date.now() + 10,
+        });
+
+        // 2. Non-spatial reload action without center/bbox -> must NOT inject a (0,0) cursor
+        server.ingestEvent({
+          type: 'action:start',
+          action: 'reload',
+          target: 'reload',
+          agent,
+          surface,
+          timestamp: Date.now() + 20,
+        });
+        server.ingestEvent({
+          type: 'action:end',
+          action: 'reload',
+          target: 'reload',
+          ok: true,
+          diff: { addedElements: [], removedElements: [], changedElements: [], newAlerts: [], newDialogs: [], closedDialogs: [], hasChanges: false },
+          diffText: '',
+          newIpc: [],
+          newErrors: [],
+          snapshot: snapA,
+          formatted: formatSemanticSnapshot(snapA),
+          agent,
+          surface,
+          timestamp: Date.now() + 30,
+        });
+        const afterReloadState = server.getHydratedState('live');
+        expect(Object.keys(afterReloadState.cursors)).toHaveLength(0);
+        expect(afterReloadState.timeline.filter((f) => f.kind === 'action:start' || f.kind === 'action:end').every((f) => f.cursor === undefined)).toBe(true);
+
+        // 3. Switch to Page B ("用量统计") on the SAME SPA surfaceKey -> stale Page A uxReport MUST clear
+        const snapB = makePageSnap('用量统计');
+        server.ingestEvent({
+          type: 'action:end',
+          action: 'click',
+          ref: '@e1',
+          target: 'button "用量统计"',
+          ok: true,
+          center: { x: 100, y: 520 },
+          bbox: { x: 12, y: 504, width: 176, height: 32 },
+          diff: { addedElements: [], removedElements: [], changedElements: [], newAlerts: [], newDialogs: [], closedDialogs: [], hasChanges: true },
+          diffText: '~ changed',
+          newIpc: [],
+          newErrors: [],
+          snapshot: snapB,
+          formatted: formatSemanticSnapshot(snapB),
+          agent,
+          surface,
+          timestamp: Date.now() + 40,
+        });
+
+        const afterSwitchState = server.getHydratedState('live');
+        const surfState = Object.values(afterSwitchState.surfaces)[0]!;
+        expect(surfState.uxReport).toBeUndefined();
+
+        // 4. Verify in real headless browser: Page B shows 0 .wf-issue overlays; scrubbing to frame 1 (audit:ux) shows 1
+        await browserVerifier.launch({ targetKind: 'web', url: started.url, headless: true });
+        await browserVerifier.waitFor({ type: 'element_visible', locator: { css: '#stage-shell' }, timeoutMs: 5000 });
+        const pageBIssues = await browserVerifier.queryElements({ css: '.wf-issue' });
+        expect(pageBIssues.total).toBe(0);
+
+        // Step to frame #2 (index 1, audit:ux on Page A) using timeline slider/prev
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-prev' } });
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-prev' } });
+        await browserVerifier.act({ action: 'click', locator: { css: '#btn-prev' } });
+        const pageAIssues = await browserVerifier.waitFor({ type: 'element_visible', locator: { css: '.wf-issue' }, timeoutMs: 3000 });
+        expect(pageAIssues.satisfied).toBe(true);
+
+        const diag = await browserVerifier.getDiagnostics({ includeLogs: false });
+        expect(diag.consoleLogs.filter((l) => l.level === 'error' || l.level === 'exception')).toEqual([]);
+      } finally {
+        await browserVerifier.close(true).catch(() => {});
+        await server.close();
+      }
+    },
+    25_000
+  );
 });

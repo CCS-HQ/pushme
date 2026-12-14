@@ -4,7 +4,7 @@
  * runs adaptive event-driven waits, deep CSS/WCAG UI/UX audits,
  * Tauri v1/v2 IPC traces & mocks, and editor/scroll helpers.
  */
-export const PROBE_VERSION = '0.5.0';
+export const PROBE_VERSION = '0.6.0';
 
 export const PROBE_SCRIPT = `(() => {
   if (window.__PUSHME__ && window.__PUSHME__.version === ${JSON.stringify(PROBE_VERSION)}) {
@@ -22,6 +22,168 @@ export const PROBE_SCRIPT = `(() => {
   let elToRef = new WeakMap();
   let lastSnapshotElements = [];
   let lastScrollableEls = [];
+  let canvasNodeMap = new Map();
+  let lastCanvasNodes = [];
+  const probedCanvasHotspots = new WeakMap();
+  const canvasGraphs = new WeakMap();
+  const MAX_CANVAS_PRIMITIVES = 300;
+
+  function installCanvas2dInterceptor() {
+    if (typeof CanvasRenderingContext2D !== 'function') return;
+    const proto = CanvasRenderingContext2D.prototype;
+    if (!proto || proto.__pushmeCanvasHooked) return;
+
+    function ensureGraph(ctx) {
+      const cv = ctx && ctx.canvas;
+      if (!cv) return null;
+      let g = canvasGraphs.get(cv);
+      if (!g) {
+        g = { committed: [], pending: [] };
+        canvasGraphs.set(cv, g);
+      }
+      return g;
+    }
+
+    function mapPt(m, x, y) {
+      return { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f };
+    }
+
+    function mapBox(ctx, x, y, w, h) {
+      let m;
+      try {
+        m = typeof ctx.getTransform === 'function' ? ctx.getTransform() : { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+      } catch {
+        m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+      }
+      const p1 = mapPt(m, x, y);
+      const p2 = mapPt(m, x + w, y);
+      const p3 = mapPt(m, x, y + h);
+      const p4 = mapPt(m, x + w, y + h);
+      const minX = Math.min(p1.x, p2.x, p3.x, p4.x);
+      const maxX = Math.max(p1.x, p2.x, p3.x, p4.x);
+      const minY = Math.min(p1.y, p2.y, p3.y, p4.y);
+      const maxY = Math.max(p1.y, p2.y, p3.y, p4.y);
+      return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+    }
+
+    function recordTextCall(ctx, text, x, y) {
+      const g = ensureGraph(ctx);
+      if (!g || g.pending.length >= MAX_CANVAS_PRIMITIVES) return;
+      const str = String(text ?? '').replace(/\\s+/g, ' ').trim();
+      if (!str) return;
+      let bw = str.length * 8;
+      let ascent = 12;
+      let descent = 4;
+      try {
+        const metrics = ctx.measureText(str);
+        if (metrics && typeof metrics.width === 'number' && metrics.width > 0) bw = metrics.width;
+        if (metrics && typeof metrics.actualBoundingBoxAscent === 'number' && metrics.actualBoundingBoxAscent > 0) {
+          ascent = metrics.actualBoundingBoxAscent;
+        }
+        if (metrics && typeof metrics.actualBoundingBoxDescent === 'number' && metrics.actualBoundingBoxDescent >= 0) {
+          descent = metrics.actualBoundingBoxDescent;
+        }
+      } catch {}
+      const bh = Math.max(10, ascent + descent);
+      let tx = Number(x) || 0;
+      let ty = (Number(y) || 0) - ascent;
+      const align = ctx.textAlign;
+      if (align === 'center') tx -= bw / 2;
+      else if (align === 'right' || align === 'end') tx -= bw;
+      const base = ctx.textBaseline;
+      if (base === 'top' || base === 'hanging') ty = Number(y) || 0;
+      else if (base === 'middle') ty = (Number(y) || 0) - bh / 2;
+      else if (base === 'bottom' || base === 'ideographic') ty = (Number(y) || 0) - bh;
+
+      const box = mapBox(ctx, tx, ty, bw, bh);
+      if (box.width >= 2 && box.height >= 2) {
+        g.pending.push({
+          kind: 'text',
+          text: str.length > 120 ? str.slice(0, 119) + '…' : str,
+          box,
+          color: typeof ctx.fillStyle === 'string' ? ctx.fillStyle : '',
+        });
+      }
+    }
+
+    function recordShapeCall(ctx, kind, x, y, w, h) {
+      const g = ensureGraph(ctx);
+      if (!g || g.pending.length >= MAX_CANVAS_PRIMITIVES) return;
+      const box = mapBox(ctx, Number(x) || 0, Number(y) || 0, Number(w) || 0, Number(h) || 0);
+      if (box.width >= 8 && box.height >= 8) {
+        g.pending.push({
+          kind,
+          box,
+          color: typeof ctx.fillStyle === 'string' ? ctx.fillStyle : '',
+        });
+      }
+    }
+
+    const origClearRect = proto.clearRect;
+    const origFillText = proto.fillText;
+    const origStrokeText = proto.strokeText;
+    const origFillRect = proto.fillRect;
+    const origStrokeRect = proto.strokeRect;
+    const origRoundRect = proto.roundRect;
+    const origArc = proto.arc;
+
+    proto.clearRect = function (x, y, w, h) {
+      try {
+        const g = ensureGraph(this);
+        if (g && this.canvas) {
+          const box = mapBox(this, Number(x) || 0, Number(y) || 0, Number(w) || 0, Number(h) || 0);
+          const totalArea = Math.max(1, this.canvas.width * this.canvas.height);
+          if (box.width * box.height >= totalArea * 0.65) {
+            if (g.pending.length > 0) g.committed = g.pending;
+            g.pending = [];
+          }
+        }
+      } catch {}
+      return origClearRect.apply(this, arguments);
+    };
+
+    proto.fillText = function (text, x, y) {
+      try { recordTextCall(this, text, x, y); } catch {}
+      return origFillText.apply(this, arguments);
+    };
+
+    proto.strokeText = function (text, x, y) {
+      try { recordTextCall(this, text, x, y); } catch {}
+      return origStrokeText.apply(this, arguments);
+    };
+
+    proto.fillRect = function (x, y, w, h) {
+      try { recordShapeCall(this, 'rect', x, y, w, h); } catch {}
+      return origFillRect.apply(this, arguments);
+    };
+
+    proto.strokeRect = function (x, y, w, h) {
+      try { recordShapeCall(this, 'rect', x, y, w, h); } catch {}
+      return origStrokeRect.apply(this, arguments);
+    };
+
+    if (typeof origRoundRect === 'function') {
+      proto.roundRect = function (x, y, w, h) {
+        try { recordShapeCall(this, 'rect', x, y, w, h); } catch {}
+        return origRoundRect.apply(this, arguments);
+      };
+    }
+
+    if (typeof origArc === 'function') {
+      proto.arc = function (x, y, r) {
+        try {
+          const rad = Math.abs(Number(r) || 0);
+          if (rad >= 6) {
+            recordShapeCall(this, 'circle', (Number(x) || 0) - rad, (Number(y) || 0) - rad, rad * 2, rad * 2);
+          }
+        } catch {}
+        return origArc.apply(this, arguments);
+      };
+    }
+
+    proto.__pushmeCanvasHooked = true;
+  }
+  installCanvas2dInterceptor();
 
   // Performance / Core Web Vitals observers
   const perfMetricsState = {
@@ -1099,10 +1261,47 @@ export const PROBE_SCRIPT = `(() => {
     }
   }
 
+  const FLUTTER_SEMANTICS_TAGS = new Set([
+    'FLT-GLASS-PANE',
+    'FLUTTER-VIEW',
+    'FLT-SEMANTICS-HOST',
+    'FLT-SEMANTICS',
+  ]);
+
+  function tryActivateFlutterSemantics() {
+    let activated = false;
+    try {
+      const roots = [document];
+      const hosts = document.querySelectorAll('flt-glass-pane, flutter-view');
+      for (let i = 0; i < hosts.length; i++) {
+        if (hosts[i].shadowRoot) roots.push(hosts[i].shadowRoot);
+      }
+      for (const root of roots) {
+        const semHost = root.querySelector('flt-semantics-host');
+        if ((semHost && semHost.querySelector('flt-semantics')) || (root !== document && root.querySelector('flt-semantics'))) {
+          activated = true;
+          continue;
+        }
+        const placeholder = root.querySelector(
+          'flt-semantics-placeholder, [aria-label="Enable accessibility"]'
+        );
+        if (placeholder && !placeholder.__pushmeActivated) {
+          placeholder.__pushmeActivated = true;
+          try {
+            placeholder.click();
+            activated = true;
+          } catch {}
+        }
+      }
+    } catch {}
+    return activated;
+  }
+
   // Fast visibility check inside top-down walk() where invisible/inert/clipped ancestors are already pruned
   function isVisibleInWalk(el, cs) {
     if (el.hidden || el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) return false;
     if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+    if (FLUTTER_SEMANTICS_TAGS.has(el.tagName)) return true;
     if (cs.overflow === 'hidden' || cs.overflowY === 'hidden' || cs.overflow === 'clip' || cs.overflowY === 'clip') {
       const r = el.getBoundingClientRect();
       if (r.width <= 0.5 || r.height <= 0.5) return false;
@@ -1123,9 +1322,10 @@ export const PROBE_SCRIPT = `(() => {
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0.5 && rect.height <= 0.5) {
       if (cs.display === 'contents') return true;
+      if (FLUTTER_SEMANTICS_TAGS.has(el.tagName)) return true;
       return false;
     }
-    if (parseFloat(cs.opacity) === 0 && !isInteractiveElement(el, cs, rect)) {
+    if (parseFloat(cs.opacity) === 0 && !isInteractiveElement(el, cs, rect) && !FLUTTER_SEMANTICS_TAGS.has(el.tagName)) {
       return false;
     }
     let anc = el.parentElement;
@@ -1428,7 +1628,368 @@ export const PROBE_SCRIPT = `(() => {
     return candidates[candidates.length - 1];
   }
 
+  function extractCanvas2DStreamNodes(cv, rect, canvasLabel) {
+    const g = canvasGraphs.get(cv);
+    if (!g) return [];
+    const primitives = g.pending.length > 0 ? g.pending : g.committed;
+    if (!primitives || primitives.length === 0) return [];
+
+    const sx = rect.width / Math.max(1, cv.width);
+    const sy = rect.height / Math.max(1, cv.height);
+    const mapToViewport = (b) => ({
+      x: Math.round(rect.left + b.x * sx),
+      y: Math.round(rect.top + b.y * sy),
+      width: Math.max(2, Math.round(b.width * sx)),
+      height: Math.max(2, Math.round(b.height * sy)),
+    });
+
+    const shapes = [];
+    const texts = [];
+    for (let i = 0; i < primitives.length; i++) {
+      const p = primitives[i];
+      const vb = mapToViewport(p.box);
+      if (p.kind === 'text') {
+        texts.push({ text: p.text, bbox: vb, color: p.color });
+      } else {
+        if (vb.width >= rect.width * 0.88 && vb.height >= rect.height * 0.88) continue;
+        shapes.push({ kind: p.kind, bbox: vb, color: p.color });
+      }
+    }
+
+    const usedShapes = new Set();
+    const out = [];
+    const seenKeys = new Set();
+
+    for (let i = 0; i < texts.length; i++) {
+      const t = texts[i];
+      const tcx = t.bbox.x + t.bbox.width / 2;
+      const tcy = t.bbox.y + t.bbox.height / 2;
+      let matchedShape = null;
+      let matchedArea = Infinity;
+
+      for (let j = 0; j < shapes.length; j++) {
+        if (usedShapes.has(j)) continue;
+        const sb = shapes[j].bbox;
+        if (sb.width < 24 || sb.width > 420 || sb.height < 16 || sb.height > 120) continue;
+        if (tcx >= sb.x - 4 && tcx <= sb.x + sb.width + 4 && tcy >= sb.y - 4 && tcy <= sb.y + sb.height + 4) {
+          const area = sb.width * sb.height;
+          if (area < matchedArea) {
+            matchedArea = area;
+            matchedShape = { idx: j, bbox: sb };
+          }
+        }
+      }
+
+      const finalBox = matchedShape ? matchedShape.bbox : t.bbox;
+      if (matchedShape) usedShapes.add(matchedShape.idx);
+      const role = matchedShape ? 'canvas-button' : 'canvas-text';
+      const dedupKey = role + '::' + t.text + '::' + Math.round(finalBox.x / 4) + ':' + Math.round(finalBox.y / 4);
+      if (seenKeys.has(dedupKey)) continue;
+      seenKeys.add(dedupKey);
+
+      out.push({
+        role,
+        name: t.text,
+        source: 'canvas2d-stream',
+        canvasLabel,
+        bbox: finalBox,
+        interactive: true,
+        canvasEl: cv,
+      });
+    }
+    return out;
+  }
+
+  function extractFrameworkCanvasNodes(cv, rect, canvasLabel) {
+    const out = [];
+
+    // 1. ECharts / ZRender
+    try {
+      const ec = window.echarts;
+      const ecInst =
+        (ec && typeof ec.getInstanceByDom === 'function' && (ec.getInstanceByDom(cv) || (cv.parentElement && ec.getInstanceByDom(cv.parentElement)))) ||
+        cv.__echarts_instance__ ||
+        (cv.parentElement && cv.parentElement.__echarts_instance__);
+      if (ecInst) {
+        const zr = typeof ecInst.getZr === 'function' ? ecInst.getZr() : null;
+        const list = zr && zr.storage && typeof zr.storage.getDisplayList === 'function'
+          ? zr.storage.getDisplayList()
+          : [];
+        const opt = typeof ecInst.getOption === 'function' ? ecInst.getOption() : null;
+        for (let i = 0; i < list.length && out.length < 60; i++) {
+          const item = list[i];
+          if (!item || item.invisible) continue;
+          const txt = item.style && (item.style.text || item.style.title);
+          const isPtr = item.cursor === 'pointer' || Boolean(txt);
+          if (!isPtr) continue;
+          const b = typeof item.getBoundingRect === 'function' ? item.getBoundingRect() : null;
+          if (!b || b.width <= 1 || b.height <= 1) continue;
+          const name = txt ? truncateStr(String(txt), 80) : (item.name || ('series-item-' + i));
+          out.push({
+            role: txt ? 'chart-label' : 'chart-element',
+            name,
+            source: 'echarts',
+            canvasLabel,
+            bbox: {
+              x: Math.round(rect.left + b.x),
+              y: Math.round(rect.top + b.y),
+              width: Math.max(4, Math.round(b.width)),
+              height: Math.max(4, Math.round(b.height)),
+            },
+            interactive: true,
+            canvasEl: cv,
+            echartsInst: ecInst,
+            meta: {
+              framework: 'echarts',
+              ...(opt && Array.isArray(opt.series) && opt.series[0] ? { seriesName: opt.series[0].name } : {}),
+              ...(item.seriesIndex !== undefined ? { seriesIndex: item.seriesIndex } : {}),
+              ...(item.dataIndex !== undefined ? { dataIndex: item.dataIndex } : {}),
+            },
+          });
+        }
+        if (out.length === 0 && opt && Array.isArray(opt.series)) {
+          for (let s = 0; s < opt.series.length && out.length < 40; s++) {
+            const ser = opt.series[s];
+            const dataArr = Array.isArray(ser.data) ? ser.data : [];
+            for (let d = 0; d < dataArr.length && out.length < 40; d++) {
+              const rawVal = dataArr[d];
+              const val = rawVal && typeof rawVal === 'object' ? (rawVal.value ?? rawVal.name) : rawVal;
+              out.push({
+                role: 'chart-datapoint',
+                name: (ser.name || ('series-' + s)) + '[' + d + ']',
+                value: val !== undefined ? String(val) : undefined,
+                source: 'echarts',
+                canvasLabel,
+                bbox: {
+                  x: Math.round(rect.left + ((d + 0.5) / Math.max(1, dataArr.length)) * rect.width - 12),
+                  y: Math.round(rect.top + rect.height * 0.5 - 12),
+                  width: 24,
+                  height: 24,
+                },
+                interactive: true,
+                canvasEl: cv,
+                echartsInst: ecInst,
+                meta: { framework: 'echarts', seriesIndex: s, dataIndex: d },
+              });
+            }
+          }
+        }
+        if (out.length > 0) return out;
+      }
+    } catch {}
+
+    // 2. Chart.js
+    try {
+      const ChartCtor = window.Chart;
+      const chart =
+        (ChartCtor && typeof ChartCtor.getChart === 'function' && ChartCtor.getChart(cv)) ||
+        cv.__chartjs;
+      if (chart && chart.data && Array.isArray(chart.data.datasets)) {
+        const labels = Array.isArray(chart.data.labels) ? chart.data.labels : [];
+        for (let dsIdx = 0; dsIdx < chart.data.datasets.length && out.length < 60; dsIdx++) {
+          const ds = chart.data.datasets[dsIdx];
+          const meta = typeof chart.getDatasetMeta === 'function' ? chart.getDatasetMeta(dsIdx) : null;
+          const elems = (meta && meta.data) || [];
+          for (let j = 0; j < elems.length && out.length < 60; j++) {
+            const pt = elems[j];
+            if (!pt || typeof pt.x !== 'number' || typeof pt.y !== 'number') continue;
+            const w = Math.max(14, Math.round(pt.width || 18));
+            const h = Math.max(14, Math.round(pt.height || 18));
+            const rawVal = Array.isArray(ds.data) ? ds.data[j] : undefined;
+            const ptLabel = labels[j] !== undefined ? String(labels[j]) : String(j);
+            out.push({
+              role: 'chart-datapoint',
+              name: (ds.label ? ds.label + ': ' : '') + ptLabel,
+              ...(rawVal !== undefined ? { value: String(rawVal) } : {}),
+              source: 'chartjs',
+              canvasLabel,
+              bbox: {
+                x: Math.round(rect.left + pt.x - w / 2),
+                y: Math.round(rect.top + pt.y - h / 2),
+                width: w,
+                height: h,
+              },
+              interactive: true,
+              canvasEl: cv,
+            });
+          }
+        }
+        if (out.length > 0) return out;
+      }
+    } catch {}
+
+    // 3. Konva
+    try {
+      const stages = window.Konva && Array.isArray(window.Konva.stages) ? window.Konva.stages : [];
+      for (const stage of stages) {
+        const container = typeof stage.container === 'function' ? stage.container() : null;
+        if (!container || (container !== cv && !container.contains(cv))) continue;
+        const nodes = typeof stage.find === 'function' ? stage.find('*') : [];
+        for (let i = 0; i < nodes.length && out.length < 60; i++) {
+          const kn = nodes[i];
+          const cls = typeof kn.getClassName === 'function' ? kn.getClassName() : '';
+          if (cls === 'Layer' || cls === 'Stage') continue;
+          const nm = (typeof kn.text === 'function' && kn.text()) ||
+            (typeof kn.name === 'function' && kn.name()) ||
+            (typeof kn.id === 'function' && kn.id()) ||
+            '';
+          if (!nm) continue;
+          const cr = typeof kn.getClientRect === 'function' ? kn.getClientRect() : null;
+          if (!cr || cr.width <= 1 || cr.height <= 1) continue;
+          out.push({
+            role: cls === 'Text' ? 'canvas-text' : 'canvas-shape',
+            name: truncateStr(String(nm), 80),
+            source: 'konva',
+            canvasLabel,
+            bbox: {
+              x: Math.round(rect.left + cr.x),
+              y: Math.round(rect.top + cr.y),
+              width: Math.max(4, Math.round(cr.width)),
+              height: Math.max(4, Math.round(cr.height)),
+            },
+            interactive: true,
+            canvasEl: cv,
+          });
+        }
+        if (out.length > 0) return out;
+      }
+    } catch {}
+
+    // 4. Fabric.js
+    try {
+      const fab = cv.__fabric || cv.fabric || window.fabricCanvas || window.__fabricCanvas;
+      if (fab && typeof fab.getObjects === 'function') {
+        const objs = fab.getObjects();
+        for (let i = 0; i < objs.length && out.length < 60; i++) {
+          const o = objs[i];
+          if (!o || o.visible === false) continue;
+          const br = typeof o.getBoundingRect === 'function' ? o.getBoundingRect(true) : null;
+          if (!br || br.width <= 1 || br.height <= 1) continue;
+          const nm = o.text || o.name || o.id || o.type || ('object-' + i);
+          out.push({
+            role: o.type === 'i-text' || o.type === 'text' || o.type === 'textbox' ? 'canvas-text' : 'canvas-shape',
+            name: truncateStr(String(nm), 80),
+            source: 'fabric',
+            canvasLabel,
+            bbox: {
+              x: Math.round(rect.left + br.left),
+              y: Math.round(rect.top + br.top),
+              width: Math.max(4, Math.round(br.width)),
+              height: Math.max(4, Math.round(br.height)),
+            },
+            interactive: o.selectable !== false,
+            canvasEl: cv,
+          });
+        }
+        if (out.length > 0) return out;
+      }
+    } catch {}
+
+    // 5. PixiJS
+    try {
+      const pixi = cv.__pixiApp || window.__PIXI_APP__;
+      if (pixi && pixi.stage && Array.isArray(pixi.stage.children)) {
+        const visitPixi = (node) => {
+          if (!node || node.visible === false || out.length >= 60) return;
+          const nm = node.text || node.name || node.label;
+          if (nm && typeof node.getBounds === 'function') {
+            const b = node.getBounds();
+            if (b && b.width > 1 && b.height > 1) {
+              out.push({
+                role: node.text ? 'canvas-text' : 'canvas-shape',
+                name: truncateStr(String(nm), 80),
+                source: 'pixi',
+                canvasLabel,
+                bbox: {
+                  x: Math.round(rect.left + b.x),
+                  y: Math.round(rect.top + b.y),
+                  width: Math.max(4, Math.round(b.width)),
+                  height: Math.max(4, Math.round(b.height)),
+                },
+                interactive: true,
+                canvasEl: cv,
+              });
+            }
+          }
+          if (Array.isArray(node.children)) {
+            for (const c of node.children) visitPixi(c);
+          }
+        };
+        visitPixi(pixi.stage);
+        if (out.length > 0) return out;
+      }
+    } catch {}
+
+    // 6. Three.js
+    try {
+      const threeCtx = cv.__three || (window.__THREE_SCENE__ && window.__THREE_CAMERA__
+        ? { scene: window.__THREE_SCENE__, camera: window.__THREE_CAMERA__ }
+        : null);
+      if (threeCtx && threeCtx.scene && threeCtx.camera && typeof threeCtx.scene.traverse === 'function') {
+        threeCtx.scene.traverse((obj) => {
+          if (out.length >= 60 || !obj || obj.visible === false) return;
+          const nm = obj.name || (obj.userData && obj.userData.label);
+          if (!nm || !obj.position || typeof obj.position.clone !== 'function') return;
+          const proj = obj.position.clone().project(threeCtx.camera);
+          if (proj.z > 1) return;
+          const vx = rect.left + (proj.x * 0.5 + 0.5) * rect.width;
+          const vy = rect.top + (-proj.y * 0.5 + 0.5) * rect.height;
+          if (vx >= rect.left && vx <= rect.right && vy >= rect.top && vy <= rect.bottom) {
+            out.push({
+              role: '3d-object',
+              name: truncateStr(String(nm), 80),
+              source: 'three',
+              canvasLabel,
+              bbox: { x: Math.round(vx - 16), y: Math.round(vy - 16), width: 32, height: 32 },
+              interactive: true,
+              canvasEl: cv,
+            });
+          }
+        });
+        if (out.length > 0) return out;
+      }
+    } catch {}
+
+    return out;
+  }
+
+  function extractCustomAdapterNodes(cv, rect, canvasLabel) {
+    const out = [];
+    try {
+      const fn =
+        (typeof cv.__pushmeCanvasAdapter === 'function' && cv.__pushmeCanvasAdapter) ||
+        (typeof window.__PUSHME_CANVAS_ADAPTER__ === 'function' && window.__PUSHME_CANVAS_ADAPTER__);
+      if (!fn) return out;
+      const rawItems = fn(cv, rect);
+      if (!Array.isArray(rawItems)) return out;
+      for (let i = 0; i < rawItems.length && out.length < 80; i++) {
+        const it = rawItems[i];
+        if (!it || !it.bbox) continue;
+        const bx = it.relative ? rect.left + it.bbox.x : it.bbox.x;
+        const by = it.relative ? rect.top + it.bbox.y : it.bbox.y;
+        out.push({
+          role: it.role || 'canvas-node',
+          name: truncateStr(String(it.name || it.id || ('item-' + i)), 80),
+          source: 'custom-adapter',
+          canvasLabel,
+          bbox: {
+            x: Math.round(bx),
+            y: Math.round(by),
+            width: Math.max(4, Math.round(it.bbox.width)),
+            height: Math.max(4, Math.round(it.bbox.height)),
+          },
+          interactive: it.interactive !== false,
+          ...(it.value !== undefined ? { value: String(it.value) } : {}),
+          ...(it.meta ? { meta: it.meta } : {}),
+          canvasEl: cv,
+        });
+      }
+    } catch {}
+    return out;
+  }
+
   function snapshot(options = {}) {
+    const flutterSemanticsActivated = tryActivateFlutterSemantics();
     ensureIpcHook();
     const maxElements = options.maxElements || 250;
     const maxTextNodes = options.maxTextNodes ?? 200;
@@ -1728,6 +2289,43 @@ export const PROBE_SCRIPT = `(() => {
         }
       }
 
+      if (tag === 'CANVAS' && el.childElementCount > 0) {
+        const cvRect = preRect || el.getBoundingClientRect();
+        const cvLabel = el.getAttribute('aria-label') || el.id || getTestId(el) || 'canvas';
+        const fallbackChildren = [];
+        try {
+          const fbEls = el.querySelectorAll(FAST_INTERACTIVE_SELECTOR);
+          for (let i = 0; i < fbEls.length; i++) {
+            const fb = fbEls[i];
+            const fbCs = window.getComputedStyle(fb);
+            if (fbCs.display === 'none' || fbCs.visibility === 'hidden') continue;
+            const fbRect = fb.getBoundingClientRect();
+            const useRect = fbRect.width > 1 && fbRect.height > 1 ? fbRect : cvRect;
+            const item = registerInteractive(fb, fbCs, useRect, curClip);
+            if (item) {
+              fallbackChildren.push({
+                kind: 'interactive',
+                role: item.role,
+                ref: item.ref,
+                _item: item,
+                ...(item.name ? { name: item.name } : {}),
+                ...(item.value !== undefined ? { value: item.value } : {}),
+                ...(item.testId ? { testId: item.testId } : {}),
+                ...(includeTreeBbox ? { bbox: item.bbox } : {}),
+              });
+            }
+          }
+        } catch {}
+        if (fallbackChildren.length > 0) {
+          return [{
+            kind: 'group',
+            role: 'canvas-fallback',
+            name: truncateStr(cvLabel, 60),
+            children: fallbackChildren,
+          }];
+        }
+      }
+
       if (isInteractiveElement(el, cs, preRect)) {
         const item = registerInteractive(el, cs, preRect, curClip);
         if (!item) return [];
@@ -1938,33 +2536,80 @@ export const PROBE_SCRIPT = `(() => {
     lastScrollableEls = scrollableEls;
 
     const canvasRegions = [];
+    const canvasNodes = [];
+    canvasNodeMap = new Map();
+    const collectedCanvasItems = [];
     try {
       const canvases = document.querySelectorAll('canvas');
-      for (let i = 0; i < canvases.length && canvasRegions.length < 5; i++) {
+      for (let i = 0; i < canvases.length && canvasRegions.length < 8; i++) {
         const cv = canvases[i];
         const r = cv.getBoundingClientRect();
-        if (r.width >= 80 && r.height >= 60 && r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw) {
+        if (r.width >= 40 && r.height >= 40 && r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw) {
           const lbl = cv.getAttribute('aria-label') || cv.id || cv.getAttribute('data-testid') || '';
-          canvasRegions.push({
-            x: Math.round(r.left),
-            y: Math.round(r.top),
-            width: Math.round(r.width),
-            height: Math.round(r.height),
-            tag: 'canvas',
-            ...(lbl ? { label: truncateStr(lbl, 60) } : {}),
-          });
+          const canvasLabel = lbl ? truncateStr(lbl, 60) : ('canvas#' + i);
+          if (r.width >= 80 && r.height >= 60 && canvasRegions.length < 5) {
+            canvasRegions.push({
+              x: Math.round(r.left),
+              y: Math.round(r.top),
+              width: Math.round(r.width),
+              height: Math.round(r.height),
+              tag: 'canvas',
+              ...(lbl ? { label: truncateStr(lbl, 60) } : {}),
+            });
+          }
+
+          const custom = extractCustomAdapterNodes(cv, r, canvasLabel);
+          const fw = custom.length > 0 ? [] : extractFrameworkCanvasNodes(cv, r, canvasLabel);
+          const stream = custom.length === 0 && fw.length === 0 ? extractCanvas2DStreamNodes(cv, r, canvasLabel) : [];
+          const probed = custom.length === 0 && fw.length === 0 && stream.length === 0 ? (probedCanvasHotspots.get(cv) || []) : [];
+          const picked = custom.length > 0 ? custom : fw.length > 0 ? fw : stream.length > 0 ? stream : probed;
+          for (const item of picked) {
+            if (collectedCanvasItems.length >= 150) break;
+            collectedCanvasItems.push(item);
+          }
         }
       }
     } catch {}
 
+    for (let i = 0; i < collectedCanvasItems.length; i++) {
+      const rawItem = collectedCanvasItems[i];
+      const ref = '@c' + (i + 1);
+      const node = {
+        ref,
+        role: rawItem.role,
+        name: rawItem.name,
+        source: rawItem.source,
+        ...(rawItem.canvasLabel ? { canvasLabel: rawItem.canvasLabel } : {}),
+        bbox: rawItem.bbox,
+        ...(rawItem.interactive !== undefined ? { interactive: rawItem.interactive } : {}),
+        ...(rawItem.value !== undefined ? { value: rawItem.value } : {}),
+        ...(rawItem.meta ? { meta: rawItem.meta } : {}),
+      };
+      canvasNodes.push(node);
+      canvasNodeMap.set(ref, {
+        node,
+        canvasEl: rawItem.canvasEl,
+        echartsInst: rawItem.echartsInst,
+      });
+    }
+    lastCanvasNodes = canvasNodes;
+
     let coordinateFallbackHint;
-    if (canvasRegions.length > 0) {
+    if (canvasNodes.length > 0) {
+      coordinateFallbackHint =
+        'Canvas semantic node(s) extracted (' +
+        canvasNodes.length +
+        ': ' +
+        canvasNodes.slice(0, 4).map((c) => c.ref + ' ' + c.role + ' "' + c.name + '"').join(', ') +
+        (canvasNodes.length > 4 ? '…' : '') +
+        '). Target @cN directly via ui_act, or use click_point/drag_point if targeting unmapped graphics.';
+    } else if (canvasRegions.length > 0) {
       coordinateFallbackHint =
         'Canvas region(s) detected: ' +
         canvasRegions
           .map((c) => (c.label || c.tag) + '@(' + c.x + ',' + c.y + ' ' + c.width + 'x' + c.height + ')')
           .join(', ') +
-        '. Use ui_act click_point/drag_point if semantic controls are not exposed.';
+        '. Try ui_query({ probeCanvasHotspots: true }) or ui_act click_point/drag_point if semantic controls are not exposed.';
     } else if (elements.length === 0 && totalNodes > 0) {
       coordinateFallbackHint =
         'No interactive semantic controls detected; use ui_act click_point/drag_point with viewport coordinates if targeting custom-rendered UI.';
@@ -1981,6 +2626,7 @@ export const PROBE_SCRIPT = `(() => {
       ...(activeTopLayer ? { activeTopLayer } : {}),
       tree,
       elements,
+      ...(canvasNodes.length > 0 ? { canvasNodes } : {}),
       scrollables,
       layoutIssues: layoutIssues.slice(0, 30),
       stats: {
@@ -1988,6 +2634,8 @@ export const PROBE_SCRIPT = `(() => {
         visibleInteractive: elements.filter((e) => e.states.inViewport).length,
         totalNodes,
         ...(omittedTextNodes > 0 ? { omittedTextNodes } : {}),
+        ...(canvasNodes.length > 0 ? { canvasNodeCount: canvasNodes.length } : {}),
+        ...(flutterSemanticsActivated ? { flutterSemanticsActivated: true } : {}),
         ...(canvasRegions.length > 0 ? { canvasRegions } : {}),
         ...(coordinateFallbackHint ? { coordinateFallbackHint } : {}),
       },
@@ -2140,18 +2788,198 @@ export const PROBE_SCRIPT = `(() => {
     return document.querySelector('input[type="file"]');
   }
 
+  function resolveCanvasTarget(target) {
+    if (!target) return null;
+    if (target.ref && canvasNodeMap.has(target.ref)) {
+      return canvasNodeMap.get(target.ref);
+    }
+    const loc = target.locator;
+    if (!loc || lastCanvasNodes.length === 0) return null;
+    const roleLower = loc.role ? loc.role.toLowerCase() : null;
+    const names = [];
+    if (loc.name) names.push(loc.name.trim().toLowerCase());
+    if (Array.isArray(loc.nameAliases)) {
+      for (const a of loc.nameAliases) {
+        const s = String(a).trim().toLowerCase();
+        if (s && !names.includes(s)) names.push(s);
+      }
+    }
+    const exact = [];
+    const partial = [];
+    for (const entry of canvasNodeMap.values()) {
+      const n = entry.node;
+      if (roleLower && n.role.toLowerCase() !== roleLower) continue;
+      if (names.length === 0) {
+        exact.push(entry);
+        continue;
+      }
+      const nl = (n.name || '').toLowerCase();
+      if (names.some((q) => nl === q)) exact.push(entry);
+      else if (names.some((q) => nl.includes(q))) partial.push(entry);
+    }
+    const pool = exact.length > 0 ? exact : partial;
+    if (pool.length === 0) return null;
+    return pool[loc.index || 0] || pool[0];
+  }
+
+  function dispatchCanvasSemanticAction(ref, action) {
+    const rec = canvasNodeMap.get(ref);
+    if (!rec || !rec.echartsInst || typeof rec.echartsInst.dispatchAction !== 'function') {
+      return { ok: false };
+    }
+    const meta = rec.node.meta || {};
+    try {
+      if (action === 'hover') {
+        rec.echartsInst.dispatchAction({
+          type: 'highlight',
+          ...(meta.seriesIndex !== undefined ? { seriesIndex: meta.seriesIndex } : {}),
+          ...(meta.dataIndex !== undefined ? { dataIndex: meta.dataIndex } : {}),
+          ...(meta.seriesName ? { seriesName: meta.seriesName } : {}),
+          name: rec.node.name,
+        });
+        return { ok: true, method: 'echarts.highlight' };
+      }
+      if (action === 'click') {
+        rec.echartsInst.dispatchAction({
+          type: 'showTip',
+          ...(meta.seriesIndex !== undefined ? { seriesIndex: meta.seriesIndex } : {}),
+          ...(meta.dataIndex !== undefined ? { dataIndex: meta.dataIndex } : {}),
+          name: rec.node.name,
+        });
+        return { ok: true, method: 'echarts.showTip' };
+      }
+    } catch {}
+    return { ok: false };
+  }
+
+  function sampleCanvasCursorAndTooltip(canvasIndex = 0) {
+    const canvases = Array.from(document.querySelectorAll('canvas')).filter((cv) => {
+      const r = cv.getBoundingClientRect();
+      return r.width >= 80 && r.height >= 60;
+    });
+    const cv = canvases[canvasIndex];
+    if (!cv) return { cursor: 'default', tooltipText: '' };
+    const cursor = window.getComputedStyle(cv).cursor || 'default';
+    let tooltipText = '';
+    try {
+      const tips = document.querySelectorAll(
+        '[role="tooltip"], .tooltip, [data-tooltip], [data-radix-popper-content-wrapper]'
+      );
+      for (let i = 0; i < tips.length; i++) {
+        if (isElementVisible(tips[i])) {
+          const t = fastText(tips[i], 100);
+          if (t) {
+            tooltipText = t;
+            break;
+          }
+        }
+      }
+    } catch {}
+    return { cursor, tooltipText };
+  }
+
+  function registerProbedCanvasHotspots(canvasIndex = 0, hotspots = []) {
+    const canvases = Array.from(document.querySelectorAll('canvas')).filter((cv) => {
+      const r = cv.getBoundingClientRect();
+      return r.width >= 80 && r.height >= 60;
+    });
+    const cv = canvases[canvasIndex];
+    if (!cv) return 0;
+    const mapped = (Array.isArray(hotspots) ? hotspots : []).map((h) => ({
+      role: h.role || 'canvas-hotspot',
+      name: truncateStr(String(h.name || 'hotspot'), 80),
+      source: 'cursor-probe',
+      canvasLabel: cv.getAttribute('aria-label') || cv.id || ('canvas#' + canvasIndex),
+      bbox: h.bbox,
+      interactive: true,
+      canvasEl: cv,
+    }));
+    probedCanvasHotspots.set(cv, mapped);
+    return mapped.length;
+  }
+
   function prepareForInteraction(target) {
+    if (target && target.ref && String(target.ref).startsWith('@c')) {
+      const cHit = resolveCanvasTarget(target);
+      if (!cHit) return { found: false };
+      if (cHit.canvasEl && cHit.canvasEl.isConnected) {
+        try {
+          cHit.canvasEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        } catch {}
+      }
+      const b = cHit.node.bbox;
+      return {
+        found: true,
+        isCanvasNode: true,
+        canvasSource: cHit.node.source,
+        ref: cHit.node.ref,
+        tag: 'canvas',
+        role: cHit.node.role,
+        name: cHit.node.name,
+        disabled: false,
+        inViewport: true,
+        bbox: b,
+        center: {
+          x: Math.round(b.x + b.width / 2),
+          y: Math.round(b.y + b.height / 2),
+        },
+        locator: {
+          role: cHit.node.role,
+          name: cHit.node.name,
+          tag: 'canvas',
+        },
+      };
+    }
+
     const found = findByRefOrLocator(target);
     if (!found) {
+      const cHit = resolveCanvasTarget(target);
+      if (cHit) {
+        if (cHit.canvasEl && cHit.canvasEl.isConnected) {
+          try {
+            cHit.canvasEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          } catch {}
+        }
+        const b = cHit.node.bbox;
+        return {
+          found: true,
+          isCanvasNode: true,
+          canvasSource: cHit.node.source,
+          ref: cHit.node.ref,
+          tag: 'canvas',
+          role: cHit.node.role,
+          name: cHit.node.name,
+          disabled: false,
+          inViewport: true,
+          bbox: b,
+          center: {
+            x: Math.round(b.x + b.width / 2),
+            y: Math.round(b.y + b.height / 2),
+          },
+          locator: {
+            role: cHit.node.role,
+            name: cHit.node.name,
+            tag: 'canvas',
+          },
+        };
+      }
       return { found: false };
     }
     const { el, resolvedRef } = found;
+    const parentCanvas = typeof el.closest === 'function' ? el.closest('canvas') : null;
+    const isCanvasFallback = Boolean(parentCanvas && parentCanvas !== el);
+    const scrollTargetEl = isCanvasFallback ? parentCanvas : el;
     try {
-      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      scrollTargetEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     } catch {}
 
-    const rect = el.getBoundingClientRect();
-    const occ = checkOcclusion(el, rect, true);
+    let rect = el.getBoundingClientRect();
+    if (isCanvasFallback && rect.width <= 0.5 && rect.height <= 0.5 && parentCanvas) {
+      rect = parentCanvas.getBoundingClientRect();
+    }
+    const occ = isCanvasFallback
+      ? checkOcclusion(parentCanvas, rect, true)
+      : checkOcclusion(el, rect, true);
     const role = getImplicitRole(el);
     const effectiveRole = role === 'generic' ? 'button' : role;
     const name = getAccessibleName(el);
@@ -2159,6 +2987,7 @@ export const PROBE_SCRIPT = `(() => {
 
     return {
       found: true,
+      ...(isCanvasFallback ? { isCanvasFallback: true } : {}),
       ref: resolvedRef,
       tag: el.tagName.toLowerCase(),
       role: effectiveRole,
@@ -2169,7 +2998,7 @@ export const PROBE_SCRIPT = `(() => {
           ? Boolean(el.checked)
           : el.getAttribute('aria-checked') === 'true',
       inViewport: occ.inViewport,
-      occludedBy: occ.occludedBy,
+      occludedBy: isCanvasFallback ? undefined : occ.occludedBy,
       bbox: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
       center: {
         x: Math.round(rect.left + rect.width / 2),
@@ -2183,6 +3012,21 @@ export const PROBE_SCRIPT = `(() => {
         css: buildCssHint(el),
       },
     };
+  }
+
+  function activateCanvasFallback(target) {
+    const found = findByRefOrLocator(target);
+    if (!found || !found.el) return false;
+    try {
+      if (typeof found.el.focus === 'function') found.el.focus();
+    } catch {}
+    try {
+      if (typeof found.el.click === 'function') {
+        found.el.click();
+        return true;
+      }
+    } catch {}
+    return false;
   }
 
   function prepareAndGetIpc(target) {
@@ -2544,14 +3388,43 @@ export const PROBE_SCRIPT = `(() => {
       matches.push(buildSemanticItemQuick(el, matches.length + 1));
     }
 
+    for (let i = 0; i < lastCanvasNodes.length; i++) {
+      const cn = lastCanvasNodes[i];
+      if (query.css || query.testId) continue;
+      if (roleLower && cn.role.toLowerCase() !== roleLower) continue;
+      if (textLower) {
+        const hay = ((cn.name || '') + ' ' + (cn.value || '') + ' ' + (cn.canvasLabel || '')).toLowerCase();
+        if (!hay.includes(textLower)) continue;
+      }
+      matches.push({
+        ref: cn.ref,
+        role: cn.role,
+        tag: 'canvas',
+        name: cn.name,
+        ...(cn.value !== undefined ? { value: cn.value } : {}),
+        states: { inViewport: true },
+        bbox: cn.bbox,
+        locator: { role: cn.role, name: cn.name, tag: 'canvas' },
+      });
+    }
+
     return { total: matches.length, matches: matches.slice(0, limit) };
   }
 
   function fastCheckText(text) {
     const needle = String(text || '').toLowerCase();
     if (!needle) return true;
-    const bodyTxt = document.body ? (document.body.textContent || '').toLowerCase() : '';
-    return bodyTxt.includes(needle);
+    const bodyTxt = document.body
+      ? String(typeof document.body.innerText === 'string' ? document.body.innerText : (document.body.textContent || '')).toLowerCase()
+      : '';
+    if (bodyTxt.includes(needle)) return true;
+    for (let i = 0; i < lastCanvasNodes.length; i++) {
+      const cn = lastCanvasNodes[i];
+      if ((cn.name && cn.name.toLowerCase().includes(needle)) || (cn.value && cn.value.toLowerCase().includes(needle))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function getRoute() {
@@ -2570,7 +3443,8 @@ export const PROBE_SCRIPT = `(() => {
     }
     if (cond.type === 'element_visible' || cond.type === 'element_hidden') {
       const found = findByRefOrLocator({ ref: cond.ref, locator: cond.locator });
-      const visible = Boolean(found && isElementVisible(found.el));
+      const cHit = !found ? resolveCanvasTarget({ ref: cond.ref, locator: cond.locator }) : null;
+      const visible = Boolean((found && isElementVisible(found.el)) || cHit);
       return cond.type === 'element_visible' ? visible : !visible;
     }
     if (cond.type === 'ipc_call') {
@@ -3620,7 +4494,7 @@ export const PROBE_SCRIPT = `(() => {
           const anim = anims[i];
           if (anim.playState !== 'running') continue;
           const target = anim.effect && anim.effect.target;
-          if (!target || !isElementVisible(target)) continue;
+          if (!target || seen.has(target) || !isElementVisible(target)) continue;
           const timing = anim.effect.getTiming ? anim.effect.getTiming() : {};
           const dur = typeof timing.duration === 'number' ? timing.duration : 0;
           const iters = timing.iterations;
@@ -3739,5 +4613,9 @@ export const PROBE_SCRIPT = `(() => {
     auditKeyboardReachability,
     auditReducedMotion,
     auditHighContrast,
+    dispatchCanvasSemanticAction,
+    sampleCanvasCursorAndTooltip,
+    registerProbedCanvasHotspots,
+    activateCanvasFallback,
   };
 })();`;

@@ -503,11 +503,23 @@ describe('PushMe QA & Deep Diagnostics v2 (Real Headless Edge CDP)', () => {
 
       const loadedSeed = await session.loadSessionSeed(seedPath, { reloadAfter: true });
       expect(loadedSeed.appliedOrigins).toBe(1);
+      // loadSessionSeed's internal reload should not pollute recordedSteps
+      expect(session.getRecordedSteps().map((s) => s.action)).toEqual(['click', 'reload']);
       const restoredSnap = await session.captureSnapshot({ includeLayoutAudit: false });
       expect(restoredSnap.formatted).toContain('authed:tok_secret_123|draft:draft_99|cookie:true');
 
-      // 2. Deep WCAG 2.2 AA Audit (also verify previously emulated colorScheme is preserved!)
+      // 2. Deep WCAG 2.2 AA Audit (also verify previously emulated colorScheme is preserved and multi-anim is deduplicated!)
       await session.setViewport({ colorScheme: 'dark' });
+      await session.evalProbePublic(
+        `(() => {
+          const btn = document.getElementById("save-prefs-btn");
+          if (btn && typeof btn.animate === "function") {
+            btn.animate([{ opacity: 0.9 }, { opacity: 1 }], { duration: 400, iterations: 1 });
+            btn.animate([{ transform: "scale(1)" }, { transform: "scale(1.01)" }], { duration: 400, iterations: 1 });
+          }
+        })()`,
+        false
+      );
       const ux = await session.auditUx({ includeA11yDeep: true, maxTabSteps: 12 });
       const stillDark = await session.evalProbePublic<boolean>(
         'window.matchMedia("(prefers-color-scheme: dark)").matches',
@@ -525,6 +537,10 @@ describe('PushMe QA & Deep Diagnostics v2 (Real Headless Edge CDP)', () => {
       expect(ux.issues.some((i) => i.type === 'focus_trap')).toBe(true);
       expect(ux.issues.some((i) => i.type === 'keyboard_unreachable')).toBe(true);
       expect(ux.issues.some((i) => i.type === 'reduced_motion_violation')).toBe(true);
+      const rmTargets = ux.issues
+        .filter((i) => i.type === 'reduced_motion_violation')
+        .map((i) => i.ref || i.target);
+      expect(new Set(rmTargets).size).toBe(rmTargets.length);
 
       // 3. Heal-as-Diff: safe copy tweak passes under safe_only, polarity flip is blocked under safe_only
       const safeFlow = parseFlowYaml(`
@@ -578,8 +594,10 @@ steps:
       const largeSnap = await session.captureSnapshot({ includeLayoutAudit: false });
       expect(largeSnap.formatted).toContain('Chaos Item #1');
 
-      await session.mockIpc({ command: '/api/items', transport: 'fetch', fault: 'offline' });
-      await session.act({ action: 'click', locator: { testId: 'load-items-btn' }, settleMs: 100 });
+      await Promise.all([
+        session.mockIpc({ command: '/api/items', transport: 'fetch', fault: 'offline', once: true }),
+        session.act({ action: 'click', locator: { testId: 'load-items-btn' }, settleMs: 100 }),
+      ]);
       const offlineDiag = await session.getDiagnostics({ includeLogs: false, limit: 20 });
       expect(offlineDiag.ipcTraces.some((t) => t.status === 'error' && t.mocked)).toBe(true);
       await session.clearIpcMocks();

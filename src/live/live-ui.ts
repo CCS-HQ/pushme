@@ -509,12 +509,23 @@ html, body {
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
   overflow: hidden;
 }
+.stage-screenshot {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+  user-select: none;
+  z-index: 1;
+}
 .stage-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   pointer-events: none;
+  z-index: 2;
 }
 .stage-dom, .stage-overlay {
   position: absolute;
@@ -522,6 +533,7 @@ html, body {
   width: 100%;
   height: 100%;
 }
+.stage-dom { z-index: 10; }
 .stage-overlay { pointer-events: none; overflow: hidden; z-index: 20; }
 .stage-cursors { position: absolute; inset: 0; pointer-events: none; z-index: 30; }
 .stage-empty {
@@ -653,6 +665,33 @@ html, body {
   background: rgba(6, 182, 212, 0.1);
   border-color: rgba(6, 182, 212, 0.45);
 }
+.wf-canvas-region {
+  position: absolute;
+  border: 1.5px dashed rgba(45, 212, 191, 0.55);
+  background: rgba(13, 148, 136, 0.06);
+  border-radius: 6px;
+  pointer-events: none;
+  z-index: 8;
+}
+.wf-canvas-region-label {
+  position: absolute;
+  top: -1px;
+  left: 4px;
+  font-family: var(--mono);
+  font-size: 9px;
+  color: #5eead4;
+  background: rgba(8, 12, 24, 0.85);
+  padding: 0 4px;
+  border-radius: 3px;
+}
+.wf-el.canvas-node {
+  background: rgba(20, 184, 166, 0.14);
+  border-color: rgba(45, 212, 191, 0.62);
+  z-index: 13;
+}
+.wf-el.canvas-node .wf-el-ref {
+  color: #5eead4;
+}
 .wf-el.disabled { opacity: 0.45; border-style: dashed; }
 .wf-el.checked { border-color: var(--ok); background: rgba(34, 197, 94, 0.18); }
 .wf-el.focused { box-shadow: 0 0 0 1.5px var(--cyan); }
@@ -667,6 +706,39 @@ html, body {
   background: rgba(168, 85, 247, 0.24);
   box-shadow: 0 0 0 2px rgba(168, 85, 247, 0.6), 0 0 18px rgba(168, 85, 247, 0.35);
   z-index: 18;
+}
+.stage-shell.has-screenshot .wf-landmark {
+  background: rgba(15, 23, 42, 0.08);
+  border-color: rgba(96, 165, 250, 0.35);
+}
+.stage-shell.has-screenshot .wf-dialog-backdrop {
+  background: rgba(4, 7, 15, 0.22);
+}
+.stage-shell.has-screenshot .wf-dialog {
+  background: rgba(18, 25, 48, 0.14);
+}
+.stage-shell.has-screenshot .wf-text,
+.stage-shell.has-screenshot .wf-text.heading,
+.stage-shell.has-screenshot .wf-el-label {
+  display: none;
+}
+.stage-shell.has-screenshot .wf-el {
+  background: rgba(15, 23, 42, 0.04);
+  border-color: rgba(96, 165, 250, 0.38);
+}
+.stage-shell.has-screenshot .wf-el[data-role="textbox"],
+.stage-shell.has-screenshot .wf-el[data-role="searchbox"],
+.stage-shell.has-screenshot .wf-el[data-role="combobox"] {
+  background: rgba(10, 15, 30, 0.08);
+}
+.stage-shell.has-screenshot .wf-el.active-hover,
+.stage-shell.has-screenshot .wf-el.active-target {
+  background: rgba(168, 85, 247, 0.16);
+}
+.stage-shell.wire-hidden .stage-canvas,
+.stage-shell.wire-hidden .stage-dom {
+  opacity: 0;
+  pointer-events: none;
 }
 .wf-el-label {
   font-size: clamp(8px, calc(10.5px * var(--stage-scale, 1)), 11px);
@@ -1280,11 +1352,14 @@ html, body {
         <button id="btn-grid" class="btn" title="Toggle Single / Swarm Grid View">Grid</button>
       </div>
       <div class="btn-group">
+        ${mode === 'live' ? '<button id="btn-screenshot" class="btn active" title="Toggle Live App Screenshot (V)">Screen</button>' : ''}
+        <button id="btn-wireframe" class="btn active" title="Toggle Semantic Wireframe Overlay (W)">Wire</button>
         <button id="btn-issues" class="btn active" title="Toggle Layout Issue Overlays">Issues</button>
         <button id="btn-leader" class="btn active" title="Toggle Character-to-Spatial Leader Line">Leader</button>
         <button id="btn-follow" class="btn active" title="Auto-follow live events">Follow</button>
       </div>
       <div class="btn-group">
+        ${mode === 'live' ? '<button id="btn-clear" class="btn" title="Clear live timeline and screenshots">Clear</button>' : ''}
         <button id="btn-import" class="btn" title="Import Replay (.json or .html)">Import</button>
         <input id="import-file" type="file" accept=".json,.html" style="display:none" />
         ${mode === 'live' && options.enableExport ? '<a id="btn-export" class="btn" href="/api/export.html" download="pushme-replay.html" title="Export Replay HTML" style="text-decoration:none">Export</a><a id="btn-export-json" class="btn" href="/api/replay.json" download="pushme-replay.json" style="text-decoration:none">JSON</a>' : ''}
@@ -1344,6 +1419,7 @@ html, body {
             </div>
           </div>
           <div id="stage-shell" class="stage-shell" style="display:none">
+            <img id="stage-screenshot" class="stage-screenshot" alt="" draggable="false" style="display:none" />
             <canvas id="stage-canvas" class="stage-canvas"></canvas>
             <div id="stage-dom" class="stage-dom"></div>
             <svg id="stage-overlay" class="stage-overlay"></svg>
@@ -1429,6 +1505,7 @@ html, body {
     <div class="help-item"><span>Previous / Next Frame</span><span><span class="kbd">←</span> <span class="kbd">→</span></span></div>
     <div class="help-item"><span>Jump Start / Live Tail</span><span><span class="kbd">Home</span> <span class="kbd">End</span></span></div>
     <div class="help-item"><span>Toggle Tested Pages / Tree</span><span><span class="kbd">[</span> <span class="kbd">]</span></span></div>
+    <div class="help-item"><span>Toggle Live Screenshot / Wireframe</span><span><span class="kbd">V</span> <span class="kbd">W</span></span></div>
     <div class="help-item"><span>Canvas Zoom In / Out / Fit</span><span><span class="kbd">+</span> <span class="kbd">-</span> <span class="kbd">0</span></span></div>
     <div class="help-item"><span>Unpin Element / Close Popover</span><span class="kbd">Esc</span></div>
   </div>
@@ -1451,6 +1528,8 @@ html, body {
     timeline: [],
     viewIndex: -1,
     autoFollow: true,
+    showScreenshot: MODE === 'live',
+    showWireframe: true,
     showIssues: true,
     showLeader: true,
     gridMode: false,
@@ -1498,6 +1577,7 @@ html, body {
     canvasViewport: document.getElementById('canvas-viewport'),
     stageEmpty: document.getElementById('stage-empty'),
     stageShell: document.getElementById('stage-shell'),
+    stageScreenshot: document.getElementById('stage-screenshot'),
     stageCanvas: document.getElementById('stage-canvas'),
     stageDom: document.getElementById('stage-dom'),
     stageOverlay: document.getElementById('stage-overlay'),
@@ -1523,9 +1603,12 @@ html, body {
     btnClosePages: document.getElementById('btn-close-pages'),
     btnCloseTree: document.getElementById('btn-close-tree'),
     btnGrid: document.getElementById('btn-grid'),
+    btnScreenshot: document.getElementById('btn-screenshot'),
+    btnWireframe: document.getElementById('btn-wireframe'),
     btnIssues: document.getElementById('btn-issues'),
     btnLeader: document.getElementById('btn-leader'),
     btnFollow: document.getElementById('btn-follow'),
+    btnClear: document.getElementById('btn-clear'),
     btnImport: document.getElementById('btn-import'),
     importFile: document.getElementById('import-file'),
     btnHelp: document.getElementById('btn-help'),
@@ -1692,6 +1775,12 @@ html, body {
   function hydrate(data, startAtBeginning = false) {
     if (!data) return;
     resetCursorAnims();
+    state.pinnedRef = null;
+    state.activeRef = null;
+    state.hoverRef = null;
+    state.activeInputDiff = null;
+    state.flowStepText = '';
+    lastStageVpKey = '';
     state.surfaces = data.surfaces || {};
     state.activeSurfaceKey = data.activeSurfaceKey || Object.keys(state.surfaces)[0] || null;
     state.agents = {};
@@ -1700,6 +1789,16 @@ html, body {
     state.timeline = data.timeline || [];
     state.pages = Array.isArray(data.pages) ? data.pages : derivePagesFromTimeline(state.timeline);
     state.unvisitedNavItems = Array.isArray(data.unvisitedNavItems) ? data.unvisitedNavItems : [];
+    if (state.timeline.length === 0) {
+      if (els.stageScreenshot) {
+        els.stageScreenshot.removeAttribute('src');
+        els.stageScreenshot.removeAttribute('data-ss-id');
+        els.stageScreenshot.style.display = 'none';
+      }
+      els.stageShell.classList.remove('has-screenshot');
+      els.stageShell.classList.remove('wire-hidden');
+      els.stageDom.innerHTML = '';
+    }
     if (startAtBeginning && state.timeline.length > 0) {
       state.autoFollow = false;
       state.viewIndex = 0;
@@ -1749,7 +1848,9 @@ html, body {
       const isHistorical = state.mode === 'replay' || !state.autoFollow || state.viewIndex < state.timeline.length - 1;
       if (isHistorical) {
         const surfState = state.surfaces[f.surfaceKey];
+        const targetPageKey = f.pageKey || null;
         let snap = f.snapshot || null;
+        let screenshotId = f.screenshotId || null;
         let formatted = f.formatted || '';
         let diff = f.diff;
         let uxReport = f.uxReport;
@@ -1759,15 +1860,22 @@ html, body {
         for (let i = state.viewIndex; i >= 0; i--) {
           const prev = state.timeline[i];
           if (prev.surfaceKey !== f.surfaceKey) continue;
+          if (
+            !screenshotId &&
+            prev.screenshotId &&
+            (!f.snapshot || !targetPageKey || !prev.pageKey || prev.pageKey === targetPageKey)
+          ) {
+            screenshotId = prev.screenshotId;
+          }
           if (!snap && prev.snapshot) {
             snap = prev.snapshot;
             formatted = prev.formatted || formatted;
             if (!diff) diff = prev.diff;
           }
-          if (!uxReport && prev.uxReport) {
+          if (!uxReport && prev.uxReport && targetPageKey && prev.pageKey === targetPageKey) {
             uxReport = prev.uxReport;
           }
-          if (snap && uxReport) break;
+          if (snap && (uxReport || !targetPageKey) && screenshotId) break;
         }
 
         for (let i = 0; i <= state.viewIndex; i++) {
@@ -1788,12 +1896,13 @@ html, body {
             surfaceKey: f.surfaceKey,
             surface: f.surface,
             snapshot: snap,
+            screenshotId,
             formatted,
             diff,
             cursor: f.cursor,
             ipcTraces: ipcTraces.length > 0 ? ipcTraces.slice(-80) : (surfState && surfState.ipcTraces) || [],
             consoleLogs: consoleLogs.length > 0 ? consoleLogs.slice(-80) : (surfState && surfState.consoleLogs) || [],
-            uxReport: uxReport || (surfState && surfState.uxReport),
+            uxReport,
             summary: f.summary
           };
         }
@@ -1802,18 +1911,24 @@ html, body {
     const key = state.activeSurfaceKey || Object.keys(state.surfaces)[0];
     const surfState = key ? state.surfaces[key] : null;
     if (!surfState) return null;
+    const latestFrame = state.timeline.length ? state.timeline[state.timeline.length - 1] : null;
+    const liveUxReport =
+      latestFrame && latestFrame.pageKey && surfState.uxReportPageKey === latestFrame.pageKey
+        ? surfState.uxReport
+        : undefined;
     return {
-      frameSeq: state.timeline.length ? state.timeline[state.timeline.length - 1].seq : 0,
+      frameSeq: latestFrame ? latestFrame.seq : 0,
       surfaceKey: key,
       surface: surfState.surface,
       snapshot: surfState.snapshot,
+      screenshotId: (latestFrame && latestFrame.surfaceKey === key && latestFrame.screenshotId) || surfState.screenshotId || null,
       formatted: surfState.formatted || '',
       diff: surfState.diff,
       cursor: null,
       ipcTraces: surfState.ipcTraces || [],
       consoleLogs: surfState.consoleLogs || [],
-      uxReport: surfState.uxReport,
-      summary: state.timeline.length ? state.timeline[state.timeline.length - 1].summary : ''
+      uxReport: liveUxReport,
+      summary: latestFrame ? latestFrame.summary : ''
     };
   }
 
@@ -1993,15 +2108,50 @@ html, body {
     els.stageCanvas.height = Math.round(stageH * dpr);
     els.stageOverlay.setAttribute('viewBox', '0 0 ' + stageW + ' ' + stageH);
 
+    const ssId = state.mode === 'live' && state.showScreenshot && bundle.screenshotId ? bundle.screenshotId : null;
+    if (els.stageScreenshot) {
+      if (ssId) {
+        if (els.stageScreenshot.getAttribute('data-ss-id') !== ssId) {
+          els.stageScreenshot.setAttribute('data-ss-id', ssId);
+          els.stageScreenshot.src = '/api/screenshots/' + encodeURIComponent(ssId);
+        }
+        els.stageScreenshot.style.display = 'block';
+        els.stageShell.classList.add('has-screenshot');
+      } else {
+        els.stageScreenshot.removeAttribute('data-ss-id');
+        els.stageScreenshot.removeAttribute('src');
+        els.stageScreenshot.style.display = 'none';
+        els.stageShell.classList.remove('has-screenshot');
+      }
+    }
+    els.stageShell.classList.toggle('wire-hidden', !state.showWireframe && Boolean(ssId));
+
     const ctx = els.stageCanvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, stageW, stageH);
 
     const visibleEls = (snap.elements || []).filter((e) => e.states && e.states.inViewport !== false);
-    els.elCountPill.textContent = visibleEls.length + ' el';
+    const canvasEls = snap.canvasNodes || [];
+    els.elCountPill.textContent = (visibleEls.length + canvasEls.length) + ' el';
     els.elCountPill.style.display = 'inline-flex';
     const highDensity = visibleEls.length > 300;
     const frag = document.createDocumentFragment();
+
+    for (const cr of (snap.stats && snap.stats.canvasRegions) || []) {
+      const box = normalizeBox(cr, origin);
+      if (!box) continue;
+      const frame = document.createElement('div');
+      frame.className = 'wf-canvas-region';
+      frame.style.left = (box.x * scale) + 'px';
+      frame.style.top = (box.y * scale) + 'px';
+      frame.style.width = Math.max(12, box.width * scale) + 'px';
+      frame.style.height = Math.max(12, box.height * scale) + 'px';
+      const clbl = document.createElement('span');
+      clbl.className = 'wf-canvas-region-label';
+      clbl.textContent = 'canvas' + (cr.label ? ' "' + cr.label + '"' : '');
+      frame.appendChild(clbl);
+      frag.appendChild(frame);
+    }
 
     function drawTreeNode(node) {
       if (!node) return;
@@ -2137,6 +2287,50 @@ html, body {
       frag.appendChild(boxEl);
     }
 
+    for (const cn of canvasEls) {
+      const box = normalizeBox(cn.bbox, origin);
+      if (!box) continue;
+      const sx = box.x * scale;
+      const sy = box.y * scale;
+      const sw = Math.max(8, box.width * scale);
+      const sh = Math.max(8, box.height * scale);
+
+      const boxEl = document.createElement('div');
+      boxEl.className = 'wf-el canvas-node';
+      boxEl.setAttribute('data-ref', cn.ref);
+      boxEl.setAttribute('data-role', cn.role);
+      if (cn.ref === state.hoverRef) boxEl.classList.add('active-hover');
+      if (cn.ref === state.activeRef) boxEl.classList.add('active-target');
+
+      boxEl.style.left = sx + 'px';
+      boxEl.style.top = sy + 'px';
+      boxEl.style.width = sw + 'px';
+      boxEl.style.height = sh + 'px';
+
+      const lbl = document.createElement('span');
+      lbl.className = 'wf-el-label';
+      lbl.textContent = cn.name || cn.value || cn.role;
+      boxEl.appendChild(lbl);
+
+      if (sw >= 30 && sh >= 12) {
+        const refTag = document.createElement('span');
+        refTag.className = 'wf-el-ref';
+        refTag.textContent = cn.ref;
+        boxEl.appendChild(refTag);
+      }
+
+      boxEl.addEventListener('mouseenter', () => setHoverRef(cn.ref));
+      boxEl.addEventListener('mouseleave', () => setHoverRef(null));
+      boxEl.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        state.pinnedRef = state.pinnedRef === cn.ref ? null : cn.ref;
+        state.activeRef = state.pinnedRef;
+        updateCrossHighlights();
+      });
+
+      frag.appendChild(boxEl);
+    }
+
     if (state.showIssues) {
       const issues = (bundle.uxReport && bundle.uxReport.issues) || snap.layoutIssues || [];
       for (const iss of issues.slice(0, 30)) {
@@ -2191,6 +2385,15 @@ html, body {
     const addedSet = new Set((bundle.diff && bundle.diff.addedElements || []).map((s) => s.split(' ')[0]));
     const changedSet = new Set((bundle.diff && bundle.diff.changedElements || []).map((s) => s.split(' ')[0]));
     const elMap = new Map((bundle.snapshot && bundle.snapshot.elements || []).map((e) => [e.ref, e]));
+    for (const cn of (bundle.snapshot && bundle.snapshot.canvasNodes) || []) {
+      elMap.set(cn.ref, {
+        ref: cn.ref,
+        role: cn.role,
+        name: cn.name,
+        bbox: cn.bbox,
+        locator: { role: cn.role, name: cn.name, tag: 'canvas (' + cn.source + ')' },
+      });
+    }
 
     const query = (state.treeFilter || '').trim().toLowerCase();
     const isFiltering = Boolean(query || state.treeOnlyInteractive || state.treeOnlyDiffs);
@@ -2198,7 +2401,7 @@ html, body {
 
     for (let idx = 0; idx < lines.length; idx++) {
       const line = lines[idx];
-      const m = line.match(/\\[(?:[^\\]]*?)(@e\\d+)/);
+      const m = line.match(/\\[(?:[^\\]]*?)(@[ec]\\d+)/);
       const ref = m ? m[1] : null;
       const isAdded = Boolean(ref && addedSet.has(ref));
       const isChanged = Boolean(ref && changedSet.has(ref));
@@ -2303,7 +2506,13 @@ html, body {
   function updateInspectorBar(elMap) {
     const ref = state.hoverRef || state.activeRef;
     const bundle = getActiveSnapshotBundle();
-    const map = elMap || new Map((bundle && bundle.snapshot && bundle.snapshot.elements || []).map((e) => [e.ref, e]));
+    const map = elMap || new Map([
+      ...((bundle && bundle.snapshot && bundle.snapshot.elements) || []).map((e) => [e.ref, e]),
+      ...((bundle && bundle.snapshot && bundle.snapshot.canvasNodes) || []).map((c) => [
+        c.ref,
+        { ref: c.ref, role: c.role, name: c.name, bbox: c.bbox, locator: { role: c.role, name: c.name } },
+      ]),
+    ]);
     const el = ref ? map.get(ref) : null;
     if (!el) {
       els.inspectorBar.innerHTML = '<span>Hover or click any @eN token or wireframe box to inspect spatial mapping</span>';
@@ -2426,6 +2635,7 @@ html, body {
     const frameMarker = bundle && bundle.frameSeq ? bundle.frameSeq : 0;
 
     for (const c of activeCursors) {
+      if (!c.bbox && c.x === 0 && c.y === 0) continue;
       const id = c.agentId + ':' + c.role;
       seenIds.add(id);
       const sx = (c.x - currentOrigin.x) * currentScale;
@@ -2611,6 +2821,13 @@ html, body {
         const bh = Math.max(4, e.bbox.height * miniScale);
         return '<rect x="' + bx + '" y="' + by + '" width="' + bw + '" height="' + bh + '" fill="rgba(96,165,250,0.22)" stroke="rgba(96,165,250,0.6)" stroke-width="0.8" rx="1"/>';
       }).join('');
+      const canvasBoxes = ((snap && snap.canvasNodes) || []).slice(0, 40).map((c) => {
+        const bx = (c.bbox.x - origin.x) * miniScale;
+        const by = (c.bbox.y - origin.y) * miniScale;
+        const bw = Math.max(4, c.bbox.width * miniScale);
+        const bh = Math.max(4, c.bbox.height * miniScale);
+        return '<rect x="' + bx + '" y="' + by + '" width="' + bw + '" height="' + bh + '" fill="rgba(45,212,191,0.22)" stroke="rgba(45,212,191,0.75)" stroke-width="0.8" rx="1"/>';
+      }).join('');
       const cursors = Object.values(state.cursors).filter((c) => c.surfaceKey === k).map((c) => {
         const cx = (c.x - origin.x) * miniScale;
         const cy = (c.y - origin.y) * miniScale;
@@ -2618,7 +2835,7 @@ html, body {
       }).join('');
       const svgW = Math.round(vp.width * miniScale);
       const svgH = Math.round(vp.height * miniScale);
-      return '<div class="grid-card" data-grid-key="' + escHtml(k) + '"><div class="grid-card-head"><strong>[' + escHtml(s.surface.kind) + '] ' + escHtml(s.surface.title || s.surface.surfaceId) + '</strong><span style="color:var(--muted);font-family:var(--mono)">' + escHtml((snap && snap.route) || '') + '</span></div><div class="grid-card-body"><svg width="' + svgW + '" height="' + svgH + '" style="background:#0d1426;border:1px solid #263457;border-radius:4px">' + boxes + cursors + '</svg></div></div>';
+      return '<div class="grid-card" data-grid-key="' + escHtml(k) + '"><div class="grid-card-head"><strong>[' + escHtml(s.surface.kind) + '] ' + escHtml(s.surface.title || s.surface.surfaceId) + '</strong><span style="color:var(--muted);font-family:var(--mono)">' + escHtml((snap && snap.route) || '') + '</span></div><div class="grid-card-body"><svg width="' + svgW + '" height="' + svgH + '" style="background:#0d1426;border:1px solid #263457;border-radius:4px">' + boxes + canvasBoxes + cursors + '</svg></div></div>';
     }).join('');
     els.gridView.querySelectorAll('[data-grid-key]').forEach((card) => {
       card.addEventListener('click', () => {
@@ -2754,6 +2971,8 @@ html, body {
     els.btnPages.classList.toggle('active', state.showPages);
     els.btnTree.classList.toggle('active', state.showTree);
     els.btnGrid.classList.toggle('active', state.gridMode);
+    if (els.btnScreenshot) els.btnScreenshot.classList.toggle('active', state.showScreenshot);
+    if (els.btnWireframe) els.btnWireframe.classList.toggle('active', state.showWireframe);
     els.btnIssues.classList.toggle('active', state.showIssues);
     els.btnLeader.classList.toggle('active', state.showLeader);
     els.btnFollow.classList.toggle('active', state.autoFollow);
@@ -2867,6 +3086,18 @@ html, body {
         }
       }
       renderAll();
+      return;
+    }
+    if (msg.type === 'frame:screenshot') {
+      const targetFrame = state.timeline.find((f) => f.seq === msg.seq);
+      if (targetFrame) targetFrame.screenshotId = msg.screenshotId;
+      if (state.surfaces[msg.surfaceKey]) {
+        state.surfaces[msg.surfaceKey].screenshotId = msg.screenshotId;
+      }
+      const cur = getActiveSnapshotBundle();
+      if (cur && cur.surfaceKey === msg.surfaceKey && cur.screenshotId === msg.screenshotId) {
+        renderSpatialCanvas(cur);
+      }
       return;
     }
     if (msg.type === 'frame') {
@@ -3014,6 +3245,28 @@ html, body {
   els.canvasViewport.addEventListener('scroll', drawLeaderLine);
   els.btnHelp.addEventListener('click', () => { state.helpOpen = !state.helpOpen; syncToggleButtons(); });
   els.btnCloseHelp.addEventListener('click', () => { state.helpOpen = false; syncToggleButtons(); });
+  if (els.stageScreenshot) {
+    els.stageScreenshot.addEventListener('error', () => {
+      els.stageScreenshot.style.display = 'none';
+      els.stageScreenshot.removeAttribute('data-ss-id');
+      els.stageShell.classList.remove('has-screenshot');
+      els.stageShell.classList.remove('wire-hidden');
+    });
+  }
+  if (els.btnScreenshot) {
+    els.btnScreenshot.addEventListener('click', () => {
+      state.showScreenshot = !state.showScreenshot;
+      syncToggleButtons();
+      renderAll();
+    });
+  }
+  if (els.btnWireframe) {
+    els.btnWireframe.addEventListener('click', () => {
+      state.showWireframe = !state.showWireframe;
+      syncToggleButtons();
+      renderAll();
+    });
+  }
   els.btnGrid.addEventListener('click', () => { state.gridMode = !state.gridMode; syncToggleButtons(); renderAll(); });
   els.btnIssues.addEventListener('click', () => { state.showIssues = !state.showIssues; syncToggleButtons(); renderAll(); });
   els.btnLeader.addEventListener('click', () => { state.showLeader = !state.showLeader; syncToggleButtons(); drawLeaderLine(); });
@@ -3026,6 +3279,16 @@ html, body {
       jumpToLiveTail();
     }
   });
+  if (els.btnClear) {
+    els.btnClear.addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/clear', { method: 'POST' });
+        if (res.ok) showToast('Cleared live session');
+      } catch (err) {
+        showToast('Clear failed: ' + (err && err.message ? err.message : err));
+      }
+    });
+  }
   els.btnImport.addEventListener('click', () => els.importFile.click());
   els.importFile.addEventListener('change', async () => {
     const file = els.importFile.files && els.importFile.files[0];
@@ -3122,6 +3385,16 @@ html, body {
     } else if (ev.key === '0') {
       ev.preventDefault();
       setCanvasZoom('fit');
+    } else if ((ev.key === 'v' || ev.key === 'V') && state.mode === 'live') {
+      ev.preventDefault();
+      state.showScreenshot = !state.showScreenshot;
+      syncToggleButtons();
+      renderAll();
+    } else if (ev.key === 'w' || ev.key === 'W') {
+      ev.preventDefault();
+      state.showWireframe = !state.showWireframe;
+      syncToggleButtons();
+      renderAll();
     } else if (ev.key === '?') {
       ev.preventDefault();
       state.helpOpen = !state.helpOpen;

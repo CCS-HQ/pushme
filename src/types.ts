@@ -55,8 +55,33 @@ export interface SemanticElement {
   locator: SemanticLocator;
 }
 
+export type CanvasNodeSource =
+  | 'fallback-dom'
+  | 'flutter-semantics'
+  | 'echarts'
+  | 'chartjs'
+  | 'konva'
+  | 'fabric'
+  | 'pixi'
+  | 'three'
+  | 'canvas2d-stream'
+  | 'custom-adapter'
+  | 'cursor-probe';
+
+export interface CanvasSemanticNode {
+  ref: string;
+  role: string;
+  name: string;
+  source: CanvasNodeSource;
+  canvasLabel?: string;
+  bbox: BoundingBox;
+  interactive?: boolean;
+  value?: string;
+  meta?: Record<string, unknown>;
+}
+
 export interface SemanticTreeNode {
-  kind: 'landmark' | 'heading' | 'interactive' | 'text' | 'dialog' | 'alert' | 'group' | 'table' | 'row';
+  kind: 'landmark' | 'heading' | 'interactive' | 'text' | 'dialog' | 'alert' | 'group' | 'table' | 'row' | 'canvas-node';
   role: string;
   ref?: string;
   name?: string;
@@ -413,6 +438,7 @@ export interface RawUiSnapshot {
   activeTopLayer?: { role: string; name?: string };
   tree: SemanticTreeNode[];
   elements: SemanticElement[];
+  canvasNodes?: CanvasSemanticNode[];
   scrollables: ScrollableArea[];
   layoutIssues: LayoutIssue[];
   stats: {
@@ -420,6 +446,8 @@ export interface RawUiSnapshot {
     visibleInteractive: number;
     totalNodes: number;
     omittedTextNodes?: number;
+    canvasNodeCount?: number;
+    flutterSemanticsActivated?: boolean;
     canvasRegions?: Array<{ x: number; y: number; width: number; height: number; tag: string; label?: string }>;
     coordinateFallbackHint?: string;
   };

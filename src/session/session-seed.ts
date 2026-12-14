@@ -142,12 +142,18 @@ export async function applySessionSeed(
   }
 
   let reloaded = false;
-  if (options.navigateToSavedUrl && bundle.url && /^https?:\/\//i.test(bundle.url)) {
-    await session.act({ action: 'navigate', url: bundle.url, settleMs: 250 });
-    reloaded = true;
-  } else if (options.reloadAfter && (appliedCookies > 0 || appliedOrigins > 0)) {
-    await session.act({ action: 'reload', settleMs: 250 });
-    reloaded = true;
+  const wasRecording = session.isRecording();
+  session.setRecording(false);
+  try {
+    if (options.navigateToSavedUrl && bundle.url && /^https?:\/\//i.test(bundle.url)) {
+      await session.act({ action: 'navigate', url: bundle.url, settleMs: 250 });
+      reloaded = true;
+    } else if (options.reloadAfter && (appliedCookies > 0 || appliedOrigins > 0)) {
+      await session.act({ action: 'reload', settleMs: 250 });
+      reloaded = true;
+    }
+  } finally {
+    session.setRecording(wasRecording);
   }
 
   return {

@@ -19,6 +19,7 @@ import {
   resolveTargetKind,
 } from '../src/cdp/launcher.js';
 import { parseFlowYaml, recordedStepsToFlow, serializeFlowYaml } from '../src/flow/flow-engine.js';
+import { exportFlowToPlaywright } from '../src/flow/playwright-exporter.js';
 import {
   extractLogicalPageInfo,
   isNavNoiseLabel,
@@ -1353,5 +1354,35 @@ describe('page-tracker & multi-level exploreApp', () => {
     expect(paths.every((p) => !p?.includes('加载中'))).toBe(true);
     expect(report.coverage?.maxDepthReached).toBeGreaterThanOrEqual(1);
     expect(report.unvisitedCandidates?.some((u) => u.name.startsWith('App-'))).toBe(true);
+  });
+
+  it('avoids duplicating action name in step labels for reload and go_back', () => {
+    const flow = recordedStepsToFlow(
+      [
+        {
+          index: 1,
+          timestamp: 1000,
+          routeBefore: '/',
+          routeAfter: '/',
+          action: 'reload',
+          targetDescription: 'reload',
+        },
+        {
+          index: 2,
+          timestamp: 1100,
+          routeBefore: '/a',
+          routeAfter: '/',
+          action: 'go_back',
+          targetDescription: 'go_back',
+        },
+      ],
+      { name: 'clean-step-labels' }
+    );
+    expect(flow.steps.map((s) => s.name)).toEqual(['reload', 'go_back']);
+    const pw = exportFlowToPlaywright(flow);
+    expect(pw).toContain('// Step 1. reload');
+    expect(pw).toContain('// Step 2. go_back');
+    expect(pw).not.toContain('reload reload');
+    expect(pw).not.toContain('go_back go_back');
   });
 });
